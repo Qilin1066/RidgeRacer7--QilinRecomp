@@ -1268,9 +1268,9 @@ void test_picture_schedule() {
 // The pictures between the game's, fewer where the game is late with them all.
 void test_interpolation_ease() {
     rr7::InterpolationEase ease;
-    const auto seconds = [&](double hz, double flips, int n) {
+    const auto seconds = [&](double hz, double flips, int n, bool film = false) {
         double rate = 0;
-        for (int k = 0; k < n; ++k) rate = ease.next(hz, flips);
+        for (int k = 0; k < n; ++k) rate = ease.next(hz, flips, film);
         return rate;
     };
     CHECK(seconds(60, 60, 5) == 60);                                   // (the cadence makes none of these)
@@ -1279,8 +1279,9 @@ void test_interpolation_ease() {
     CHECK(seconds(240, 50, 2) == 80 && seconds(240, 50, 2) == 0 && seconds(240, 50, 20) == 0);
     CHECK(seconds(240, 60, 9) == 0 && seconds(240, 60, 1) == 80);      // tried again after ten seconds in time
     CHECK(seconds(240, 50, 2) == 0 && seconds(240, 60, 19) == 0 && seconds(240, 60, 1) == 80);  // and after twenty once that failed
-    CHECK(seconds(144, 0, 1) == 144 && seconds(144, 3, 20) == 144 && seconds(144, 30, 20) == 144);  // another display; loading; a film
+    CHECK(seconds(144, 0, 1) == 144 && seconds(144, 3, 20) == 144 && seconds(144, 30, 20, true) == 144);  // another display; loading; a film
     CHECK(seconds(144, 45, 2) == 72 && seconds(144, 60, 10) == 144);
+    CHECK(seconds(144, 30, 2) == 72 && seconds(144, 60, 10) == 144 && seconds(144, 19.98, 2) == 72);  // two and three refreshes for each frame
     CHECK(seconds(0, 60, 1) == 0 && seconds(144, 60, 1) == 144);
 }
 

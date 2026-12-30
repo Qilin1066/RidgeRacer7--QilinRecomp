@@ -282,6 +282,7 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
 // inside them is decoded at its next use without its bytes being hashed to see that they changed, and watched from then
 // (its pages read-only) so that any other write to it is still seen. Any thread.
 void renderer_film_picture_written(uint32_t address, uint64_t bytes);
+uint64_t renderer_film_pictures();  // how many so far. Any thread.
 // Host code is about to read or write these guest bytes through the host's system (a file read or write): any surface
 // still to be written back there is written back first, since the system can't take a fault for it as code can.
 void renderer_guest_access(uint32_t address, uint64_t bytes);

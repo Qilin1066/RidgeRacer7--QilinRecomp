@@ -262,8 +262,9 @@ bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
 }
 
 namespace {
-const char* const kAsked = "restore";    // <name>/restore: the copy asked for
-const char* const kTaken = ".restored";  // it, once in the save's place (so that half of it deleted is never put back)
+const char* const kAsked = "restore";     // <name>/restore: the copy asked for
+const char* const kTaken = ".restoring";  // it, while it is put in the save's place: always whole
+const char* const kDone = ".restored";    // it, once that is over or it was cancelled (so that half of it deleted is never put back)
 
 // The folder's own files, temporaries left out.
 std::vector<stdfs::path> files_of(const stdfs::path& folder, std::error_code& error) {
@@ -363,14 +364,51 @@ bool rename_folder(const stdfs::path& from, const stdfs::path& to, std::error_co
 bool cancel_save_restore(const stdfs::path& histories, const std::string& save) {
     const stdfs::path folder = histories / qilin::native_path(save);
     std::error_code error;
-    stdfs::remove_all(folder / kTaken, error);
-    if (!rename_folder(folder / kAsked, folder / kTaken, error)) return false;
-    stdfs::remove_all(folder / kTaken, error);
+    stdfs::remove_all(folder / kDone, error);
+    if (!rename_folder(folder / kAsked, folder / kDone, error)) return false;
+    stdfs::remove_all(folder / kDone, error);
     return true;
 }
 
+namespace {
+// Whether the program ended in the middle of putting `copy` in the place of `save`: some of the save's files are the copy's
+// already, the rest still those it replaced (`replaced`, the newest of the history), and none is anything else, as it would be
+// once the game had saved.
+bool half_restored(const stdfs::path& save, const stdfs::path& copy, const stdfs::path& replaced) {
+    std::error_code error;
+    const auto theirs = files_of(copy, error);
+    if (error || theirs.empty()) return false;
+    const auto ours = files_of(save, error);
+    if (error) return false;
+    size_t put = 0;
+    bool put_new = false;
+    for (const auto& file : ours) {
+        const auto now = read_whole_file(file), older = read_whole_file(copy / file.filename()), before = read_whole_file(replaced / file.filename());
+        if (!now) return false;
+        if (now == older) ++put, put_new = put_new || now != before;
+        else if (now != before) return false;
+    }
+    return put_new && (put < theirs.size() || put < ours.size());
+}
+// The request over, whole or not at all: a claimed one is told by its name alone.
+void restore_over(const stdfs::path& history) {
+    std::error_code error;
+    stdfs::remove_all(history / kDone, error);
+    if (rename_folder(history / kTaken, history / kDone, error)) stdfs::remove_all(history / kDone, error);
+}
+}  // namespace
+
 std::vector<std::string> apply_save_restores(const stdfs::path& saves, const stdfs::path& histories) {
     std::vector<std::string> said;
+    // One the program ended in the middle of (the power gone, say) is asked again if it left the save half the one and half the
+    // other; else the save is whole, and stays as it is.
+    for (const stdfs::path& history : histories_in(histories)) {
+        std::error_code error;
+        if (!stdfs::is_directory(history / kTaken, error)) continue;
+        if (!stdfs::exists(history / kAsked, error) && half_restored(saves / history.filename(), history / kTaken, history / "1"))
+            rename_folder(history / kTaken, history / kAsked, error);
+        else restore_over(history);
+    }
     for (const std::string& name : save_restores_asked(histories)) {
         const stdfs::path history = histories / qilin::native_path(name), folder = saves / qilin::native_path(name);
         const auto failed = [&](const std::string& reason) {
@@ -391,7 +429,7 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
         };
         const auto files = files_of(history / kTaken, error);
         if (error || files.empty()) {
-            stdfs::remove_all(history / kTaken, error);
+            restore_over(history);
             said.push_back("The older copy of the save " + name + " couldn't be read: the save is as it was.");
             continue;
         }
@@ -417,7 +455,7 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
         if (!read) ask_again("a file of it can't be read");
         else if (!changes.commit(history, &why)) ask_again(why);
         else {
-            stdfs::remove_all(history / kTaken, error);  // (left behind, it does nothing: cleared at the next request)
+            restore_over(history);
             said.push_back("The older copy of the save " + name + " was put back. The save it replaced is kept as the newest copy.");
         }
     }

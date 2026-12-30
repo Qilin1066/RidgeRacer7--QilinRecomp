@@ -11,12 +11,14 @@ namespace rr7 {
 // Asked once a second of play. Tried again after ten seconds in time, and twice as long after each time that failed.
 class InterpolationEase {
 public:
-    // `hz`: the rate wanted now, 60.5 or less for none; `flips`: the game's own frames in the last second.
-    double next(double hz, double flips) {
+    // `hz`: the rate wanted now, 60.5 or less for none; `flips`: the game's own frames in the last second;
+    // `film`: a film's pictures were made in it.
+    double next(double hz, double flips, bool film = false) {
         if (hz != hz_) *this = {}, hz_ = hz;
         if (!(hz > kNone)) return hz;
-        // (Hardly any: it loads. Thirty: a film, or a page the game draws at half its rate.)
-        if (!(flips >= 20) || std::fabs(flips - 30) <= 1.5) return rate();
+        // (Hardly any: it loads. Thirty with a film: the film's own. Without one, thirty or twenty is a game that takes two or
+        // three refreshes for each frame, the latest of all.)
+        if (!(flips >= 10) || (film && std::fabs(flips - 30) <= 1.5)) return rate();
         if (flips < 57) {
             good_ = 0;
             if (++late_ < 2 || rate() == 0) return rate();  // (one late second alone: something being made)

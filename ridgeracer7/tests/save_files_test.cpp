@@ -239,6 +239,32 @@ int main() {
         check(!copies.empty() && rr7::ask_save_restore(histories, copies[0]) && rr7::cancel_save_restore(histories, "RACE") &&
                   rr7::apply_save_restores(saves, histories).empty() && text(rr7::read_whole_file(save / "DATA")) == "one",
               "a restore cancelled isn't made");
+        // The program ended in the middle of one, at each step: half made, it is made whole at the next start; before that or
+        // after it, the save stays as it is, with what was played since.
+        const auto write = [&](const stdfs::path& file, const char* data) {
+            stdfs::create_directories(file.parent_path());
+            std::ofstream(file, std::ios::binary) << data;
+        };
+        const auto left = [&](const char* data, const char* extra, const char* last) {  // (as the end left it)
+            stdfs::remove_all(save), stdfs::remove_all(histories / "RACE");
+            write(histories / "RACE" / ".restoring" / "DATA", "old"), write(histories / "RACE" / ".restoring" / "LAST", "old last");
+            write(histories / "RACE" / "1" / "DATA", "new"), write(histories / "RACE" / "1" / "EXTRA", "new extra"), write(histories / "RACE" / "1" / "LAST", "new last");
+            write(save / "DATA", data), write(save / "LAST", last);
+            if (extra) write(save / "EXTRA", extra);
+            const auto made = rr7::apply_save_restores(saves, histories).size();
+            check(!stdfs::exists(histories / "RACE" / ".restoring") && rr7::apply_save_restores(saves, histories).empty(), "nothing is left to do after it");
+            return made;
+        };
+        const auto is = [&](const char* data, const char* last, bool extra) {
+            return text(rr7::read_whole_file(save / "DATA")) == data && text(rr7::read_whole_file(save / "LAST")) == last && stdfs::exists(save / "EXTRA") == extra;
+        };
+        check(left("new", "new extra", "new last") == 0 && is("new", "new last", true), "ended before the first file: the save as it was");
+        check(left("old", "new extra", "new last") == 1 && is("old", "old last", false), "ended after the first: made whole");
+        check(left("old", "new extra", "old last") == 1 && is("old", "old last", false), "ended before a file it hadn't was removed: made whole");
+        check(left("old", nullptr, "old last") == 0 && is("old", "old last", false), "ended once all was made");
+        check(left("played", nullptr, "old last") == 0 && is("played", "old last", false), "and played since: not made again");
+        stdfs::remove_all(save), stdfs::remove_all(histories / "RACE");
+        put("two", false), put("one", false), put("four", false), put("one", false);
 #if defined(_WIN32)
         // The request's folder held by another program: nothing is put back while the request can't be taken away, or it would
         // be put back again at every start, over what was played since.

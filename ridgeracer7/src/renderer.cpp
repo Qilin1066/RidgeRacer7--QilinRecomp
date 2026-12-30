@@ -4015,7 +4015,11 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
     on_card([&] { guest_written_now(address, bytes, why); });
 }
 
+static std::atomic<uint64_t> g_film_pictures_written{0};
+uint64_t renderer_film_pictures() { return g_film_pictures_written.load(std::memory_order_relaxed); }
+
 void renderer_film_picture_written(uint32_t address, uint64_t bytes) {
+    g_film_pictures_written.fetch_add(1, std::memory_order_relaxed);
     if (bytes == 0 || !renderer_started() || !write_watch()) return;
     const std::lock_guard lock(g_film_mutex);
     const uint64_t number = g_film_number.load(std::memory_order_relaxed) + 1;
@@ -4404,7 +4408,7 @@ void replay_frame(Renderer& r, float phase) {
                 const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
                 for (uint32_t c = a.first; c < a.end; ++c)
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
-                        halfway[k] = c >= b.first && c < b.end ? b.values[k] + (a.values[k] - b.values[k]) * phase : a.values[k];  // (what stands still stays exactly; std::lerp's checks can't be made vectors of)
+                        halfway[k] = c >= b.first && c < b.end && a.values[k] != b.values[k] ? b.values[k] + (a.values[k] - b.values[k]) * phase : a.values[k];  // (what stands still stays exactly, an infinity too; std::lerp's checks can't be made vectors of)
                 // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
                 bool checked_origin = false;
                 for (uint32_t c = 0; c < kMatricesEnd; c += 4) {

@@ -63,6 +63,8 @@ void wait_for_flip(std::chrono::nanoseconds) {}
 void renderer_set_anisotropy(uint32_t) {}
 void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
+uint32_t renderer_render_scale() { return 1; }
+float renderer_widescreen() { return 1.0f; }
 bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
 bool draw_distance_live() { return true; }

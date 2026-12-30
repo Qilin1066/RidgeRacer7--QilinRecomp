@@ -239,6 +239,22 @@ int main() {
         check(!copies.empty() && rr7::ask_save_restore(histories, copies[0]) && rr7::cancel_save_restore(histories, "RACE") &&
                   rr7::apply_save_restores(saves, histories).empty() && text(rr7::read_whole_file(save / "DATA")) == "one",
               "a restore cancelled isn't made");
+#if defined(_WIN32)
+        // The request's folder held by another program: nothing is put back while the request can't be taken away, or it would
+        // be put back again at every start, over what was played since.
+        copies = rr7::save_copies(histories);
+        check(!copies.empty() && rr7::ask_save_restore(histories, copies[0]), "asked once more");
+        {
+            const std::ifstream held(histories / "RACE" / "restore" / "DATA", std::ios::binary);
+            const auto refused = rr7::apply_save_restores(saves, histories);
+            check(held.is_open() && refused.size() == 1 && refused[0].find("the save is as it was") != std::string::npos &&
+                      text(rr7::read_whole_file(save / "DATA")) == "one" && rr7::save_restores_asked(histories).size() == 1,
+                  "a request that can't be taken away leaves the save as it is");
+        }
+        check(rr7::apply_save_restores(saves, histories).size() == 1 && text(rr7::read_whole_file(save / "DATA")) == "four" &&
+                  rr7::save_restores_asked(histories).empty(),
+              "and is done once it can be");
+#endif
     }
 
     std::error_code ignored;

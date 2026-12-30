@@ -12,6 +12,7 @@
 #include <memory>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "qilin/host/cache_file.hpp"
@@ -345,12 +346,25 @@ std::vector<std::string> save_restores_asked(const stdfs::path& histories) {
     return names;
 }
 
+namespace {
+// A folder renamed, tried again for half a second where Windows refuses: a virus scanner or an indexer holds one of the files
+// just written or read.
+bool rename_folder(const stdfs::path& from, const stdfs::path& to, std::error_code& error) {
+    for (int k = 0;; ++k) {
+        stdfs::rename(from, to, error);
+        if (!error) return true;
+        std::error_code gone;
+        if (k == 10 || !stdfs::exists(from, gone)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+}  // namespace
+
 bool cancel_save_restore(const stdfs::path& histories, const std::string& save) {
     const stdfs::path folder = histories / qilin::native_path(save);
     std::error_code error;
     stdfs::remove_all(folder / kTaken, error);
-    stdfs::rename(folder / kAsked, folder / kTaken, error);
-    if (error) return false;
+    if (!rename_folder(folder / kAsked, folder / kTaken, error)) return false;
     stdfs::remove_all(folder / kTaken, error);
     return true;
 }
@@ -363,15 +377,27 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
             said.push_back("The older copy of the save " + name + " couldn't be put back (" + reason + "): the save is as it was. It is tried again at the next start.");
         };
         std::error_code error;
-        const auto files = files_of(history / kAsked, error);
+        // The request is taken away before the save is touched: put back first and the request then not removed, the older
+        // copy replaced the save again at the next start, with all that was played since.
+        stdfs::remove_all(history / kTaken, error);
+        if (!rename_folder(history / kAsked, history / kTaken, error)) {
+            failed(error.message());
+            continue;
+        }
+        const auto ask_again = [&](const std::string& reason) {
+            std::error_code again;
+            if (rename_folder(history / kTaken, history / kAsked, again)) return failed(reason);
+            said.push_back("The older copy of the save " + name + " couldn't be put back (" + reason + "): the save is as it was. Ask for it again in the settings.");
+        };
+        const auto files = files_of(history / kTaken, error);
         if (error || files.empty()) {
-            cancel_save_restore(histories, name);
+            stdfs::remove_all(history / kTaken, error);
             said.push_back("The older copy of the save " + name + " couldn't be read: the save is as it was.");
             continue;
         }
         stdfs::create_directories(folder, error);
         if (error) {
-            failed(error.message());
+            ask_again(error.message());
             continue;
         }
         SaveChanges changes(folder);
@@ -388,10 +414,12 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
         for (const auto& file : files_of(folder, error))  // (what the older save didn't have)
             if (const std::string filename = qilin::utf8_path(file.filename()); std::ranges::find(kept, filename) == kept.end()) changes.remove(filename);
         std::string why;
-        if (!read) failed("a file of it can't be read");
-        else if (!changes.commit(history, &why)) failed(why);
-        else if (cancel_save_restore(histories, name)) said.push_back("The older copy of the save " + name + " was put back. The save it replaced is kept as the newest copy.");
-        else failed("its folder " + qilin::utf8_path(history / kAsked) + " can't be removed: remove it yourself");
+        if (!read) ask_again("a file of it can't be read");
+        else if (!changes.commit(history, &why)) ask_again(why);
+        else {
+            stdfs::remove_all(history / kTaken, error);  // (left behind, it does nothing: cleared at the next request)
+            said.push_back("The older copy of the save " + name + " was put back. The save it replaced is kept as the newest copy.");
+        }
     }
     return said;
 }

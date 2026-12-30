@@ -4403,7 +4403,7 @@ void replay_frame(Renderer& r, float phase) {
                 const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
                 for (uint32_t c = a.first; c < a.end; ++c)
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
-                        halfway[k] = c >= b.first && c < b.end ? std::lerp(b.values[k], a.values[k], phase) : a.values[k];
+                        halfway[k] = c >= b.first && c < b.end ? b.values[k] + (a.values[k] - b.values[k]) * phase : a.values[k];  // (what stands still stays exactly; std::lerp's checks can't be made vectors of)
                 // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
                 bool checked_origin = false;
                 for (uint32_t c = 0; c < kMatricesEnd; c += 4) {

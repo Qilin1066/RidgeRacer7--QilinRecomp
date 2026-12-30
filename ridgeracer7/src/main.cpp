@@ -63,6 +63,7 @@
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
 #include "interpolation_cadence.hpp"
+#include "interpolation_ease.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
 #include "qilin/host/picture_rate.hpp"
@@ -1184,7 +1185,26 @@ int main(int argc, char** argv) {
         static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
         const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
         const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? std::min(240.0, display_hz) : 120.0;
-        rr7::renderer_set_interpolation(settings.interpolate && !sparing, interpolation_hz);
+        // Fewer where drawing them all makes the game itself late (a second of play at a time: none while it is paused).
+        static rr7::InterpolationEase ease;
+        static double eased_hz = 0;
+        static uint64_t eased_flips = 0;
+        static auto eased_at = std::chrono::steady_clock::time_point{};
+        const double wanted_hz = settings.interpolate && !sparing ? interpolation_hz : 0.0;
+        static double eased_from = -1;
+        if (const auto now = std::chrono::steady_clock::now(); waiting || wanted_hz != eased_from) {
+            if (wanted_hz != eased_from) eased_hz = ease.next(wanted_hz, 0), eased_from = wanted_hz;
+            eased_flips = flips, eased_at = now;
+        } else if (now - eased_at >= std::chrono::seconds(1)) {
+            const uint64_t made = flips;
+            const double before = eased_hz;
+            eased_hz = ease.next(wanted_hz, static_cast<double>(made - eased_flips) / std::chrono::duration<double>(now - eased_at).count());
+            if (eased_hz != before)
+                qilin::rt::log("pictures between the game's: %.0f a second in all%s", eased_hz > 0 ? eased_hz : 60.0,
+                               eased_hz < before ? " (the game itself was late with more)" : "");
+            eased_flips = made, eased_at = now;
+        }
+        rr7::renderer_set_interpolation(eased_hz > 0, eased_hz);
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation && !sparing);
         const bool generated = settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;

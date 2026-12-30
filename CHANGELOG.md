@@ -18,6 +18,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - PNG textures and captures work in long Windows paths.
 
+- Pictures between the game's own are given up one step at a time when drawing them all makes the game itself late, and tried again later.
+- The frame rate setting says what it does on displays other than 120 Hz, and F3 judges the frame rate by the display's.
+
 ### Added
 
 - Colours in the display settings: brightness, contrast, gamma and saturation, and an aid for eyes that see red, green or blue weakly.
@@ -31,13 +34,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - A phone or tablet that gets hot or saves its battery leaves out the pictures between the game's own until it has cooled down.
-- The settings menu, open and left alone, is drawn only a few times a second.
+- The settings menu, open and left alone, is drawn less often.
 - Texture packs' PNG files load faster, and screenshots and saved textures are written faster.
 - The window closes at once when you quit; what is still to be saved is saved behind it.
 - The graphics programs made while you play are saved when the game pauses or ends, no longer in the middle of a race. The menu's and the picture filters' are kept too.
 
 ### Fixed
 
+- Android: the game also opens full screen after an update from a version before 0.19.1 (#51).
 - Full screen moved to another display takes that display's refresh rate.
 - A settings file cut short by a power failure is taken from the last good copy, instead of leaving the missing settings at their defaults.
 - A short lack of graphics memory, as when another game starts, no longer ends the game while a picture or buffer is made; a screenshot is left out instead.

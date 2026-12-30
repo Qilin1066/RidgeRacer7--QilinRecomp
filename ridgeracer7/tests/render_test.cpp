@@ -23,6 +23,7 @@
 #include "textures.hpp"
 #include "turns.hpp"
 #include "interpolation_cadence.hpp"
+#include "interpolation_ease.hpp"
 
 namespace {
 
@@ -1229,6 +1230,25 @@ void test_interpolation_cadence() {
     CHECK(cadence.next(120).phases[0] == .5f);
 }
 
+// The pictures between the game's, fewer where the game is late with them all.
+void test_interpolation_ease() {
+    rr7::InterpolationEase ease;
+    const auto seconds = [&](double hz, double flips, int n) {
+        double rate = 0;
+        for (int k = 0; k < n; ++k) rate = ease.next(hz, flips);
+        return rate;
+    };
+    CHECK(seconds(60, 60, 5) == 60);                                   // (the cadence makes none of these)
+    CHECK(seconds(240, 60, 30) == 240 && seconds(240, 50, 1) == 240);  // in time; one late second alone
+    CHECK(seconds(240, 60, 1) == 240 && seconds(240, 50, 2) == 120);
+    CHECK(seconds(240, 50, 2) == 80 && seconds(240, 50, 2) == 0 && seconds(240, 50, 20) == 0);
+    CHECK(seconds(240, 60, 9) == 0 && seconds(240, 60, 1) == 80);      // tried again after ten seconds in time
+    CHECK(seconds(240, 50, 2) == 0 && seconds(240, 60, 19) == 0 && seconds(240, 60, 1) == 80);  // and after twenty once that failed
+    CHECK(seconds(144, 0, 1) == 144 && seconds(144, 3, 20) == 144 && seconds(144, 30, 20) == 144);  // another display; loading; a film
+    CHECK(seconds(144, 45, 2) == 72 && seconds(144, 60, 10) == 144);
+    CHECK(seconds(0, 60, 1) == 0 && seconds(144, 60, 1) == 144);
+}
+
 void test_turns() {
     const auto yaw = [](double degrees, double x, double y, double z) {
         const double a = degrees * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
@@ -1312,6 +1332,7 @@ int main() {
     test_draw_ranges();
     test_turns();
     test_interpolation_cadence();
+    test_interpolation_ease();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

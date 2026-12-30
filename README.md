@@ -41,7 +41,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 
 ### Performance
 
-- **120 frames a second** — interpolated frames drawn between the game's 60, for a display that refreshes that fast
+- **Up to 240 frames a second** — interpolated frames drawn between the game's 60, as many as the display shows
 - **Low latency** — vsync with at most one frame waiting, or vsync off; even frames on 144 Hz-class displays (120 Hz in full screen) and G-Sync, FreeSync and VRR support
 - **Frame-time overlay** — the frame rate, 1% and 0.1% lows and recent frame times on F3
 

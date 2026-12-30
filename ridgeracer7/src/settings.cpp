@@ -779,6 +779,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
     }
     end_bad_section();
+#if defined(__ANDROID__)
+    // Until 0.19.1 every file written here said "false", which nobody had chosen (the menu had no such setting): the phone's
+    // bars stayed over the game after that update too. A file with the settings that came later is taken at its word.
+    if (!scalar_seen.contains("display.colour_aid")) s.fullscreen = true;
+#endif
     out = std::move(s);
     return errors.empty();
 }

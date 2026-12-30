@@ -14,7 +14,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Load PNG images with short repeating patterns faster.
 - High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
 
-- Geometry interpolation now samples high-refresh displays at intermediate phases, including 90, 144, and 165 Hz.
+- Geometry interpolation now samples high-refresh displays at intermediate phases, evenly spaced, including 75, 90, 144, and 165 Hz.
 
 - PNG textures and captures work in long Windows paths.
 
@@ -26,7 +26,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Colours in the display settings: brightness, contrast, gamma and saturation, and an aid for eyes that see red, green or blue weakly.
 - Sound settings: mute, which keeps your volume, also on a key or controller button of your choice; mono; the balance between left and right; and a night mode that makes loud moments quieter and quiet ones louder.
 - One click for a light, balanced or best picture, and one for the least delay.
-- "Test the controllers" in the settings shows each controller's sticks, triggers, buttons and battery as you move them.
+- "Test the controllers" in the settings shows each controller's sticks, triggers, buttons and battery as you move them; their buttons don't move the menu meanwhile, and B (Circle) held for a second ends it.
 - The frame times (F3) say what holds the frame rate back: the graphics card, the processor or the display.
 - Phones and tablets: the controls drawn on the screen can be moved to where your thumbs are, and on Android the phone's motor can answer each press.
 - A page for when something is wrong: `docs/troubleshooting.md`.
@@ -41,6 +41,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since.
+- The button that closes the menu no longer counts in the game as well.
+- Android: changing the text size or the system's language no longer ends the game, and Android offers to keep your saves when the app is uninstalled.
 - Android: the game also opens full screen after an update from a version before 0.19.1 (#51).
 - Full screen moved to another display takes that display's refresh rate.
 - A settings file cut short by a power failure is taken from the last good copy, instead of leaving the missing settings at their defaults.

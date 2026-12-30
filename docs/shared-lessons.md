@@ -74,7 +74,7 @@ A cause found in one repository is a question to the other 17. The largest singl
 
 - It describes something a player can notice, in the player's words, or it is marked as being for developers.
 - The code is in the tree, on the branch the release is made from. "Committed" is not "released": before saying that a fix is out, check that the tag holds its commit and that the downloads were made from that tag.
-- It says how it was checked, where that isn't obvious: *tested* (a test covers it), *built* (compiles with warnings as errors, no test), *not tried* (needs a device, a system or a scene we haven't got). "Not tried on a phone" in the changelog is normal and honest. Leaving it out is not.
+- It was checked, and its words promise no more than that check showed. Changelog, README and release page say what is new, never what wasn't tried: that goes to the owner, in the report, as *tested* (a test covers it), *built* (compiles with warnings as errors, no test) or *not tried* (needs a device, a system or a scene we haven't got).
 - It doesn't contradict an older line in the same section. When a default changes, search the unreleased section for the old one.
 - It stands under *Unreleased*. A released version's section is never touched again: it must equal the one at its tag.
 - No count, no percentage and no "all" that wasn't counted.
@@ -88,12 +88,12 @@ A cause found in one repository is a question to the other 17. The largest singl
 - Runs of a game are headless or off-screen, without a sound device, and never take the desktop's focus or its input.
 - A fault that can't be made to happen gets a switch that pretends it: a refused allocation, a lost device, a slow open, a held file. The switch stays in the code.
 
-### 1.6 What isn't tested is said
+### 1.6 What isn't tested is said, to the owner
 
-- Report failing tests with their output, skipped steps as skipped, and a test that failed once and passed again as exactly that. "Nobody has found out why" is a useful sentence.
+- The report to the owner holds every gap. It names failing tests with their output, skipped steps as skipped, and a test that failed once and passed again as exactly that. "Nobody has found out why" is a useful sentence.
 - Mocks, synthetic code and software Vulkan prove what they prove. A lifter change that passes on made-up code has not been tried on a game.
 - Missing evidence is not a pass: a check with nothing to compare must fail or say *skipped*.
-- When you leave something, write what is left and why, where the next worker will look.
+- When you leave something, write what is left and why, where the next worker will look, not where players read.
 
 ### 1.7 Fail loudly
 
@@ -143,7 +143,7 @@ Within one line, count how many players meet it and how often. A rare lost save 
 - One main thread that also runs the lifted code: "the game goes on while the window is moved" needs a frame that can be stepped from inside the window system's callback. APB and the Xbox three can't do that safely.
 - A pattern of another processor or library: x87 rules, GameCube memory cards, the Wii's power button.
 - A game that shows a problem the sister's never had: motion between frames for textures that turn is carried only where a scene needs it.
-- "Doesn't fit" always has a reason from the code. If the reason is the display, the phone or the wheel we haven't got, write *not tried* and do the part that can be tested.
+- "Doesn't fit" always has a reason from the code. If the reason is the display, the phone or the wheel we haven't got, do the part that can be tested and name the rest in the report to the owner.
 
 ## 3 Lessons by area
 
@@ -248,6 +248,11 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 
 **Tried and dropped, so don't start here.** `-O3` for lifted code (under 0.5%); link-time optimisation in RHF (nothing); more registers passed in host registers (0 to 1% for more code); `__restrict` on the context; prefetching vertex data (slower: primitives average under five vertices); checking floats once at the end of a run (a few percent at best); skipping write-backs that look dead at a return (the best test would have to be blinded for it). Figures: `docs/recompiler-core.md` in Road, RR7 and MKDD, `docs/graphics.md` in MKDD, `docs/runtime.md` in RHF.
 
+**Another region's library has more functions.** The European console's library has `OSGetLanguage`; the American one, which the port was made from, hasn't. It lay in a replaced range without a native: the game was built, and would have ended at the first call.
+- Rule: a new region means every function in the replaced ranges is accounted for: it has a native, or a list says that nothing refers to it.
+- Look: gaps between functions that are wider in one region than in the other.
+- Model: MKDD `tools/analysis/region_natives.py`; Billy `recomp/src/sdk_match.cpp` `pal_settings`.
+
 ### 3.2 Runtime, threads and clocks
 
 **The computer sleeps, the game's clock must not notice.** Windows' steady clock goes on through sleep: a countdown runs out, one enormous frame, timers run once for every period missed. Linux' stands still, which hides the gap.
@@ -269,6 +274,11 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Rule: count edges and passes. Deliver what is due in the order it fell due, across all sources. Leave merged what the guest itself had masked. Flags and mask live in one atomic word, and unmasking a set flag raises it.
 - Look: `|=` on status registers that a worker writes; the count of sound frames against the count of sound interrupts.
 - Model: RHF `recomp/runtime/interrupts.cpp` `deliver`; Bus `tokyobus/src/intc.cpp` `raise_events`; APB `nmi_edges_`; Toy `dreamcast/src/pvr.cpp` `g_external_status`.
+
+**A thread at another program's priority waits for its turn.** On a full computer a woken main thread came 14 to 34 ms late: at the same level Windows lets a busy thread use up its 16 ms first. Joining the multimedia class and then calling SetThreadPriority took the class's level back.
+- Rule: the threads that pace the picture one level above what other games ask for (class above normal, thread highest: 12). Leave out the multimedia class: it puts a thread that works most of a frame at priority 1 for 2 ms in 10.
+- Look: `AvSetMmThreadCharacteristics` next to `SetThreadPriority`; two test runs at once on one computer.
+- Model: MKDD `mkdd/src/priority.cpp`.
 
 **Exact wake-ups are expensive; most aren't needed.** Every timer woke to the microsecond by spinning, which kept a core half busy in a sleeping game. In a sister, one 150 Hz speaker alarm still did after the cure.
 - Rule: only the picture's retrace and slow or one-shot alarms are exact; sound and pads may come 0.2 to 0.5 ms late. Learn the system's own lateness from real waits and cap what is learned, so that the wait that corrects it still happens. Sleep to that point, then spin the last stretch at raised priority with a pause instruction, not a yield: a yield gives the core away for 10 to 20 ms on a busy computer.
@@ -315,10 +325,15 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: `std::thread(` with nothing round it; which of them reach a guest call.
 - Model: AVF `runtime/include/qilin/rt/thread.hpp` `try_thread`, `needed_thread`; RR7 `ridgeracer7/src/guest_thread.hpp` `kGuestStackBytes`.
 
-**Memory short for a moment.** Another program takes the memory for a second, and an allocation ends the game.
-- Rule: wait and try again for up to two seconds, keep a reserve for the report, and let code that can do without say so.
+**Memory short for a moment.** Another program takes the memory for a second, and an allocation ends the game. So did one on a helper's thread: the copy of the pipeline cache, tens of megabytes, threw where nobody caught it.
+- Rule: wait and try again for up to two seconds, keep a reserve for the report, and let code that can do without say so. A helper's thread catches it itself: that save failed, the next one is tried later.
 - Look: no `set_new_handler` in the program.
 - Model: GBTG `recomp/runtime/host/short_memory.hpp` `watch_memory`, `MayFail`; AVF `runtime/src/report.cpp` `wait_for_memory`.
+
+**Whose fault is this fault?** The handler for watched pages tried a refused store again for a tenth of a second, then called it a crash: on a busy phone the other thread took longer. Others took every fault in guest memory for a refused store and repeated a real crash for ever.
+- Rule: no time limit in a fault handler. Ask what happened to the page since (a count of its openings), and take only a refused store for your own; the rest is a crash to report.
+- Look: clocks and counters of tries in signal handlers; an answer of "mine" without a look at the kind of access.
+- Model: AVF `runtime/include/qilin/rt/memory_fault.hpp` `write_refused`; RR7 `ridgeracer7/src/fault_retry.hpp`.
 
 **The way out is a feature.** Static objects die while threads still use them (a crash at quitting); on Linux a destroyed condition variable with a waiter blocks for ever; saves, settings and caches wait on threads nobody waits for.
 - Rule: one function that finishes saves, settings, captures, pipeline keys and the log, called by *every* way out, then `_Exit`. Locks of detached threads are never destroyed.
@@ -396,10 +411,10 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: the scoring line for "everything else"; a hard check at `vkCreateDevice`.
 - Model: Road `gfx/renderer.cpp` `pick_device`; GBTG `gfx/card_choice.hpp`; Toy `host/src/vulkan.cpp` `older_than_1_3`.
 
-**Reading outside the picture is undefined.** FSR 1's sharpening pass read beyond the edge: a wrong line of pixels on some cards. A new image shows another image's old texels. FSR 3's passes need limits small devices haven't got.
+**Reading outside the picture is undefined.** FSR 1's sharpening pass read beyond the edge: a wrong line of pixels on some cards. A new image shows another image's old texels: FSR 3 read histories nobody had cleared, and a picture test failed on one machine only. FSR 3's passes need limits small devices haven't got.
 - Rule: clamp every fetch by the texture's own size; clear new targets; check device limits before an effect is offered, and give the reason when it is off.
-- Look: `texelFetch` without a clamp; images made UNDEFINED and then loaded. Fill "don't care" contents with magenta in a debug mode, or a desktop card hides the mistake.
-- Model: Sports `host/shaders/post/fsr.comp`; Road `gfx/device_rules.hpp` `compute_lacks`; Toad `runtime/render/src/renderer.cpp` `zero_image`; GBTG `gfx/loud.hpp`.
+- Look: `texelFetch` without a clamp; images made UNDEFINED and then loaded. Fill "don't care" contents with magenta in a debug mode, or a desktop card hides the mistake; in a test, fill every new storage image with a loud value and ask for the same pictures.
+- Model: Sports `host/shaders/post/fsr.comp`; Road `gfx/device_rules.hpp` `compute_lacks`; Toad `runtime/render/src/renderer.cpp` `zero_image`; GBTG `gfx/loud.hpp`; Barbie `recomp/runtime/gfx/gfx_tests.cpp` `LeftOvers`.
 
 **Scaling down with one tap throws the extra pixels away.** 4x to 8x on a small screen shimmered as before.
 - Rule: average the area, in linear light, when the drawn picture is larger than the window.
@@ -432,7 +447,7 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Model: Sports `rp/src/texture.hpp` `kCacheBytes`; RR7 `ridgeracer7/src/renderer.cpp` `kEvictedPerFlush`; GBTG `host/d3d.cpp` `vertex_pressure_sweep`.
 
 **Many small allocations.** One `vkAllocateMemory` per texture is 0.5 to 1 ms and can hit the driver's limit of 4,096.
-- Rule: textures share 64 MB blocks; render targets keep their own memory.
+- Rule: textures share blocks (16, 16, 32, 32, then 64 MB); render targets keep their own memory.
 - Look: allocations counted in a scene's first frame (120 textures took 62 ms).
 - Model: Sports `host/src/vulkan.cpp` `ImagePool`.
 
@@ -455,6 +470,14 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Rule: split off the rotation and turn by the angle; log how many objects pair before choosing the key; run the game's preparation once per drawn frame; no blending across spawns, cuts or resets; a still-frame shortcut needs a test per kind of motion.
 - Look: paired and total per frame; does a generated frame appear at all? In one game only 1 in 20 did.
 - Model: MKDD `mkdd/src/interp.cpp` `polar_of`, `texture_turned`; Sports `rp/src/interp.cpp` `stirred`; MSR `msr/src/frame_rate.cpp` `put_back`.
+
+**The right picture at the wrong moment.** Each batch of pictures between frames was shown from "now" on, whatever the phase of its first. At 90 Hz the motion went on by 0.33, 0.33 and 1.33 frames instead of 0.67 each time. At 120 Hz it was right, and that is where it was tested.
+- Rule: a picture is due at the flip plus its own phase; a new batch doesn't throw away what is still due. Test phases and moments together, at 75, 90, 144 and 165 Hz.
+- Model: RR7 `ridgeracer7/src/picture_schedule.hpp`.
+
+**Full screen on another monitor.** The mode chosen for the first screen stayed, and the pictures came unevenly until full screen was switched off and on.
+- Rule: choose the mode again when the window's display or the desktop's mode changes.
+- Model: Punch `host/src/display.cpp` `rechoose_mode`.
 
 **Where the 3D scene ends.** Upscaling cut off characters and misplaced shadows, because "the first draw without a depth test" is also a stencil shadow or a full-screen pass.
 - Rule: leave those out, take the lens most draws use since the last depth clear, and have a trace that names the draw that ended the scene.
@@ -523,6 +546,10 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: a sound thread at 100% in a silent menu.
 - Model: MSR `shinobi/src/sound_cpu.cpp` (1.12 to 0.17 cores).
 
+**Loudness is shaped before the volume.** Night mode worked on absolute levels after the volume: at 10%, where it is wanted, it held nothing down.
+- Rule: mono, balance and night mode first, the volume last. Test at a low volume too.
+- Model: RR7 `host/src/audio.cpp` `gained`.
+
 **The same mix on every platform.** ARM fused multiply-adds because the flag never reached the sound library's target; maths libraries differ in the last bit; one unstable filter's NaN silenced everything.
 - Rule: set the flag on each target, bring your own exp, pow and log, turn non-finite values into silence per voice, and hash a battery of voices in CI.
 - Look: flags set as INTERFACE options nobody links.
@@ -536,14 +563,23 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 ### 3.5 Input
 
 **The shortcut that opens the menu also plays.** Back + Start paused the game, skipped a scene or dropped a coin.
-- Rule: the game sees neither button on the way to the menu. The first of the two is held back up to 150 ms, so leave it out where they are timed inputs. After the menu closes, nothing reaches the game until everything is let go.
+- Rule: the game sees neither button on the way to the menu. The first of the two is held back up to 150 ms, so leave it out where they are timed inputs. After the menu closes, what is still held reaches the game only once it is let go, the press that closed the menu included: control by control, and for 1.5 seconds at most, or one pedal that rests off zero blocks everything.
 - Look: where the shortcut is tested, and what the game reads in that frame.
-- Model: Toy `host/include/qilin/host/menu_shortcut.hpp` `game_buttons`.
+- Model: Toy `host/include/qilin/host/menu_shortcut.hpp` `game_buttons`; MKDD `mkdd/src/input.hpp` `LetGo`.
 
 **Presses shorter than a frame.** At 30 frames a second a quick tap fell between two reads.
 - Rule: keep a bit per control, set by the press, cleared once a read has shown it; not across a closed menu or lost focus.
 - Look: `SDL_GetKeyboardState` or `SDL_GetGamepadButton` at the read.
 - Model: Toy `host/src/display.cpp` `tapped_keys`; Road `platform/quick_presses.hpp`.
+
+**A mode that takes the controllers away from the menu.** The controller test couldn't test A and Start, as they closed it. Once the menu ignored them, closing it with the keyboard left it deaf to controllers for good.
+- Rule: such a state ends in the one function every way of closing goes through, and is asked for anew by each frame that draws the page. Hold a button for a second to leave, and say so on the page.
+- Look: a flag set by a page of the menu. Leave that page by Escape, F1, a touch, a lost controller and a restart.
+- Model: Barbie `recomp/runtime/ui/menu.hpp` `stop_trying`.
+
+**A key that works once.** `on && !exchange(was, on)` never sees the key let go, so the mute key silenced the game and never brought the sound back.
+- Rule: note the state on every pass, then decide. The test presses twice.
+- Model: MKDD `mkdd/src/main.cpp` `mute_was_held`.
 
 **Controllers that are there and do nothing.** Linux may not let the account read them; SDL doesn't know the pad; a wheel has no gamepad layout; the menu listens to the first pad only.
 - Rule: say "install steam-devices, connect it again" on screen; read `gamecontrollerdb.txt` from beside the game; give wheels a mapping; ask for all pads in the menu.
@@ -560,17 +596,17 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: time-outs added against something that hangs.
 - Model: Toy `host/include/qilin/host/rumble.hpp`.
 
-**A test that holds the wrong button passes.** Pedals were bound to buttons the game doesn't read, and the test pressed the same ones. A tap that wakes a remote was played, and the test demanded it.
+**A test that holds the wrong button passes.** Pedals were bound to buttons the game doesn't read, and the test pressed the same ones. A tap that wakes a remote was played, and the test demanded it; so did one for a rumble that ended after a sixth of its time.
 - Rule: assert the effect (the vehicle moved), and find out what the console does before writing the test.
 - Look: tests that share their table with the code.
 - Model: Bus `tokyobus/src/pad_wheel.cpp`; RHF `recomp/runtime/wpad.cpp` `wake`.
 
 ### 3.6 Files and saves
 
-**Leaving while the game saves.** The change to a card or the rename of a save waits on a timer or a thread. Closing the window, Quit, a restore's restart, the game's own reset, or Home on a phone ended the program first.
-- Rule: every way out finishes the save (up to a few seconds, the menu closed so that the game can go on), then ends. On a phone the save ends before the app parks. Where the console has a power button, press it.
+**Leaving while the game saves.** The change to a card or the rename of a save waits on a timer or a thread. Closing the window, Quit, a restore's restart, the game's own reset, or Home on a phone ended the program first. A save is several calls: ended between two of them, it is half made. And a menu left open for half a second made a save look done, as the quiet was measured by the host's clock.
+- Rule: every way out finishes the save (up to a few seconds, the menu closed and no pause left on, so that the game can go on), then ends. Whether one is under way is told by the game's own clock. On a phone the save ends before the app parks. Where the console has a power button, press it.
 - Look: list the ways out, and for each what is still queued: main loop, menu, restart, `OSReturnToMenu`, fatal stop, going into the background.
-- Model: Billy `billyhatcher/src/card.cpp` `card_finish_now` and `leave` in `main.cpp`; Punch `finish_saves`; Fit `press_power_button`.
+- Model: Billy `billyhatcher/src/card.cpp` `card_finish_now` and `leave` in `main.cpp`; AVF `flipper/src/menu.cpp` `restart_when_saved`; Punch `finish_saves`; Fit `press_power_button`.
 
 **One close counted as two.** SDL sends "window closed" and then "quit" for the last window. The second was taken for the player's impatience and ended the three seconds of grace.
 - Rule: flush the echo after the first.
@@ -587,10 +623,21 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: `remove` before the write that replaces it. Test by stopping after every step and starting again.
 - Model: GBTG `host/kernel_io.cpp` (`taken.bin`); Toad `runtime/save/include/nx/save/commit.hpp`.
 
-**A request that fails at every start.** A queued restore couldn't be carried out, stayed, and stopped each later start.
-- Rule: take a request once; set it aside as `.failed`, say so, start the game. Check the restored file once the whole start is done: a later step had copied the old one back.
+**A save cut in its middle.** The game empties its save as it opens it, then writes. A full disk, a crash or a power cut in between left half a save where the good one was; the copy lay unused in the history.
+- Rule: leave a note while a save is being changed, with a whole state of it and a checksum: the old one while the game writes, the new one once it is closed. It goes only after a sync that worked. If the close fails, or the next start finds the note and the save is a piece, put that state back and keep the piece. On a nearly full disk make the copy before the change, not beside it.
+- The mend can do worse than the fault: a note left behind put an older save over a newer, shorter one. Every way a save becomes whole or goes (closed, put back, renamed, deleted, open twice, unreadable for a moment) ends the note too. Test each.
+- Look: who puts something back without being asked?
+- Model: Road `recomp/runtime/host/kernel_io.cpp` `SaveNotes`, `recover_cut_saves`; GBTG `recomp/runtime/platform/saves.cpp` `mend_noted`.
+
+**The save fits, its copy doesn't.** In a long data folder on Windows the first save was written and every later one refused: the names in the history are 30 to 100 characters longer and passed 260. Eight repositories had it; in three more the history stayed empty. `longPathAware` helps only where the system has long paths switched on, and it comes with them off.
+- Rule: from about 100 characters on, use the data folder in the `\\?\` form, everywhere the same. That form takes no `/`: join part by part. Take it off for texts and for Explorer.
+- Look: the longest name the program makes itself; `+ "/` behind a folder. Test with a folder of 180 characters and save twice.
+- Model: Road `recomp/runtime/path.hpp` `long_folder`; Punch `runtime/include/qilin/path.hpp`, with `in_folder`.
+
+**A request that fails at every start, or works at every start.** A queued restore couldn't be carried out, stayed, and stopped each later start. Another was carried out, its request couldn't be deleted (a scanner held it), and each start put the old save over what had been played since.
+- Rule: take a request once, by a rename *before* the save is touched, and recognise one that was cut short; set it aside as `.failed`, say so, start the game. Check the restored file once the whole start is done: a later step had copied the old one back.
 - Look: files read at start-up that can end the start.
-- Model: Punch `punchout/src/save_history.cpp` (`restore-save.failed.txt`), `mii_db.cpp` `restored_from_history`.
+- Model: Punch `punchout/src/save_history.cpp` (`restore-save.failed.txt`), `mii_db.cpp` `restored_from_history`; RR7 `ridgeracer7/src/save_files.cpp` `apply_save_restores`.
 
 **Keep enough history, and don't lose the copy being asked for.** Five newest copies of a save are minutes of play in a game that saves often. A full disk stopped new copies; pruning removed the one just chosen.
 - Rule: beside the newest, one copy a day for a week; on a full disk drop the oldest; choosing and pruning share a lock; a restore is claimed before it is applied, so it can't run twice.
@@ -639,6 +686,10 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: every "from the next start", held against the place the value is read.
 - Model: Barbie `recomp/runtime/ui/menu.cpp`; Party `party/src/menu.cpp`, which says why a chosen card isn't used.
 
+**A button that sets more than it says.** "Balanced" also changed the frame rate and switched vsync back on, undoing "Least delay"; "Original", for comparing, took away the aid for colour-blind eyes.
+- Rule: the line under a button names all it sets. It leaves alone what another button set, and an aid somebody needs.
+- Model: Fit `fit/src/settings.cpp` `apply_preset`.
+
 **Refused once, refused for the whole run.** A resolution that didn't fit was remembered as refused. Going back and choosing it again did nothing, and the smoothing stayed lowered at every size.
 - Rule: asking for another value clears the refusal.
 - Look: `refused` flags, and who sets them back.
@@ -651,7 +702,7 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 
 **Translations left behind by new texts.** A new line stays English in every other language, and nobody notices.
 - Rule: one table of phrases, and a test that finds each text of the menu in it. Placeholders must agree in every language.
-- Look: a menu string that isn't in the table.
+- Look: a menu string that isn't in the table; a caption translated once and set again in English while the game runs; question marks where accents were.
 - Model: AVF `flipper/src/menu_text.hpp`, `menu_phrases.inc`; GBTG `recomp/runtime/ui/menu_phrases.inc`.
 
 **Error texts are for the person reading them.**
@@ -684,7 +735,7 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 - Model: GBTG `CMakeLists.txt` (memory and processors); Barbie Android `Compiles`.
 
 **Long paths.** A game deep in a folder tree fails on Windows, although the launcher works.
-- Rule: the game needs its own manifest with `longPathAware`; the launcher's doesn't count for it.
+- Rule: the game needs its own manifest with `longPathAware`; the launcher's doesn't count for it. Where Windows has long paths switched off, only the `\\?\` form helps (3.6).
 - Look: the manifest in the *built* game.
 - Model: Toad `tools/player-kit/game.manifest`.
 
@@ -743,12 +794,16 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 - Model: AVF Android `WorkService`; APB Android `DeviceBuild`, `DocumentTree`.
 
 **Android: two processes, one file.** App and game each keep preferences in memory, and the last writer wins with old values. The old game's process may still be alive at the next start, with all its globals.
-- Rule: one writer per file; end the old game's process before starting anew, after its save is finished; say why the game ended when the player is back.
+- Rule: one writer per file; end the old game's process before starting anew and before restoring saves, after its own save is finished; say why the game ended when the player is back.
 - Look: the same preferences name in two activities with different `android:process`.
 - Model: Fit Android `GameActivity` `GAME_CONTROLS`; Toy Android `endGameProcess`; AVF Android `GameExit`.
 
+**Android: another language or text size ends the game.** Changed while the game is in the background, they make a new activity, and SDL ends the process.
+- Rule: name every kind of change in the game activity's `configChanges`, `fontScale`, `locale`, `layoutDirection`, `fontWeightAdjustment` and `grammaticalGender` too.
+- Model: Party `AndroidManifest.xml`.
+
 **Android: uninstalling loses the saves.**
-- Rule: back up and restore in the app. A restore keeps what it replaces, and puts everything back if one file fails.
+- Rule: `hasFragileUserData` in the manifest, so that Android offers to keep them. Back up and restore in the app. A restore keeps what it replaces, and puts everything back if one file fails.
 - Look: an import that writes over the present save.
 - Model: Billy and MSR Android `SaveArchive`.
 
@@ -761,6 +816,9 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 
 **A copy is not the end of a fix.** The one who carries a fix reads it with fresh eyes: Barbie found that GBTG's cure for read-only saves missed files opened to write in place; Party found that AVF's import didn't put back what it had replaced when it failed half way; Punch found that a page watch it shares with five others could fault without end.
 - Rule: after carrying a fix, ask what the donor missed and take that back to the donor and to all who had copied it. A round of sharing ends only when that second pass is done.
+
+**A shared file changed in one place.** One copy mended without its master and its record made every job red; a patch applied with fuzz put lines into the wrong function without a word.
+- Rule: change the master, then carry it. Carry by exact text.
 
 **Lifted code changed: prove it on the disc.** A change to the recompiler that passes its unit tests can still lose a jump table in a real game.
 - Rule: translate the real disc with the old and the new version and explain every kind of difference: functions, jump tables, refused instructions, loops that now sleep.
@@ -781,6 +839,20 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 - Look: `sleep_for` and fixed file names in tests.
 - Model: AVF `host/tests/audio_transition_test.cpp`; RR7 `host/include/qilin/host/audio_pacer.hpp`, tested in virtual time.
 
+**A test in the player's own folder.** The tests wrote their caches into the real data folder and crashed where a real save lay.
+- Rule: every test gets a data folder of its own from the build file.
+- Model: MKDD `CMakeLists.txt`.
+
+**All tests pass, and the renderer isn't among them.** A plain configure left out everything that needs the launcher's option, the whole renderer too. Elsewhere a test for the European console was written and never registered.
+- Rule: after a change, see that the changed file was compiled and that a test which touches it ran.
+- Look: test programs without an `add_test`; options that are off in a plain configure.
+- Model: MKDD `CMakeLists.txt`, `--pal-sram`.
+
+**A job that always ends just in time.** A sanitizer job took 72 to 89 of its 90 minutes; on a slow runner it was stopped, and no test was at fault.
+- Rule: keep a third free. Before raising the limit: two files at a time, compiled files kept between runs, line numbers alone for generated tests.
+- Look: the longest job's time against its limit, also when it is green.
+- Model: Billy `.github/workflows/ci.yml`, `linux-x64-asan-ubsan`.
+
 **Compilers and sanitizers differ.** GCC 14 warns where Clang doesn't, and warnings are errors; MSVC folds a constant signalling NaN; the sanitizers' `operator new` ends the process at an impossible size instead of throwing.
 - Rule: check with a second compiler before pushing. Sanitizer jobs for what needs no game. Skip only the one case the sanitizer can't do, and say why there.
 - Look: which repository has no address or thread sanitizer job.
@@ -797,6 +869,10 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 **A workflow nobody starts goes stale.** The app's Java was compiled only for a release, and an error in it cost a version; a Mac workflow that was switched off left releases without Mac files.
 - Rule: everything a release needs is built on ordinary pushes, or at least once on the main branch before the tag.
 - Model: Barbie `.github/workflows/android-java.yml`; Billy `.github/workflows/player-kit.yml`, one release job that names what is missing.
+
+**A release for some systems only.** Four quick versions carried files for one or two systems and were marked as the latest: a new player with another computer found nothing, and not a word where to look. Their tags lay outside the main branch, on commits that switch the other systems off.
+- Rule: tag on main, for every system. If it must be one system only, don't mark it as the latest, and link the last complete release in its text.
+- Look: the newest tag against the version in `CMakeLists.txt` and the changelog's sections.
 
 **Make the rare thing certain.** A delay put into one thread turned a crash of one in 14,500 frames into one at once. A refused allocation, a held file and a lost device are switches in the same way.
 - Look: can the test bring the fault about without luck?
@@ -844,7 +920,7 @@ Graphics, sound, input:
 Player's side:
 
 - [ ] Settings: atomic writes, hand edits kept, unreadable told from missing, a test that walks every written key.
-- [ ] Saves: history, restore claimed once, read-only and held files, full disk.
+- [ ] Saves: history, restore claimed once, read-only and held files, full disk, a save cut in its middle, a data folder of 180 characters.
 - [ ] Log: version, system, card, driver, layers, settings that differ from the default; no personal data.
 - [ ] The unpacked download is run in CI on Windows, Linux and Mac, and the APK's libraries are checked.
 - [ ] A row in the table of this document, in all repositories.
@@ -857,8 +933,9 @@ Before the tag:
 - [ ] Every sister's fix that applies is in, or its absence has a written reason.
 - [ ] The whole test set passed once on this commit, and CI is green on **this** commit. A tag publishes even if CI failed.
 - [ ] The workflows of all systems are switched on and have run on the main branch lately, the app's Java and the Mac app included.
-- [ ] Version equal in `CMakeLists.txt`, the changelog's heading and the tag; `check-tag.sh` runs in every release workflow.
+- [ ] Version higher than every tag there is, those outside main included, and equal in `CMakeLists.txt`, the changelog's heading and the tag; `check-tag.sh` runs in every release workflow.
 - [ ] Changelog: *Unreleased* moved under the new version with its date, an empty *Unreleased* above, older sections equal to their tags, no two lines that contradict each other.
+- [ ] Nothing in changelog, README or release text about what wasn't tried. Faults that never were in a release aren't listed as mended.
 - [ ] README and in-game texts agree with the defaults and the oldest supported systems.
 - [ ] If lifted code changed, the changelog says that this update compiles the whole game once.
 - [ ] Settings, saves and caches of the last release load. The last release starts with files written by this one.
@@ -867,9 +944,9 @@ Before the tag:
 
 After the tag:
 
-- [ ] Count the files: Windows zip, Linux x86-64 and ARM64, Mac dmg and zip, Android APK. The iPad kit is inside the Mac app.
+- [ ] Count the files: Windows zip, Linux x86-64 and ARM64, Mac dmg and zip, Android APK (it needs the signing secrets in the repository). The iPad kit is inside the Mac app.
 - [ ] Missing file: run that workflow again on the tag. If the workflow stored in the tag is itself broken, make a new version; never move a tag.
 - [ ] Unpack one download and start it from a folder with a space and an accent in its name.
 - [ ] The launcher of the last release finds the update and compiles only what changed.
 - [ ] With many repositories, release two or three at a time and count before the next: a full queue makes jobs give up.
-- [ ] Write down what wasn't tried: phones, wheels, cards and systems nobody had at hand.
+- [ ] Tell the owner what wasn't tried: phones, wheels, cards and systems nobody had at hand. It doesn't go on the release page.

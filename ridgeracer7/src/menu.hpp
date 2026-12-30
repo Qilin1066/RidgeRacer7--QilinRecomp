@@ -162,6 +162,9 @@ private:
     uint32_t mute_held_ = 0;     // the pads' buttons held at the last look for the player's mute
     void live_input();
     bool testing_ = false;       // its part of the page is open: drawn all the time
+    bool was_testing_ = false;   // and was when the menu was last drawn: the controller is the test's, and moves nothing here
+    bool test_over_ = false;     // B held for a second: ended
+    uint64_t ending_ms_ = 0;     // since when B is held
     // An open menu that nobody touches is drawn four times a second.
     uint64_t active_ms_ = 0, built_ms_ = 0;
     bool resting_ = false, banner_shown_ = false, banner_changed_ = false;

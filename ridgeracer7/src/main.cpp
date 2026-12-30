@@ -63,6 +63,7 @@
 #include "renderer.hpp"
 #include "interpolation_cadence.hpp"
 #include "interpolation_ease.hpp"
+#include "let_go.hpp"
 #include "picture_schedule.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
@@ -1239,7 +1240,9 @@ int main(int argc, char** argv) {
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
             // The menu's input does not reach the game.
-            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed, menu.touch_state());
+            static rr7::LetGo let_go;  // (the press that closes the menu isn't the game's)
+            if (menu.is_open()) let_go.ask();
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state()), SDL_GetTicks());
             if (current != published_pad) {
                 rr7::set_pad_state(current);
                 published_pad = current;

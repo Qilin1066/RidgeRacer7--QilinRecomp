@@ -394,7 +394,7 @@ bool Menu::handle(const void* event) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             display_.focused() && !peek_ && capture_ < 0 && !wait_release_, SDL_GetTicks());
+                                             display_.focused() && !peek_ && capture_ < 0 && !wait_release_ && !(open_ && testing_), SDL_GetTicks());
     // Not while another window has the keyboard: controllers send their events whichever window has it, so Back and
     // Start pressed in another program would open this menu and pause the game.
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
@@ -892,6 +892,9 @@ void Menu::tick() {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
+    // The controllers' test: what is pressed is shown, and moves nothing here.
+    if (open_ && testing_) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    else if (capture_ < 0 && !wait_release_) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     if (!s_.mute.empty()) {
         uint32_t mine = 0;
         for (const Binding& b : s_.mute) mine |= b.kind == Binding::kPad ? b.pad : b.kind == Binding::kMouse ? uint32_t{host::kPadClick} : 0u;
@@ -955,7 +958,7 @@ void Menu::tick() {
     ImGui::NewFrame();
     menu_finger_scroll();
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == TouchControls::Show::All);
-    testing_ = false;  // (live_input says so again: not once another page is shown)
+    was_testing_ = std::exchange(testing_, false);  // (live_input says so again: not once another page is shown)
     if (open_ && !peek_ && arranging_) draw_arranging();
     else if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
@@ -1273,8 +1276,14 @@ void Menu::draw_menu() {
 
 // What the controllers do now: which of the DualShock 3's controls they press, each one's sticks, triggers and battery.
 void Menu::live_input() {
+    // (Shut when it wasn't on show a moment ago, or B was held: found open by the menu's next opening or a return to this
+    // page, it would have the controller at once.)
+    if (!was_testing_ || test_over_) ::ImGui::SetNextItemOpen(false);
     testing_ = ImGui::TreeNode("Test the controllers");
+    if (!testing_ || !was_testing_) ending_ms_ = 0, test_over_ = false;
     if (!testing_) return;
+    ImGui::TextDisabled("Hold B (Circle) for a second to end the test. Until then the controller doesn't move the menu.");
+    bool ending = false;
     const uint32_t down = display_.buttons_for_menu();
     std::string pressed;
     for (unsigned c = 0; c <= Settings::kMuteRow; ++c)
@@ -1292,8 +1301,9 @@ void Menu::live_input() {
         int charge = -1;
         if (const SDL_PowerState power = SDL_GetGamepadPowerInfo(pad, &charge); charge >= 0 && power != SDL_POWERSTATE_NO_BATTERY) {
             ImGui::SameLine();
-            ImGui::TextDisabled(power == SDL_POWERSTATE_ON_BATTERY ? "battery %d%%" : "battery %d%%, charging", charge);
+            ImGui::TextDisabled(power == SDL_POWERSTATE_CHARGING ? "battery %d%%, charging" : "battery %d%%", charge);
         }
+        ending = ending || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
         const auto axis = [&](SDL_GamepadAxis a) { return float(SDL_GetGamepadAxis(pad, a)) / 32767.0f; };
         const float xs[] = {axis(SDL_GAMEPAD_AXIS_LEFTX), axis(SDL_GAMEPAD_AXIS_RIGHTX)}, ys[] = {axis(SDL_GAMEPAD_AXIS_LEFTY), axis(SDL_GAMEPAD_AXIS_RIGHTY)},
                     ts[] = {axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};
@@ -1312,6 +1322,9 @@ void Menu::live_input() {
         ImGui::Dummy(ImVec2(r * 7.0f, 2 * r));
     }
     SDL_free(ids);
+    if (!ending) ending_ms_ = 0;
+    else if (ending_ms_ == 0) ending_ms_ = SDL_GetTicks();
+    else if (SDL_GetTicks() - ending_ms_ >= 1000) test_over_ = true;
     ImGui::TextDisabled("A stick resting outside the inner ring drifts: raise the dead zone.");
     ImGui::TreePop();
 }
@@ -1551,6 +1564,7 @@ void Menu::display_page() {
         ImGui::SameLine();
         if (ImGui::Button("Least delay")) least_delay(s_), chosen();
         ImGui::TextDisabled("Light: as the game draws it. Balanced: smoother edges and a sharper road. Best: twice the resolution too, from the next start. "
+                            "All three: the game's own 60 pictures a second. "
                             "Least delay: no pictures between the game's, no vsync (the picture may tear) and no extra sound latency.");
     }
 

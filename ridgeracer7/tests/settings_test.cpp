@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "last_stop.hpp"
+#include "let_go.hpp"
 #include "pause.hpp"
 #include "qilin/host/pad.hpp"
 #include "settings.hpp"
@@ -73,6 +74,19 @@ HostInput keys(std::initializer_list<const char*> held) {
 }  // namespace
 
 int main() {
+    // The press that closes the menu isn't the game's: no button until all are let go, a second and a half at most.
+    {
+        rr7::PadState cross;
+        cross.digital2 = 0x40, cross.pressure[6] = 255, cross.left_x = 200;
+        rr7::LetGo let_go;
+        check(let_go.look(cross, 0) == cross, "nothing was asked: the pad as it is");
+        let_go.ask();
+        const rr7::PadState kept = let_go.look(cross, 5000);
+        check(kept.digital2 == 0 && kept.pressure[6] == 0 && kept.left_x == 200, "held since the menu: no button, the stick at once");
+        check(let_go.look({}, 5100) == rr7::PadState{} && let_go.look(cross, 5200) == cross, "let go and pressed again: the game's");
+        let_go.ask();
+        check(let_go.look(cross, 6000) != cross && let_go.look(cross, 7499) != cross && let_go.look(cross, 7500) == cross, "held on: as it is after a second and a half");
+    }
     {
         rr7::Settings display;
         display.render_resolution = 3;

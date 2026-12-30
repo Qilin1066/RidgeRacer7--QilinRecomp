@@ -39,6 +39,7 @@
 
 #include "computer.hpp"
 #include "gcm.hpp"
+#include "graphics_care.hpp"
 #include "guest_thread.hpp"
 #include "kernel_sched.hpp"
 #include "last_stop.hpp"
@@ -50,6 +51,7 @@
 #include "save_files.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/capture.hpp"
 #include <SDL3/SDL.h>
 
@@ -649,6 +651,12 @@ int main(int argc, char** argv) {
     o.monitor = settings.monitor;
     o.picture = rr7::picture_of(settings);
     host::Gpu::prefer(settings.gpu);
+    if (std::FILE* const kept = qilin::open_file(data_folder / rr7::kGraphicsCareFile, "rb")) {
+        std::array<char, 1024> text;
+        const size_t bytes = std::fread(text.data(), 1, text.size(), kept);
+        std::fclose(kept);
+        if (const auto care = rr7::care_from_text({text.data(), bytes})) host::Gpu::careful_with(care->vendor, care->device, care->driver, care->level);
+    }
     if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
     g_start.settings = std::chrono::steady_clock::now();
@@ -717,7 +725,7 @@ int main(int argc, char** argv) {
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
     if (rr7::renderer_render_scale() != settings.render_resolution)
-        settings_problems.push_back("This graphics device cannot use the requested render resolution. Using 1x.");
+        settings_problems.push_back("This graphics device cannot use the requested render resolution, or its driver stopped again and again. Using " + std::to_string(rr7::renderer_render_scale()) + "x.");
     if (requested_width > 1.0f && rr7::renderer_widescreen() == 1.0f)
         settings_problems.push_back("This graphics device cannot use widescreen at this render resolution. Using 16:9.");
     display.set_pipeline_cache(rr7::renderer_pipeline_cache());
@@ -1018,6 +1026,19 @@ int main(int argc, char** argv) {
         if (!graphics_gone) {
             std::erase_if(losses, [&](const auto& t) { return now - t > std::chrono::minutes(2); });
             losses.push_back(now);
+            rr7::renderer_note_loss();
+            // Made again more carefully each time, and from the second in two minutes at every start, until the driver is
+            // another (graphics_care.hpp).
+            {
+                const host::Gpu& gpu = display.gpu();
+                const rr7::GraphicsCare care{gpu.properties.vendorID, gpu.properties.deviceID, gpu.properties.driverVersion, rr7::next_care(gpu.care, losses.size())};
+                host::Gpu::careful_with(0, 0, 0, care.level);
+                if (losses.size() == 2) {
+                    const bool kept = host::cache_file::write(data_folder / rr7::kGraphicsCareFile, rr7::to_text(care));
+                    qilin::rt::log(kept ? "this card and driver are drawn with carefully from now on, at the next starts too (%s)" : "%s couldn't be written",
+                                   rr7::kGraphicsCareFile);
+                }
+            }
             if (losses.size() >= 3)
                 qilin::rt::fatal("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the game again. If it keeps "
                                  "happening, update the graphics driver.");
@@ -1083,10 +1104,16 @@ int main(int argc, char** argv) {
         if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
 #endif
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
-        if (const bool gone = !quiet && settings.pause_unfocused && !display.focused(); gone != away) {
+        if (const bool gone = !quiet && settings.pause_unfocused && !display.focused() && (away || flips > 0); gone != away) {
+            // (Not before the first picture: it would stand on a black screen, with nothing to say why.)
             away = gone;
             qilin::rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             rr7::request_pause(away, rr7::PauseFor::unfocused);
+#if defined(__ANDROID__)
+            menu.notify(away ? "Paused: another app is in front. Touch the picture to go on." : "", away ? uint64_t{1} << 40 : 0);
+#else
+            menu.notify(away ? "Paused: another window is in front." : "", away ? uint64_t{1} << 40 : 0);
+#endif
         }
 #endif
         if (const unsigned pads = display.pad_count(); pads != pads_there) {
@@ -1095,6 +1122,7 @@ int main(int argc, char** argv) {
             pads_there = pads;
         }
 #if defined(QILIN_IOS) || defined(__ANDROID__)
+        if (display.take_low_memory()) rr7::renderer_low_memory();
         if (display.in_background()) {
             if (!park_in_background(display, main_passes)) {
                 rr7::little_time_left();

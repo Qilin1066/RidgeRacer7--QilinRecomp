@@ -676,7 +676,7 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
     return last_pipeline_ = p;
 }
 
-void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder) {
+void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder, bool anew) {
     gpu_ = &gpu, layout_ = layout, depth_format_ = depth_format, folder_ = folder;
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i) shaders_[qilin::rt::kTranslatedShaders[i].key] = &qilin::rt::kTranslatedShaders[i];
     // The attributes' formats the GPU reads from a vertex buffer: the floats every attribute can be given as must be there;
@@ -725,7 +725,8 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             std::memcpy(&h, file.data(), sizeof h);
             const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
             const CacheHeader want = cache_header(gpu, body.size(), h.hash);
-            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body, cache_on_disk_ = {h.bytes, h.hash};
+            if (anew) qilin::rt::log("renderer: the pipelines are made anew after the lost device, without the driver's cache on disk");
+            else if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body, cache_on_disk_ = {h.bytes, h.hash};
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }
@@ -824,7 +825,7 @@ void PipelineCache::stop() {
     work_.notify_all();
     if (!thread_.joinable()) return;
     thread_.join();
-    save(true);
+    if (!host::device_lost()) save(true);  // (a driver that has just failed isn't asked for its cache)
 }
 
 void PipelineCache::make_pipelines() {

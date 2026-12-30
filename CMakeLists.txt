@@ -793,6 +793,11 @@ target_link_libraries(ridgeracer7_draw_state_test PRIVATE qilin_host qilin_rt qi
 if(NOT QILIN_REAL_MSVC)
     set_source_files_properties(ridgeracer7/tests/draw_state_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
+# The cameras' constants found in any build, what a GPU's image size allows, depth surfaces resized, a stopped driver remembered.
+add_executable(ridgeracer7_picture_rules_test ridgeracer7/tests/picture_rules_test.cpp)
+target_include_directories(ridgeracer7_picture_rules_test PRIVATE recomp/src ridgeracer7/src)
+target_link_libraries(ridgeracer7_picture_rules_test PRIVATE qilin_recomp qilin_host qilin_rt qilin_warnings)
+add_test(NAME ridgeracer7_picture_rules_test COMMAND ridgeracer7_picture_rules_test)
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
 set_tests_properties(ridgeracer7_draw_state_test ridgeracer7_draw_state_fallback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -822,8 +827,11 @@ set_tests_properties(ridgeracer7_rsx_copied_reflections PROPERTIES ENVIRONMENT "
 # A race's frames with a game's thread writing over each as its label allows: the same work given to the GPU by the RSX in
 # one thread and in two (rsx_render_thread.hpp), again and again.
 add_test(NAME ridgeracer7_rsx_race COMMAND ridgeracer7_rsx_bench --race --frames 2 --repeat 10)
+# Twice the resolution and widescreen on a GPU that blits to no depth format, as AMD's drivers say (#53).
+add_test(NAME ridgeracer7_rsx_scaled COMMAND ridgeracer7_rsx_bench --scaled)
 # The graphics device lost in the middle of it, over and over: the renderer let go of and made again, and the frames going on.
-add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10)
+add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10
+    --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_recovery_cache")
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
 add_test(NAME ridgeracer7_rsx_cold COMMAND ridgeracer7_rsx_bench --cold)

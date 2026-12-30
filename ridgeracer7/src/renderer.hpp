@@ -193,7 +193,8 @@ struct Draw : DrawState, DrawTextures, DrawFormats, DrawOwn {
 // The device to draw with, and the lock every use of its queue takes (the window's presentation uses the queue too).
 // `pipeline_folder`: where the pipelines made are recorded, with the driver's pipeline cache, for the next start to make
 // them ahead (renderer_pipelines.hpp; the data folder; empty: nowhere).
-// Recovery copies render targets before sampling to avoid re-entering the direct sampling path after a device loss.
+// `recovering`: after a lost device: drawn more carefully (host::Gpu::care, and a step of it whatever the device was made with),
+// and without the driver's pipeline cache on disk.
 void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder = {}, bool recovering = false);
 // Anisotropic filtering at least this (1, 2, 4, 8 or 16; the settings' `anisotropy`) for the game's mipmapped, filtered
 // textures, where the GPU has it: the game's own asks are kept where higher. Any thread; from the next draw.
@@ -210,8 +211,8 @@ void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation);
 // Whether this GPU can run FSR 3 (storage images without a format); false before renderer_start.
 bool renderer_fsr3_available();
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
-// that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
-// formats (they go to and from guest memory at the game's size, through an image of that size).
+// that many times larger in each direction. Before renderer_start, which takes the most that fits where the GPU's images
+// can't be that large.
 void renderer_set_render_scale(uint32_t scale);
 uint32_t renderer_render_scale();
 void renderer_set_original_display(bool original);
@@ -244,6 +245,11 @@ bool renderer_started();
 // renderer whole, leaving guest memory touchable as it stands; renderer_start then makes another, on the device made again.
 // What draws waits meanwhile, inside its next call, until host::device_made_again.
 void renderer_let_go();
+// The system runs out of memory: half the textures kept, those long unused, are let go at the next flushes. Any thread.
+void renderer_low_memory();
+// Says in the log what is known of the loss, before that: the driver's own report (VK_EXT_device_fault), and with care the
+// rendering instance the GPU was in. From the window's thread; waits a second at most for who draws to come out.
+void renderer_note_loss();
 // For a wait inside the present sink (the game held at a flip): nothing of the renderer's is used while it lasts.
 void renderer_while_away(const std::function<void()>& wait);
 // Draws it, into a batch: surfaces stay on the GPU until the batch is flushed. Then what was drawn is written back to guest

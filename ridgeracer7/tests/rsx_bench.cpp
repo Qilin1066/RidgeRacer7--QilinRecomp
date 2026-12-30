@@ -40,6 +40,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
@@ -234,6 +235,9 @@ std::unordered_map<VkPipeline, PipelineRecord> g_pipelines;
 std::unordered_map<VkShaderModule, uint64_t> g_modules;  // each module's code, hashed (not its handle: modules may be made in any order)
 std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g_module_constants;  // a vertex program's constants read: runs, [first, end)
 uint64_t g_pipelines_made = 0;
+uint32_t g_pipeline_cache_loads = 0;
+bool g_scaled = false;  // --scaled: 2x and widescreen on a GPU that blits to no depth format (AMD's drivers)
+uint32_t g_marks = 0;   // numbers the renderer had the GPU write (vkCmdFillBuffer)
 
 // What the command buffer has bound and set, for the digest at each draw.
 struct Bound {
@@ -497,6 +501,10 @@ void stub_vulkan() {
     vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
         p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
     };
+    vkCmdFillBuffer = [](VkCommandBuffer, VkBuffer b, VkDeviceSize offset, VkDeviceSize size, uint32_t word) {
+        if (size != 4) qilin::rt::fatal("a mark of other than a word");
+        std::memcpy(g_buffers.at(b)->memory + offset, &word, 4), ++g_marks;
+    };
     vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
         *out = fake_handle<VkImage>();
         if (g_float_textures) g_image_formats[*out] = info->format;
@@ -604,6 +612,7 @@ void stub_vulkan() {
             if (!info->pInitialData || info->initialDataSize != 32) return VK_ERROR_INITIALIZATION_FAILED;
             const auto data = std::span(static_cast<const uint8_t*>(info->pInitialData), info->initialDataSize);
             if (!std::ranges::all_of(data, [](uint8_t byte) { return byte == 0; })) return VK_ERROR_INITIALIZATION_FAILED;
+            ++g_pipeline_cache_loads;
         }
         return *out = fake_handle<VkPipelineCache>(), VK_SUCCESS;
     };
@@ -1535,7 +1544,7 @@ struct Acts {
             if (depth == Depth::draw) rr7::renderer_flush("a flip");
             return;
         case 0x1d94: {
-            if (depth != Depth::draw) return;
+            if (depth != Depth::draw || g_scaled) return;  // (--scaled: the surfaces are read in as guest memory has them)
             const rr7::RsxState& st = *s;
             rr7::Clear c;
             c.x1 = st[0x0200] >> 16, c.y1 = st[0x0204] >> 16;
@@ -1875,15 +1884,74 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
     return true;
 }
 
+// Surfaces twice the game's size and a third wider where the GPU can't blit to a depth format (--scaled): the render resolution
+// and the width are as asked (they were refused, #53), and a depth surface goes from guest memory into its image and back
+// unchanged, no blit asked for.
+std::map<VkImage, std::array<std::vector<uint8_t>, 2>> g_depth_images;  // the depth aspect's bytes and the stencil's
+void stub_depth_images() {
+    vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat format, VkFormatProperties* p) {
+        p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
+        if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) p->optimalTilingFeatures &= ~VkFormatFeatureFlags{VK_FORMAT_FEATURE_BLIT_DST_BIT};
+        if (format == VK_FORMAT_D24_UNORM_S8_UINT) *p = {};
+    };
+    vkCmdBlitImage = [](VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t count, const VkImageBlit* blits, VkFilter) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (blits[i].dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) qilin::rt::fatal("a blit to a depth format the GPU can't blit to");
+    };
+    vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer buffer, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const VkBufferImageCopy& c = copies[i];
+            const bool stencil = c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) continue;
+            if (c.imageOffset.y || c.bufferOffset % 4) qilin::rt::fatal("a depth surface uploaded in part, or from no multiple of four");
+            const uint8_t* const from = g_buffers.at(buffer)->memory + c.bufferOffset;
+            g_depth_images[image][stencil].assign(from, from + size_t{c.imageExtent.width} * c.imageExtent.height * (stencil ? 1 : 4));
+        }
+    };
+    vkCmdCopyImageToBuffer = [](VkCommandBuffer, VkImage image, VkImageLayout, VkBuffer buffer, uint32_t count, const VkBufferImageCopy* copies) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const VkBufferImageCopy& c = copies[i];
+            const bool stencil = c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) continue;
+            const size_t row = size_t{c.imageExtent.width} * (stencil ? 1 : 4), at = row * static_cast<size_t>(c.imageOffset.y), bytes = row * c.imageExtent.height;
+            const std::vector<uint8_t>& held = g_depth_images.at(image)[stencil];
+            if (at + bytes > held.size()) qilin::rt::fatal("more of a depth surface read back than was uploaded");
+            std::memcpy(g_buffers.at(buffer)->memory + c.bufferOffset, held.data() + at, bytes);
+        }
+    };
+}
+bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
+    if (rr7::renderer_render_scale() != 2 || !(rr7::renderer_widescreen() > 1.3f))
+        return std::fprintf(stderr, "2x and widescreen are refused: %ux, %.3f\n", rr7::renderer_render_scale(), static_cast<double>(rr7::renderer_widescreen())), false;
+    // (Depths a float holds exactly, a stencil of their own beside each other, no two rows alike.)
+    uint8_t* const depth = rr7::guest_memory() + rr7::kRsxLocal + kDepth;
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x) put_be32(depth + size_t{y} * kPitch + size_t{x} * 4, (y * 7919 + x * 104729 + 1) << 8 | ((x ^ y) & 0xff));
+    const std::vector<uint8_t> before(depth, depth + size_t{kPitch} * kHeight);
+    Acts acts;
+    acts.s = &s, acts.depth = Depth::draw;
+    run_frame(s, acts, bytes);
+    rr7::renderer_flush("the end");
+    if (g_depth_images.empty()) return std::fprintf(stderr, "no depth surface was read in from guest memory\n"), false;
+    // (Gone from guest memory, so that what is there after is what was written back.)
+    rr7::renderer_guest_access(rr7::kRsxLocal + kDepth, uint64_t{kPitch} * kHeight);
+    size_t wrong = 0;
+    for (size_t i = 0; i < before.size(); ++i) wrong += before[i] != depth[i];
+    if (wrong) return std::fprintf(stderr, "%zu bytes of a depth surface changed on their way through a larger image\n", wrong), false;
+    std::printf("2x and widescreen without depth blits: a depth surface in and out of its image, the same\n");
+    return true;
+}
+
 // The graphics device lost while a race is drawn (--race --lost), wherever in a frame it falls, in one thread and in two: the
 // frames go on to their end while another thread, as the window's does, has the renderer let go of and made again; and what
 // the copy path used after a reset produces the same frames as normal sampling.
-bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uint32_t repeats) {
+bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uint32_t repeats,
+                 const std::filesystem::path& pipelines) {
     namespace host = qilin::host;
     const auto make_again = [&](bool recovering) {
         rr7::renderer_let_go();
         end_device();
-        rr7::renderer_start(gpu, queue, {}, recovering);
+        rr7::renderer_start(gpu, queue, pipelines, recovering);
     };
     race_frames(s, 2, 8, false, false);
     const auto start = std::make_unique<rr7::RsxState>(s);
@@ -1896,6 +1964,9 @@ bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uin
         return race_frames(s, 8, 14, split, false);
     };
     const uint64_t one = fresh(false, /*recovering=*/false);
+    const auto cache_loads = g_pipeline_cache_loads;
+    if (!pipelines.empty() && !cache_loads)
+        return std::fprintf(stderr, "device-loss test did not load a pipeline cache before recovery\n"), false;
     host::recover_lost_devices(true);
     std::atomic<bool> over{false};
     std::atomic<uint32_t> losses{0};
@@ -1924,7 +1995,15 @@ bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uin
     over = true;
     window.join();
     host::recover_lost_devices(false);
+    if (!g_marks) return std::fprintf(stderr, "a renderer made again after a lost device doesn't mark where the GPU is\n"), false;
     const uint64_t again = fresh(true, /*recovering=*/true);
+    // (Made ahead all the same: made one by one as the draws need them, each was a hitch, and none was recorded for the next start.)
+    rr7::renderer_let_go(), end_device(), rr7::renderer_start(gpu, queue, pipelines, /*recovering=*/true);
+    rr7::renderer_pipelines_wait();
+    if (!pipelines.empty() && !rr7::renderer_counters().pipelines_ahead)
+        return std::fprintf(stderr, "no pipelines were made ahead after a lost device\n"), false;
+    if (g_pipeline_cache_loads != cache_loads)
+        return std::fprintf(stderr, "device recovery reloaded a pipeline cache\n"), false;
     if (!losses || again != one)
         return std::fprintf(stderr, "a race after %u lost devices: digest %016llx, not %016llx\n", losses.load(), static_cast<unsigned long long>(again),
                             static_cast<unsigned long long>(one)), false;
@@ -2717,6 +2796,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
         else if (a == "--lost") lost = true;
+        else if (a == "--scaled") g_lazy = g_scaled = true;
         else if (a == "--session") g_lazy = g_cold = session = true;
         else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--surfaces") g_lazy = surfaces = true;
@@ -2728,7 +2808,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -2763,6 +2843,11 @@ int main(int argc, char** argv) {
     gpu.max_anisotropy = g_optional_features == OptionalFeatures::supported ? 4.0f : 1.0f;
     gpu.properties.limits.maxSamplerLodBias = 2.0f;
     gpu.texture_bc1 = g_cold;
+    if (g_scaled) {
+        stub_depth_images();
+        gpu.properties.limits.maxImageDimension2D = gpu.properties.limits.maxFramebufferWidth = 16384;
+        rr7::renderer_set_render_scale(2), rr7::renderer_set_widescreen(4.0f / 3.0f);
+    }
     static std::mutex queue;
     rr7::renderer_start(gpu, queue, pipelines);
     rr7::renderer_pipelines_wait();
@@ -2782,7 +2867,8 @@ int main(int argc, char** argv) {
     if (!verify_kept_state(s)) return 1;
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
-    if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats) ? 0 : 1;
+    if (g_scaled) return verify_scaled(s, bytes) ? 0 : 1;
+    if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats, pipelines) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {
         if (session) return verify_session(s) ? 0 : 1;

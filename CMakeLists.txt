@@ -220,7 +220,7 @@ target_include_directories(ridgeracer7_pad_import_test PRIVATE recomp/src runtim
 target_link_libraries(ridgeracer7_pad_import_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_pad_import_test COMMAND ridgeracer7_pad_import_test)
 add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_test.cpp
-    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp
+    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/computer.cpp
     runtime/src/memory.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)

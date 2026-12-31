@@ -65,13 +65,6 @@ std::string sysctl_text(const char* name) {
 }
 }  // namespace
 
-uint64_t program_memory() {
-    std::ifstream in("/proc/self/statm");
-    uint64_t all = 0, resident = 0;
-    const long page = sysconf(_SC_PAGESIZE);
-    return in >> all >> resident && page > 0 ? resident * static_cast<uint64_t>(page) : 0;
-}
-
 std::string system_name() { return "Apple's system " + sysctl_text("kern.osproductversion"); }
 std::string processor_name() {
     const std::string name = sysctl_text("machdep.cpu.brand_string");
@@ -115,6 +108,12 @@ std::string processor_name() {
         if (name.size() > 100) name.resize(100);
     }
     return name.empty() ? "unknown processor" : name;
+}
+uint64_t program_memory() {
+    std::ifstream in("/proc/self/statm");
+    uint64_t all = 0, resident = 0;
+    const long page = sysconf(_SC_PAGESIZE);
+    return in >> all >> resident && page > 0 ? resident * static_cast<uint64_t>(page) : 0;
 }
 
 #endif

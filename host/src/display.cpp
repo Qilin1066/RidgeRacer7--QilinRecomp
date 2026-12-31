@@ -284,6 +284,7 @@ struct Display::Impl {
     // The system's word on the app itself (app_event_watch), and what is done as it goes (set_background_step).
     std::thread::id loop_thread;  // the one that made the window: SDL's events come on it, inside poll
     bool app_watched = false;
+    std::atomic<bool> low_memory{false};  // (take_low_memory)
     bool surface_stale = false;  // (Android: the app was away, and the system took its native window: made again before the next picture)
     std::function<void()> on_background;
     static bool SDLCALL app_event_watch(void* user, SDL_Event* event);
@@ -647,8 +648,14 @@ struct Display::Impl {
         VkSurfaceKHR next = VK_NULL_HANDLE;
         if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &next)) {
             if (!has_window()) return false;
-            die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+            // (Refused while there is a window: its last user, the surface before it or the system's own transition, may still
+            // have it. Asked again as long as a surface lost again and again is.)
+            const auto time = surface_refused.failed(std::chrono::steady_clock::now());
+            if (time > std::chrono::seconds(30)) die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+            if (time == time.zero()) say("the window's surface can't be made yet (%s): trying for half a minute", SDL_GetError());
+            return false;
         }
+        surface_refused.worked();
         surface = next;
 #else
         surface = make_sdl_surface(gpu.instance, window);
@@ -693,7 +700,7 @@ struct Display::Impl {
 
     // The window's images refused for the moment: tried again a frame later, and the game stops only once they have been
     // refused for ten seconds (one refusal ended it).
-    detail::FailingFor images_refused;
+    detail::FailingFor images_refused, surface_refused;
     static constexpr auto kRefusedFor = std::chrono::seconds(10);
     bool swapchain_refused(VkResult result, const char* what) {
         if (!detail::swapchain_refused_for_now(result)) return false;
@@ -1917,6 +1924,7 @@ bool Display::fullscreen() const { return impl_->window != nullptr; }  // the wh
 #else
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
 #endif
+bool Display::take_low_memory() { return impl_->low_memory.exchange(false); }
 bool Display::in_background() const { return impl_->background; }
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of 60 Hz (or of 59.94) within 0.5%, or with
@@ -2060,8 +2068,8 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
             say("the app is in front again: the game goes on");
         }
         break;
-    case SDL_EVENT_WILL_ENTER_FOREGROUND:
-    case SDL_EVENT_LOW_MEMORY: break;
+    case SDL_EVENT_LOW_MEMORY: d.low_memory.store(true); break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND: break;
     default: return true;
     }
     // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)

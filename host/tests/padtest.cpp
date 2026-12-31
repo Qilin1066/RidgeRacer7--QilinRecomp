@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -249,6 +250,10 @@ int main() {
         d.poll();
         check(!d.in_background() && steps == 1, "... and after the next poll");
         d.set_background_step({});
+        // Out of memory, told to the watches only too, and from a thread that isn't the window's on Android.
+        check(!d.take_low_memory(), "memory enough");
+        std::thread(SDL_OnApplicationDidReceiveMemoryWarning).join();
+        check(d.take_low_memory() && !d.take_low_memory(), "the system out of memory: told, once");
     }
 
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");

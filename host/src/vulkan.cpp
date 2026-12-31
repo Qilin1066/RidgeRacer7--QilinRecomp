@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -294,6 +295,43 @@ namespace {
 std::string g_preferred;
 }  // namespace
 void Gpu::prefer(const std::string& name) { g_preferred = name; }
+namespace {
+struct {
+    uint32_t vendor = 0, device = 0, driver = 0;
+    unsigned level = 0;
+} g_careful;
+}  // namespace
+void Gpu::careful_with(uint32_t vendor, uint32_t device, uint32_t driver, unsigned level) { g_careful = {vendor, device, driver, level}; }
+
+std::string device_fault(const Gpu& gpu) {
+    if (!gpu.fault_reports || !vkGetDeviceFaultInfoEXT) return {};
+    VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (vkGetDeviceFaultInfoEXT(gpu.device, &counts, nullptr) != VK_SUCCESS) return {};
+    std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor(counts.vendorInfoCount);
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addresses.data(), info.pVendorInfos = vendor.data();
+    const VkResult r = vkGetDeviceFaultInfoEXT(gpu.device, &counts, &info);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return {};
+    // (Its strings end within their arrays, or a driver's fault is one more.)
+    const auto text = [](const char (&from)[VK_MAX_DESCRIPTION_SIZE]) { return std::string(from, strnlen(from, sizeof from)); };
+    std::string said = text(info.description);
+    for (size_t i = 0; i < std::min<size_t>(counts.addressInfoCount, 8); ++i) {
+        static constexpr const char* kKinds[] = {"no address", "an invalid read", "an invalid write", "an invalid execution", "the instruction pointer", "the instruction pointer (invalid)", "the instruction pointer (fault)"};
+        const auto kind = static_cast<size_t>(addresses[i].addressType);
+        char line[128];
+        std::snprintf(line, sizeof line, "; %s at %016llx (to within %llu)", kind < std::size(kKinds) ? kKinds[kind] : "an address",
+                      static_cast<unsigned long long>(addresses[i].reportedAddress), static_cast<unsigned long long>(addresses[i].addressPrecision));
+        said += line;
+    }
+    for (size_t i = 0; i < std::min<size_t>(counts.vendorInfoCount, 8); ++i) {
+        char line[64];
+        std::snprintf(line, sizeof line, " (%llx, %llx)", static_cast<unsigned long long>(vendor[i].vendorFaultCode), static_cast<unsigned long long>(vendor[i].vendorFaultData));
+        said += "; " + text(vendor[i].description) + line;
+    }
+    return said;
+}
 
 bool Gpu::overlay_layer(const std::string& name) {
     for (const char* start : kOverlayLayers) {
@@ -551,6 +589,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     VkPhysicalDeviceFeatures have{};
     vkGetPhysicalDeviceFeatures(g.physical, &have);
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+    if (g_careful.level && (!g_careful.vendor || (g_careful.vendor == g.properties.vendorID && g_careful.device == g.properties.deviceID &&
+                                                  g_careful.driver == g.properties.driverVersion)))
+        g.care = g_careful.level;
+    f2.features.robustBufferAccess = g.care ? VK_TRUE : VK_FALSE;
     f2.features.logicOp = have.logicOp;
     f2.features.wideLines = have.wideLines;
     f2.features.largePoints = have.largePoints;
@@ -596,7 +638,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     {
         const char* off = std::getenv("QILIN_NO_DYNAMIC_BLEND");
-        if (!(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        if (g.care < 2 && !(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             const bool has2 = has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
             feds3.pNext = has2 ? &feds2 : nullptr;
             VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feds3};
@@ -673,6 +715,19 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             fm5.pNext = f13.pNext;
             f13.pNext = &fm5;
             dext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        }
+    }
+    // Optional: what the driver knows of a lost device (device_fault).
+    VkPhysicalDeviceFaultFeaturesEXT ffault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (has_extension(g.physical, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ffault};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (ffault.deviceFault) {
+            g.fault_reports = true;
+            ffault.deviceFaultVendorBinary = VK_FALSE;
+            ffault.pNext = f13.pNext;
+            f13.pNext = &ffault;
+            dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         }
     }
 #if defined(__APPLE__)

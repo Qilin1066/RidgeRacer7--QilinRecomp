@@ -58,6 +58,9 @@ public:
     // foreground", as of the last poll). Nothing is presented meanwhile (the system allows no GPU work there): the
     // caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // iPadOS and Android said since the last call that memory runs out: what can be made again is to be given back, or the
+    // system ends the app.
+    bool take_low_memory();
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
     // word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);

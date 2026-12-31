@@ -5,8 +5,10 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <string>
 #include <vector>
 
+#include "banner.hpp"
 #include "camera_constants.hpp"
 #include "elf.hpp"
 #include "graphics_care.hpp"
@@ -91,6 +93,17 @@ void care() {
         check(!rr7::care_from_text(bad), "a damaged file is nothing");
     check(rr7::next_care(0, 1) == 1 && rr7::next_care(1, 2) == 2 && rr7::next_care(2, 1) == 2 && rr7::next_care(0, 0) == 0, "a step more careful with each loss, never less");
 }
+
+void banner() {
+    rr7::Banner b;
+    check(!b.any(0), "nothing said, nothing shown");
+    b.say("the save wasn't written", 1000, 20'000), b.pause("paused");
+    check(std::string(b.note(5000)) == "the save wasn't written" && std::string(b.paused()) == "paused", "a pause beside another word, which stays");
+    b.pause("");
+    check(std::string(b.note(5000)) == "the save wasn't written" && !*b.paused() && b.any(5000) && !b.any(21'000), "the game goes on: the word is there for its time");
+    b.pause("paused");
+    check(b.any(uint64_t{1} << 50), "a pause is said for as long as it lasts");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -105,7 +118,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), depth_rows(), care();
+    cameras(), sizes(), depth_rows(), care(), banner();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

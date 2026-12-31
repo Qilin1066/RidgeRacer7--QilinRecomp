@@ -288,8 +288,13 @@ void Menu::follow_scale() {
 
 void Menu::notify(const std::string& text, uint64_t ms) {
     if (!ok_) return;
-    banner_ = text;
-    banner_until_ = SDL_GetTicks() + ms;
+    banner_.say(text, SDL_GetTicks(), ms);
+    banner_changed_ = true;
+}
+
+void Menu::pause_note(const std::string& why) {
+    if (!ok_) return;
+    banner_.pause(why);
     banner_changed_ = true;
 }
 
@@ -913,7 +918,7 @@ void Menu::tick() {
         finish_capture();
         capture_stuck_ = false;
     }
-    const bool banner = !banner_.empty() && SDL_GetTicks() < banner_until_;
+    const bool banner = banner_.any(SDL_GetTicks());
     if (!open_ && !hint_ && !banner && !s_.performance_overlay && !touch) {
         drawn_ = false;
         touch_drawn_ = {};
@@ -1202,7 +1207,8 @@ void Menu::draw_banner() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 10.0f, size.x - 4 * pad));
-    ImGui::TextUnformatted(banner_.c_str());
+    if (const char* const note = banner_.note(SDL_GetTicks()); *note) ImGui::TextUnformatted(note);
+    if (*banner_.paused()) ImGui::TextUnformatted(banner_.paused());
     ImGui::PopTextWrapPos();
     ImGui::End();
 }

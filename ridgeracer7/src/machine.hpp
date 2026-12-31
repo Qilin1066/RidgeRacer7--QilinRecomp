@@ -134,6 +134,8 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions);
 // From now on an exception nothing catches (std::terminate) is reported as a fault is (fault.cpp), to the console and
 // the log, instead of ending the program without a word. For the start of main: before the game's code is known.
 void report_uncaught();
+// Before the game's own exit with an error (any code but 0): said as a stop is, with where in the game it was. Returns.
+void report_game_ended(int code);
 // RR7_PROFILE (a development aid, kernel.cpp): every millisecond, where each guest thread is (inside which system call,
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();
@@ -301,5 +303,6 @@ uint32_t try_allocate(uint32_t size, uint32_t alignment);
 // The bytes from `address` to the end of the block sys_memory_allocate gave that holds it, or UINT64_MAX if no such block
 // holds it (other memory: the runtime's, the stacks, the RSX's).
 uint64_t heap_room(uint32_t address);
+bool host_refused_memory();  // whether the computer once had no memory left for the game (memory.cpp)
 
 }  // namespace rr7

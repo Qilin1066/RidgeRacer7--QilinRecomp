@@ -17,6 +17,7 @@
 #include "guest_clock.hpp"
 #include "import_names.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/quit_request.hpp"
 #include "qilin/rt/dispatch.hpp"
@@ -157,7 +158,10 @@ void on_system_call(Cpu& c, uint32_t pc) {
         return;
     }
     const qilin::SystemCallName* name = qilin::system_call_name(number);
-    fatal("system call %u (%s) at %08x, which this runtime doesn't provide yet", number, name ? std::string(name->name).c_str() : "no name", pc);
+    // (The one group the game's program holds and the runtime has not is sys_fs_*, 801 to 834, of the C library's own files,
+    // which the game doesn't open: its files go through cellFs. ENOSYS is the system's own answer to a call it doesn't have.)
+    note_left_out("system call %u (%s) at %08x, which this runtime doesn't provide: the game is told so", number, name ? std::string(name->name).c_str() : "no name", pc);
+    c.r[3] = kEnosys;
 }
 
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal("at %08x: %s (LR %08x)", pc, why, static_cast<uint32_t>(c.lr)); }
@@ -177,10 +181,11 @@ uint64_t on_time_base(Cpu&) {
 }
 
 // The game asked the FPSCR for a rounding mode other than to nearest, non-IEEE mode or an exception enabled: lifted
-// floating point rounds to nearest and raises nothing, so this stops rather than go on differently.
+// floating point rounds to nearest and raises nothing, and goes on so. (Its program has one such place, the C library's, which
+// gives back the mode it read.)
 void on_fpscr_mode(Cpu& c, uint32_t pc) {
-    fatal("at %08x: the FPSCR set to %08x (rounding mode %u, non-IEEE %u, enables %02x), which this runtime doesn't provide", pc, c.fpscr, c.fpscr & 3,
-          (c.fpscr >> 2) & 1, (c.fpscr >> 3) & 0x1f);
+    note_left_out("at %08x: the FPSCR set to %08x (rounding mode %u, non-IEEE %u, enables %02x), which this runtime doesn't provide", pc, c.fpscr, c.fpscr & 3,
+                  (c.fpscr >> 2) & 1, (c.fpscr >> 3) & 0x1f);
 }
 
 const qilin::rt::CpuHooks kHooks{on_call, on_system_call, on_trap, on_time_base, on_fpscr_mode};
@@ -352,7 +357,7 @@ bool try_commit(uint32_t address, uint32_t size) {
 }
 
 void commit(uint32_t address, uint32_t size) {
-    if (!try_commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
+    if (!try_commit(address, size)) fatal("the computer has no memory left to give the game: %u bytes refused, at %08x. Close other programs, or let the system manage the size of its page file.", size, address);
 }
 
 bool prefault(uint32_t address, uint32_t size, const char* what) {

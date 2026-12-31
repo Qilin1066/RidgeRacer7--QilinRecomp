@@ -46,7 +46,11 @@ void sys_ppu_thread_get_id(Cpu& c) {
 }
 
 // sys_process_exit(status): the process ends.
-void sys_process_exit(Cpu& c) { exit_process(static_cast<int>(c.r[3])); }
+void sys_process_exit(Cpu& c) {
+    const auto code = static_cast<int>(c.r[3]);
+    report_game_ended(code);
+    exit_process(code);
+}
 
 // sys_prx_exitspawn_with_level(level): the libraries' (PRX modules') end before the process's, which the game's exit() calls
 // first (000103c8, from its exit at 000103f0) and then goes on to end the process. The system's libraries are the
@@ -67,7 +71,74 @@ void cellSysmoduleUnloadModule(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// ---- cellL10n: text from one encoding to another ----
+
+constexpr uint64_t kConverted = 0, kSourceIllegal = 1, kNoRoom = 2;
+
+// One character of UTF-16 at `source` (of `units` left) as UTF-8 in `bytes`; the units it took, or 0 where it is no character.
+uint32_t utf8_of(uint32_t source, uint64_t units, bool pairs, uint8_t (&bytes)[4], uint32_t& size) {
+    const auto unit = [&](uint32_t i) { return static_cast<uint32_t>(guest_memory()[source + 2 * i] << 8 | guest_memory()[source + 2 * i + 1]); };
+    uint32_t ch = unit(0), took = 1;
+    if (ch >= 0xd800 && ch < 0xe000) {
+        if (!pairs || ch >= 0xdc00 || units < 2 || (unit(1) & 0xfc00) != 0xdc00) return 0;
+        ch = 0x10000 + ((ch & 0x3ff) << 10) + (unit(1) & 0x3ff), took = 2;
+    }
+    size = ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4;
+    if (size == 1) return bytes[0] = static_cast<uint8_t>(ch), took;
+    for (uint32_t i = size - 1; i; --i, ch >>= 6) bytes[i] = static_cast<uint8_t>(0x80 | (ch & 0x3f));
+    bytes[0] = static_cast<uint8_t>((0xf00 >> size) | ch);
+    return took;
+}
+
+bool guest_has(uint32_t address, uint64_t size) { return address && address + size <= (uint64_t{1} << 32); }
+
+// UCS2stoUTF8s(const uint16_t* source, uint32_t* its characters, uint8_t* out, uint32_t* its room): both counts become what
+// was used. (After the game's text entry, sysutil.cpp.)
+void UCS2stoUTF8s(Cpu& c) {
+    const auto source = static_cast<uint32_t>(c.r[3]), units_at = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]), room_at = static_cast<uint32_t>(c.r[6]);
+    c.r[3] = kSourceIllegal;
+    if (!guest_has(units_at, 4) || !guest_has(room_at, 4)) return;
+    const uint32_t units = load32(units_at), room = load32(room_at);
+    if (!guest_has(source, uint64_t{units} * 2) || (room && !guest_has(out, room))) return;
+    uint32_t read = 0, written = 0;
+    uint64_t result = kConverted;
+    for (; read < units; ++read) {
+        uint8_t bytes[4];
+        uint32_t size = 0;
+        if (!utf8_of(source + 2 * read, units - read, false, bytes, size)) {
+            result = kSourceIllegal;
+            break;
+        }
+        if (size > room - written) {
+            result = kNoRoom;
+            break;
+        }
+        std::memcpy(guest_memory() + out + written, bytes, size);
+        written += size;
+    }
+    store32(units_at, read);
+    store32(room_at, written);
+    c.r[3] = result;
+}
+
+// UTF16toUTF8(const uint16_t* source, uint32_t* the units it took, uint8_t* out, uint32_t* the bytes written): one character.
+void UTF16toUTF8(Cpu& c) {
+    const auto source = static_cast<uint32_t>(c.r[3]), units_at = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]), size_at = static_cast<uint32_t>(c.r[6]);
+    c.r[3] = kSourceIllegal;
+    if (!guest_has(source, 4) || !guest_has(units_at, 4) || !guest_has(out, 4) || !guest_has(size_at, 4)) return;
+    uint8_t bytes[4];
+    uint32_t size = 0;
+    const uint32_t took = utf8_of(source, 2, true, bytes, size);
+    if (!took) return;
+    std::memcpy(guest_memory() + out, bytes, size);
+    store32(units_at, took);
+    store32(size_at, size);
+    c.r[3] = kConverted;
+}
+
 constexpr NativeImport kImports[] = {
+    {"cellL10n", "UCS2stoUTF8s", UCS2stoUTF8s},
+    {"cellL10n", "UTF16toUTF8", UTF16toUTF8},
     {"sysPrxForUser", "sys_initialize_tls", sys_initialize_tls},
     {"cellSysmodule", "cellSysmoduleLoadModule", cellSysmoduleLoadModule},
     {"cellSysmodule", "cellSysmoduleUnloadModule", cellSysmoduleUnloadModule},

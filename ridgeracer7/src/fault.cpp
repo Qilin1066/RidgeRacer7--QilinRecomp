@@ -482,6 +482,22 @@ void __cdecl on_abort(int) { report_from_here("an abort (std::abort: a check in 
 
 }  // namespace
 
+// The game ended itself with an error, its own abort() most often (a failed check, an exception its code catches nowhere). Its
+// window only went away, with nothing to say why.
+void report_game_ended(int code) {
+    if (!code) return;
+    begin_report();
+    char what[160];
+    std::snprintf(what, sizeof what, "the game ended itself with code %d (%s)", code,
+                  host_refused_memory() ? "the computer had no memory left to give it: close other programs, or let the system manage its page file"
+                                        : "its own program found something wrong");
+    describe(what, 0, false);
+    uintptr_t frames[62];
+    print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    if (!qilin::host::settle_writes()) qilin::rt::crash_line("  (a file was still being written when the game ended)");
+    qilin::rt::show_stop(g_stop_reason);
+}
+
 void report_uncaught() {
     std::set_terminate(on_terminate);
 #if defined(_WIN32)

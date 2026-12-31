@@ -11,13 +11,17 @@
 // asks how much there is (system call 352), so it matters, and is to be
 // confirmed against RPCS3.*
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
+#include <thread>
 
 #include "gcm.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -25,7 +29,9 @@ namespace rr7 {
 
 namespace {
 
-constexpr uint32_t kHeapStart = 0x20000000u, kHeapEnd = 0x30000000u;  // where the addresses come from
+constexpr uint32_t kHeapStart = 0x20000000u, kHeapEnd = 0x40000000u;  // where the addresses come from
+// (More than twice what the game may have in all: in the 256 MiB there were, gaps left between blocks freed out of order could
+// refuse it a large one it had the memory for, and it ends itself when it is refused.)
 constexpr uint32_t kUserMemory = 0x0D500000u;                         // what the game may have in all
 constexpr uint64_t kPage1M = 0x400, kPage64K = 0x200;                 // the flags' page sizes
 constexpr uint64_t kEalign = 0x80010010u;
@@ -40,6 +46,20 @@ struct Container {
 std::map<uint32_t, Block> g_blocks;
 std::map<uint32_t, Container> g_containers;
 uint32_t g_next_container = 0x3F000001u;
+
+// The computer refused the memory: a moment may free some (another program's end, a page file that grows), and the game, told
+// there is none, ends itself. So it is asked again for two seconds. (report_game_ended says it was this.)
+std::atomic<bool> g_host_refused{false};
+bool commit_patiently(uint32_t at, uint32_t bytes) {
+    if (try_commit(at, bytes)) return true;
+    for (int i = 0; i < 40; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (try_commit(at, bytes)) return true;
+    }
+    g_host_refused.store(true, std::memory_order_relaxed);
+    qilin::rt::log("the computer has no memory left to give the game: %u bytes refused (close other programs, or let the system manage the size of its page file)", bytes);
+    return false;
+}
 
 bool output_span(uint32_t address, uint32_t size) {
     return address && uint64_t{address} + size <= (uint64_t{1} << 32);
@@ -82,6 +102,8 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         total = container->second.size;
     }
     if (size > total - *used) {
+        note_left_out("the game asks for %llu bytes of memory and has %u left%s: it is told there is none", static_cast<unsigned long long>(size), total - *used,
+                      from_container ? " in the container" : "");
         c.r[3] = kEnomem;
         return;
     }
@@ -94,13 +116,14 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         at = std::max(at, (address + block.size + page - 1) & ~(page - 1));
     }
     if (at >= kHeapEnd || size > kHeapEnd - at) {
+        note_left_out("the game asks for %llu bytes of memory, and no gap between its blocks is as large: it is told there is none", static_cast<unsigned long long>(size));
         c.r[3] = kEnomem;
         return;
     }
     const auto bytes = static_cast<uint32_t>(size);
     try {
         auto block = g_blocks.emplace(at, Block{bytes, from_container ? cid : 0}).first;
-        if (!try_commit(at, bytes)) {
+        if (!commit_patiently(at, bytes)) {
             g_blocks.erase(block);
             c.r[3] = kEnomem;
             return;
@@ -254,6 +277,8 @@ constexpr NativeSystemCall kCalls[] = {
 }  // namespace
 
 std::span<const NativeSystemCall> memory_system_calls() { return kCalls; }
+
+bool host_refused_memory() { return g_host_refused.load(std::memory_order_relaxed); }
 
 uint64_t heap_room(uint32_t address) {
     const std::lock_guard lock(g_mutex);

@@ -570,6 +570,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         }
     }
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
+    leave_out_memory(g.memory);
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -638,7 +639,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     {
         const char* off = std::getenv("QILIN_NO_DYNAMIC_BLEND");
-        if (g.care < 2 && !(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        if (!g.care && !(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             const bool has2 = has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
             feds3.pNext = has2 ? &feds2 : nullptr;
             VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feds3};

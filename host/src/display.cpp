@@ -90,6 +90,21 @@ VkSurfaceKHR make_metal_surface(VkInstance instance, void* window) {
 }
 #endif
 
+// Tests: QILIN_TEST_SURFACE_LOST=<n>[,<n>...] finds the window's surface lost as its n-th image is asked for (from 1).
+bool lose_surface_now() {
+    static const char* const asked = std::getenv("QILIN_TEST_SURFACE_LOST");
+    if (!asked) return false;
+    static long images = 0;
+    ++images;
+    for (const char* v = asked; *v;) {
+        char* end = nullptr;
+        if (std::strtol(v, &end, 10) == images) return true;
+        if (end == v) return false;
+        v = *end == ',' ? end + 1 : end;
+    }
+    return false;
+}
+
 void need_format(const Gpu& gpu, VkFormat f, VkFormatFeatureFlags want, const char* what) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &p);
@@ -674,7 +689,16 @@ struct Display::Impl {
         surface_refused.worked();
         surface = next;
 #else
-        surface = make_sdl_surface(gpu.instance, window);
+        VkSurfaceKHR next = VK_NULL_HANDLE;
+        if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &next)) {
+            // (A driver being updated, or a desktop changing hands: asked again for half a minute, as Android's is.)
+            const auto time = surface_refused.failed(std::chrono::steady_clock::now());
+            if (time > std::chrono::seconds(30)) die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+            if (time == time.zero()) say("the window's surface can't be made yet (%s): trying for half a minute", SDL_GetError());
+            return false;
+        }
+        surface_refused.worked();
+        surface = next;
 #endif
         VkBool32 can = VK_FALSE;
         const VkResult support = vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
@@ -683,7 +707,11 @@ struct Display::Impl {
             return false;
         }
         check(support, "vkGetPhysicalDeviceSurfaceSupportKHR");
-        if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
+        if (!can) {
+            // Another device may: as after a lost one, all is made again on one that can (without that, the end).
+            say("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
+            check(VK_ERROR_DEVICE_LOST, "the window's surface");
+        }
         say("the window's surface was lost: made again");
         return true;
     }
@@ -1069,6 +1097,8 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, full_screen);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, options.maximized && !full_screen);
+        // (Tests: a window nobody sees, drawn to as any other.)
+        if (const char* v = std::getenv("QILIN_TEST_HIDDEN_WINDOW"); v && *v == '1') SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
 #endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
@@ -1684,7 +1714,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         // next only ask (no wait, and none for the last present, which isn't shown either) until an image comes again,
         // paced as a minimised window is: the quarter second is paid once, not by every pass of the main loop (four a
         // second, and the controller read as seldom).
-        const VkResult r =
+        const VkResult r = lose_surface_now() ? VK_ERROR_SURFACE_LOST_KHR :
             vkAcquireNextImageKHR(d.gpu.device, d.swapchain, d.acquire_stuck || present_timed_out ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
         acquired_result = r;
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);

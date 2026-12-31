@@ -11,6 +11,7 @@
 #include "qilin/host/display_names.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
+#include "qilin/host/vulkan.hpp"
 #include "swapchain.hpp"
 
 namespace {
@@ -38,6 +39,18 @@ int main() {
             "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
         check(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7", "the controller, and neither keyboard nor mouse");
         check(listed_pads("").empty(), "an empty list");
+    }
+    {
+        // AMD's list: its types for finding faults have the properties asked for too, and may not be used without a feature.
+        VkPhysicalDeviceMemoryProperties m{};
+        constexpr VkMemoryPropertyFlags kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, kSeen = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        m.memoryTypeCount = 4;
+        m.memoryTypes[0].propertyFlags = kLocal | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+        m.memoryTypes[1].propertyFlags = kLocal, m.memoryTypes[2].propertyFlags = kSeen;
+        m.memoryTypes[3].propertyFlags = kLocal | VK_MEMORY_PROPERTY_PROTECTED_BIT;
+        leave_out_memory(m);
+        check(!(m.memoryTypes[0].propertyFlags & kLocal) && !(m.memoryTypes[3].propertyFlags & kLocal), "memory that needs a feature of its own is found by no search");
+        check(m.memoryTypes[1].propertyFlags == kLocal && m.memoryTypes[2].propertyFlags == kSeen, "the rest is as it was");
     }
     {
         const auto at = [](int ms) { return ShowWatch::Time{} + std::chrono::hours(1) + std::chrono::milliseconds(ms); };

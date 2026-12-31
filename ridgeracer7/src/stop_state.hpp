@@ -43,6 +43,7 @@ inline void flipped() {
 
 // The game's main memory (memory.cpp), bytes.
 inline std::atomic<uint32_t> memory_used{0}, memory_most{0}, memory_all{0}, memory_refused{0};
+inline std::atomic<bool> computer_refused{false};  // one of those by the computer, not by the console's own amount
 inline void memory_now(uint32_t used, uint32_t all) {
     memory_used.store(used, std::memory_order_relaxed), memory_all.store(all, std::memory_order_relaxed);
     if (used > memory_most.load(std::memory_order_relaxed)) memory_most.store(used, std::memory_order_relaxed);
@@ -113,6 +114,8 @@ void report(Say say) {
                       memory_most.load(std::memory_order_relaxed) >> 20, memory_refused.load(std::memory_order_relaxed));
         say(text);
     }
+    // (The game seldom looks whether it was given what it asked for: it writes at 0, or ends itself.)
+    if (computer_refused.load(std::memory_order_relaxed)) say("the computer had refused the game memory before: that is most likely why it stopped");
     char places[480];
     reads.write(places, sizeof places);
     if (places[0]) std::snprintf(text, sizeof text, "read last: %s", places), say(text);

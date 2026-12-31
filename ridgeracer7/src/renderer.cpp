@@ -38,8 +38,10 @@
 #include "texture_forms.hpp"
 #include "image_pool.hpp"
 #include "interpolation_cadence.hpp"
+#include "gcm.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
+#include "left_out.hpp"
 #include "render_formats.hpp"
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
@@ -1823,7 +1825,7 @@ VkFormat surface_format(uint32_t format, uint32_t& bytes) {
     switch (format) {
     case 8: bytes = 4; return VK_FORMAT_R8G8B8A8_UNORM;   // A8R8G8B8
     case 13: bytes = 4; return VK_FORMAT_R32_SFLOAT;      // F_X32
-    default: fatal("a colour surface of format %u, which the renderer doesn't draw yet", format);
+    default: leave_out("a colour surface of format %u, which the renderer doesn't draw yet", format);
     }
 }
 
@@ -1880,20 +1882,6 @@ const qilin::rt::TranslatedShader& vertex_shader(const Draw& d) {
         r.last_vertex_program = d.vertex_program;
     }
     return *r.last_vertex_shader;
-}
-
-// A draw the renderer can't do, found before anything of it is done: left out and said once, and the game goes on. (Each of
-// these ended the game, for one picture's part.) Thrown to renderer_draw.
-struct DrawLeftOut {};
-[[noreturn]] QILIN_PRINTF(1, 2) void leave_out(const char* format, ...) {
-    char text[512];
-    va_list arguments;
-    va_start(arguments, format);
-    std::vsnprintf(text, sizeof text, format, arguments);
-    va_end(arguments);
-    static std::set<std::string> said;  // (only the RSX's thread draws)
-    if (said.size() < 100 && said.insert(text).second) qilin::rt::log("renderer: a draw is left out: %s", text);
-    throw DrawLeftOut{};
 }
 
 // The program whose key (shaders.hpp: its microcode's hash, the inline constants left out) the microcode's is.
@@ -1974,10 +1962,32 @@ void check_textures(const TextureUnits& textures, uint32_t units) {
         if (std::memcmp(&seen, &t, sizeof t) == 0) continue;
         if (const auto extent = texture_extent(t); !extent)
             leave_out("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
+        else if (!rsx_can_read(t.address, *extent))
+            leave_out("texture %u (at %08x, format %08x, %ux%u) runs off the end of the memory the RSX has", u, t.address, t.format, t.rect >> 16, t.rect & 0xffff);
         if (const auto layout = texture_layout(t); !layout)
             leave_out("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, layout.error().c_str());
         if (const auto fields = decode_sampler(t); !fields) leave_out("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
         seen = t;
+    }
+}
+
+// The vertices a draw reads are such as the renderer takes and lie in the RSX's memory, likewise looked at first. (An index
+// out of its place names millions of vertices, or some past the end of memory: the RSX fetches that one from nowhere, and
+// here it ended the game, or asked the computer for gigabytes.)
+void check_vertices(const Draw& d, uint32_t attributes) {
+    constexpr uint64_t kMostBytes = uint64_t{512} << 20;  // (the most of a race's draws take is a few megabytes)
+    if (uint64_t{d.count} * 16 * static_cast<uint32_t>(std::popcount(attributes)) > kMostBytes)
+        leave_out("a draw of %u vertices from %u", d.count, d.first);
+    if (!d.count) return;
+    for (; attributes; attributes &= attributes - 1) {
+        const auto a = static_cast<size_t>(std::countr_zero(attributes));
+        const uint32_t format = d.attribute_format[a], stride = (format >> 8) & 0xff;
+        if (!((format >> 4) & 0xf)) continue;  // (no array)
+        if (!decodable_attribute(format)) leave_out("a vertex attribute of type %u and size %u, which the renderer doesn't take", format & 0xf, (format >> 4) & 0xf);
+        const uint64_t from = uint64_t{d.attribute_address[a]} + uint64_t{d.first} * stride, bytes = vertex_source_span(format, stride, d.count);
+        if (from + bytes > (uint64_t{1} << 32) || !rsx_can_read(static_cast<uint32_t>(from), bytes))
+            leave_out("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, run off the end of the memory the RSX has", static_cast<unsigned>(a), d.count, d.first,
+                      d.attribute_address[a], stride);
     }
 }
 
@@ -5182,13 +5192,14 @@ static void draw_now(const Draw& d) {
     // (A surface of no width or height draws nothing, as a clear of one does: it made a Vulkan image of 0 texels and
     // divided by its size for the window's mapping.)
     if (!d.color.width || !d.color.height) return;
-    if (!d.vertex_program) fatal("an RSX draw has no vertex microcode");
+    if (!d.vertex_program) leave_out("a draw with no vertex program");
     const qilin::rt::TranslatedShader& vs = vertex_shader(d);
     const uint8_t* fragment_bytes = nullptr;  // the fragment program's, in the draw or in guest memory
     const TextureUnits* textures = nullptr;  // the units as the program samples them (fragment_shader)
     static TextureUnits flat_textures;
     const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes, textures, flat_textures);
     check_textures(*textures, fs.textures & 0xffffu);
+    check_vertices(d, vs.inputs & 0xffffu);
     if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
@@ -5333,6 +5344,7 @@ static void draw_now(const Draw& d) {
     static const bool no_depth_range = std::getenv("RR7_NO_DEPTH_RANGE") != nullptr;
     if (!d.state_version || settled.version != d.state_version || settled.primitive != d.primitive) {
         settled.version = 0, settled.batch = UINT64_MAX;
+        if (const auto refused = refused_state(d)) leave_out("a draw with %s", refused->c_str());
         const auto found = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
         if (!found) leave_out("a draw of %s, which the renderer doesn't take yet", found.error().c_str());
         settled.raster = *found;
@@ -5826,12 +5838,9 @@ static void draw_now(const Draw& d) {
             run += room;
             continue;
         }
-        if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
-        // Check the bytes read by the attribute, including the components of a zero-stride array.
+        // (Bytes the RSX has, of a format the renderer takes: check_vertices.)
         const uint64_t first_address = uint64_t{d.attribute_address[a]} + uint64_t{d.first} * stride;
         const uint64_t source_span = vertex_source_span(format_word, stride, d.count);
-        if (d.count && first_address + source_span > (uint64_t{1} << 32))
-            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
         const uint32_t address = static_cast<uint32_t>(first_address);
         const uint8_t* from = guest_memory() + address;
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
@@ -6399,7 +6408,7 @@ void renderer_draw(const Draw& d) {
         if (d.kept_indices && g_kept_of != g_let_go.load()) return;
         try {
             draw_now(d);
-        } catch (const DrawLeftOut&) {
+        } catch (const LeftOut&) {  // (found before anything of it is done)
         }
     });
 }
@@ -6407,12 +6416,17 @@ void renderer_draw(const Draw& d) {
 static void clear_now(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
+    if (c.color && (c.depth || c.stencil) && overlaps(c.depth_surface.address, surface_bytes(c.depth_surface), c.color_surface.address, surface_bytes(c.color_surface))) {
+        // (Two pictures in one place: the RSX leaves some mix of both there. The colour's is the one shown.)
+        note_left_out("a clear's depth surface at %08x, which overlaps its colour surface at %08x: only the colour is cleared", c.depth_surface.address, c.color_surface.address);
+        Clear colour = c;
+        colour.depth = colour.stencil = false;
+        return clear_now(colour);
+    }
     Renderer& r = *g_renderer;
     if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;
     SurfaceEntry* depth = c.depth || c.stencil ? &depth_entry(r, c.depth_surface) : nullptr;
-    if (target && depth && overlaps(c.depth_surface.address, surface_bytes(c.depth_surface), c.color_surface.address, surface_bytes(c.color_surface)))
-        fatal("a clear's depth surface overlaps its colour surface");
     if ((target && touched_overlap(r, c.color_surface.address, surface_bytes(c.color_surface), target)) ||
         (depth && touched_overlap(r, c.depth_surface.address, surface_bytes(c.depth_surface), depth)))
         renderer_flush("a surface overlapping one drawn");

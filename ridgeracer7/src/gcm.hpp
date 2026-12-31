@@ -23,6 +23,10 @@ const RsxSetup& rsx_setup();
 // The address of an offset in the memory the RSX reads commands and data
 // from (the game's mapped memory); 0 if nothing is mapped there.
 uint32_t rsx_io_address(uint32_t offset);
+// Whether `bytes` from guest address `address` on are all in the RSX's memory or all in its mapping of the game's; and whether
+// a draw can read them: also where they run past the mapping into other memory the game was given.
+bool rsx_has(uint32_t address, uint64_t bytes);
+bool rsx_can_read(uint32_t address, uint64_t bytes);
 
 // Starts the RSX (rsx.cpp): from now on commands between get and put are run.
 void start_rsx();

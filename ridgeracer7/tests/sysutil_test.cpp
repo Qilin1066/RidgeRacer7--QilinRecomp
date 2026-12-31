@@ -211,6 +211,25 @@ int main() {
               rr7::load32(state) == UINT32_MAX, "NP offline queries preserve guest output");
     check(call(np_term) == 0 && call(offline_queries.front(), {state}) == 0x8002aa01,
           "NP offline queries honor teardown");
+    // What needs a connection answers that there is none (each ended the game).
+    for (const char* name : {"sceNpScoreInit", "sceNpBasicGetEvent", "sceNpMatchingCreateCtx", "sceNpSignalingCreateCtx"})
+        check(call(name, {state}) == 0x8002aa0c, "a network service is offline");
+    for (const char* name : {"socket", "bind", "sendto", "recvfrom", "socketclose"}) check(static_cast<int64_t>(call(name)) < 0, "sockets fail");
+
+    // The on-screen keyboard is one the player closes. The game sets the function for its events only after opening it, and
+    // unloads it from that function.
+    constexpr auto open_keyboard = "cellOskDialogLoadAsync", close_keyboard = "cellOskDialogUnloadAsync";
+    check(call(close_keyboard, {result}) != 0, "no keyboard to close");
+    const size_t keyboard_from = callbacks.size();
+    check(call(open_keyboard, {0, params, params}) == 0 && call(open_keyboard, {0, params, params}) != 0, "one keyboard at a time");
+    check(call(reg, {3, 200, 33}) == 0 && call(poll) == 0, "the function for its events, set after");
+    const auto told = [&](size_t from, uint64_t status) {
+        return std::any_of(callbacks.begin() + static_cast<std::ptrdiff_t>(from), callbacks.end(), [&](const Registers& r) { return r[2] == status && r[4] == 33; });
+    };
+    check(told(keyboard_from, 0x502) && told(keyboard_from, 0x503), "the keyboard is loaded and finished with");
+    rr7::store32(result, 0);
+    const size_t closed = callbacks.size();
+    check(call(close_keyboard, {result}) == 0 && rr7::load32(result) == 1 && call(poll) == 0 && told(closed, 0x504), "the keyboard is cancelled, then gone");
 
     // The system's error dialog (OK) and taking a dialog away (both stopped the game).
     constexpr auto open_error = "cellMsgDialogOpenErrorCode", abort_dialog = "cellMsgDialogAbort";

@@ -138,6 +138,16 @@ int main() {
     check(call(352, {out}) == 0 && rr7::load32(out + 4) == total - mib, "physical budget charged only once");
     check(call(342, {container}) == rr7::kEbusy && call(349, {heap}) == 0 &&
           call(343, {out, container}) == 0 && rr7::load32(out + 4) == mib, "free returns to its own container");
+    {
+        // Blocks freed out of order leave gaps, none as large as the next block: the addresses go on past 256 MiB. (The game ends
+        // itself when it is refused memory it has.)
+        std::vector<uint32_t> blocks;
+        for (uint32_t i = 0; i < 100; ++i) check(call(348, {mib * 2, 0x400, out}) == 0, "two megabytes"), blocks.push_back(rr7::load32(out));
+        for (uint32_t i = 0; i < 100; i += 2) check(call(349, {blocks[i]}) == 0, "every other one freed");
+        check(call(348, {mib * 90, 0x400, out}) == 0 && rr7::load32(out) >= blocks.back() + mib * 2, "and ninety together are still to be had");
+        check(call(349, {rr7::load32(out)}) == 0, "freed");
+        for (uint32_t i = 1; i < 100; i += 2) check(call(349, {blocks[i]}) == 0, "the others freed");
+    }
     check(rr7::heap_room(heap) == 0 && call(325, {container}) == 0 && call(352, {out}) == 0 &&
           rr7::load32(out + 4) == total, "freed address rejected and container reservation returned");
     check(call(348, {page, 0x200, out}) == 0 && rr7::load32(out) == heap &&

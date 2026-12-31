@@ -25,6 +25,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Choosing a car no longer ends the game with error code 1 (#49, #54). It happened when the next car was ready before the last one was gone: scrolling through the cars in Arcade mode, or taking the second car in the Grand Prix. The change in 0.19.1 didn't mend it.
 - A picture's part the renderer can't draw is left out and named in the log. It ended the game, as in #43.
+- The same goes for everything else the game can ask of the graphics chip: a surface, a blend or a vertex format the renderer has not, vertices or textures that run off the end of memory, a command it doesn't know.
+- The on-screen keyboard, everything that needs PlayStation Network, and a few text and font functions no longer end the game when it asks for them: the keyboard counts as closed, the network as not connected.
+- The game's copy of the screen into a picture of its own is made. It ended the game.
+- Downloaded music, stickers and events that are still locked, or that another program holds open, are not available in the game, and the log says why. Asking for one ended the game.
+- When the game ends itself with an error, a message says so. Its window only went away.
+- When the computer has no memory left to give the game, it is asked again for two seconds, and the message says that this was the reason.
+- The game is no longer refused memory it still has because the free part lies in pieces.
 - Memory of the game's own that was written over at its edge no longer ends it with `abort() is called`: that block is left alone, and the log says so (#49, #54).
 - The log says at the start which places of the disc's program were found, and which of the mends for them are missing.
 - Render resolution and widescreen work on graphics cards that can't copy depth pictures to another size (a Radeon RX 9070 XT was reported): the game stayed at 1x and 16:9 there (#53).
@@ -61,8 +68,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
 - A damaged save no longer costs you your progress: the game goes on with the newest good copy kept of it, and the damaged one stays in the folder `save-history`. That includes a save a power cut left full of zeros, which the game itself didn't notice: it began anew and saved over it.
 - A save still encrypted by the PS3 it was copied from is recognised and kept, and a line on the screen says that it can't be used.
-- Some fifty of the PS3's calls that the game holds but seldom makes (for its online service, text and fonts) have an answer. Any of them ended the game.
-- The log says what the game was doing when it stopped: how long it had run, the last files it read, its memory, the graphics card and the settings. The last log that ended with a stop is kept as `ridgeracer7.crash.log`, and the next start's log repeats its last lines.
+- The log says what the game was doing when it stopped: where in its program it was, how long it had run, the last files it read, its memory, the graphics card and the settings. The last log that ended with a stop is kept as `ridgeracer7.crash.log`, and the next start's log repeats its last lines.
 
 ## [0.19.2] - 2026-12-29
 

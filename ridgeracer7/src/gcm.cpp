@@ -24,6 +24,7 @@
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "machine.hpp"
 #include "pause.hpp"
 #include "renderer.hpp"
@@ -255,7 +256,7 @@ void cellGcmSetDisplayBuffer(Cpu& c) {
 // cellGcmSetFlipMode(mode): 1 shows a flip at once, 2 at the next vertical blank, 3 likewise (hsync, on a console).
 void cellGcmSetFlipMode(Cpu& c) {
     const uint32_t mode = static_cast<uint32_t>(c.r[3]);
-    if (mode < 1 || mode > 3) qilin::rt::fatal("cellGcmSetFlipMode: mode %u, which isn't one of the three", mode);
+    if (mode < 1 || mode > 3) return void(note_left_out("cellGcmSetFlipMode: mode %u, which isn't one of the three", mode));
     const std::lock_guard lock(g.mutex);
     g.flip_mode = mode;
 }
@@ -268,7 +269,7 @@ void cellGcmSetTile(Cpu& c) {
     const uint32_t index = static_cast<uint32_t>(c.r[3]);
     const Tile tile{static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]),
                     static_cast<uint32_t>(c.r[8]),  static_cast<uint32_t>(c.r[9]), static_cast<uint32_t>(c.r[10]), true};
-    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly;
+    // What the library refuses is not all known here, so anything out of the ordinary is let through and logged (a tile changes nothing here);
     // but an index past the tiles is its value error (as cellGcmSetInvalidateTile answers), and an offset, size or pitch off its
     // alignment its alignment error.
     if (index >= kTiles) {
@@ -280,7 +281,7 @@ void cellGcmSetTile(Cpu& c) {
         return;
     }
     if (tile.base >= 800 || tile.bank >= 4 || tile.location > 1 || tile.compression > 12)
-        qilin::rt::fatal("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters this runtime doesn't know the library's answer to",
+        note_left_out("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters out of the ordinary, taken as they are",
                          index, tile.location, tile.offset, tile.size, tile.pitch, tile.compression, tile.base, tile.bank);
     const std::lock_guard lock(g.mutex);
     g.tiles[index] = tile;
@@ -450,7 +451,14 @@ void cellGcmSetVBlankHandler(Cpu& c) {
     std::call_once(g_vblank_started, [] { GuestThread(vblank_thread).detach(); });  // (it calls the game's handler)
 }
 
+// _cellGcmFunc15(context): linked in by the game's copy of the library, whose wrapper for it nothing calls. Left out.
+void cellGcmFunc15(Cpu& c) {
+    note_left_out("_cellGcmFunc15 (to %08x)", static_cast<uint32_t>(c.lr));
+    c.r[3] = kOk;
+}
+
 constexpr NativeImport kImports[] = {
+    {"cellGcmSys", "_cellGcmFunc15", cellGcmFunc15},
     {"cellGcmSys", "cellGcmSetVBlankHandler", cellGcmSetVBlankHandler},
     {"cellGcmSys", "_cellGcmInitBody", cellGcmInitBody},
     {"cellGcmSys", "cellGcmGetConfiguration", cellGcmGetConfiguration},
@@ -573,6 +581,16 @@ void rsx_report() {
 
 void rsx_get_moved() { g_get_bell.ring(); }
 
+bool rsx_has(uint32_t address, uint64_t bytes) {
+    if (address >= kRsxLocal) return address - kRsxLocal + bytes <= kRsxLocalSize;
+    return address >= g.setup.io_address && address - g.setup.io_address + bytes <= g.setup.io_size;
+}
+bool rsx_can_read(uint32_t address, uint64_t bytes) {
+    if (rsx_has(address, bytes)) return true;
+    // (Past the mapping, but in memory the game was given: nothing is lost by reading it.)
+    const uint64_t room = heap_room(address);
+    return room != UINT64_MAX && bytes <= room;
+}
 uint32_t rsx_io_address(uint32_t offset) { return offset < g.setup.io_size ? g.setup.io_address + offset : 0; }
 
 DisplayBuffer display_buffer(uint32_t id) {

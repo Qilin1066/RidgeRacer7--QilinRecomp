@@ -1100,6 +1100,7 @@ void events_order(uint32_t protocol) {
     sync_set_up();
     rr7::store32(kAttribute, protocol);
     rr7::store32(kAttribute + 4, 1);
+    check(sc(134, {kOut, 3, 0}) == rr7::kEinval && sc(134, {kOut, 2, 0}) == rr7::kEinval, "ports to other processes are refused, and don't end the game");
     check(sc(128, {kOut, kAttribute, 0, 16}) == rr7::kOk, "sys_event_queue_create");
     const uint32_t queue = rr7::load32(kOut);
     std::mutex mutex;

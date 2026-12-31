@@ -19,6 +19,7 @@
 
 #include "events.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -282,15 +283,19 @@ void watch_atomic_put(uint32_t line) {
             while (pending) {
                 const auto bit = static_cast<uint32_t>(std::countl_zero(pending));
                 const uint32_t id = base + bit;
-                if (!task_bit(line, kEnabled, id)) qilin::rt::fatal("taskset %08x: task %u marked to run, and not enabled", line, id);
+                pending &= ~(0x80000000u >> bit);
+                if (!task_bit(line, kEnabled, id)) {  // (no such task: SPURS runs those that are both)
+                    note_left_out("taskset %08x: task %u marked to run, and not enabled", line, id);
+                    set_task_bit(line, kPending, id, false);
+                    continue;
+                }
                 claim_task(it->second, line, id);
                 fresh[count++] = id;
-                pending &= ~(0x80000000u >> bit);
             }
         }
     }
     for (size_t i = 0; i < count; ++i)
-        if (!start_task(line, fresh[i])) qilin::rt::fatal("taskset %08x: the SPU submitted task %u without executable code", line, fresh[i]);
+        if (!start_task(line, fresh[i])) note_left_out("taskset %08x: the SPU submitted task %u without executable code: ended with SPURS's error for it", line, fresh[i]);
 }
 
 // With both locks held: a taskset with 32 tasks at once, 64, 96, or full (GitHub issue 42: a phone reached 33, and the log

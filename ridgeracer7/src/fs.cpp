@@ -58,6 +58,7 @@
 
 #include "file_time.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "machine.hpp"
 #include "read_ahead.hpp"
 #include "title.hpp"
@@ -622,8 +623,12 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
     std::FILE* file = open_host(content.plain, "rb");
     if (!file) {
         const int failed = errno;  // (before anything else can change it)
-        fatal("cellFsOpen(%s): the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
-              path.c_str(), qilin::utf8_path(content.plain).c_str(), std::strerror(failed));
+        note_left_out("%s can't be opened (%s): check that the file can be read, and that no other program has it locked", qilin::utf8_path(content.plain).c_str(),
+                      std::strerror(failed));
+        const FileLock table(g_table, "open", 0);
+        g_handles[fd] = Handle{};
+        c.r[3] = file_error(failed);
+        return;
     }
     {
         const FileLock table(g_table, "open", 0);
@@ -649,10 +654,13 @@ void cellFsOpen(Cpu& c) {
     const uint64_t argument_size = c.r[7];
     if (flags & ~kKnownFlags) { c.r[3] = kEinval; return; }
     if (argument_size || argument) {
-        if (argument_size != kContentArgumentSize || !argument || load64(argument) != kContentArgument)
-            fatal("cellFsOpen(%s): an argument of %llu bytes at %08x, which this runtime doesn't know (only an EDAT's, 8 bytes holding 2)",
-                  path.c_str(), static_cast<unsigned long long>(argument_size), argument);
-        if (flags != 0) fatal("cellFsOpen(%s): an EDAT opened with flags %#o (only reading is known)", path.c_str(), flags);
+        // (An EDAT's is all that is known, 8 bytes holding 2, and only for reading: any other is refused, as a wrong one is.)
+        if (argument_size != kContentArgumentSize || !argument || !fits(argument, 8) || load64(argument) != kContentArgument || flags != 0) {
+            note_left_out("cellFsOpen(%s, flags %#o) with an argument of %llu bytes at %08x, which this runtime doesn't know", path.c_str(), flags,
+                          static_cast<unsigned long long>(argument_size), argument);
+            c.r[3] = kEinval;
+            return;
+        }
         open_content(c, path, out);
         return;
     }
@@ -1133,6 +1141,8 @@ void prepare_read_ahead(std::span<const PackOrder::Memory> program, std::vector<
     read_ahead().want(ReadAhead::File::again(archive), soon, small ? 12 << 20 : 128 << 20, true);
 }
 
+// (Content that can't be read, still encrypted or locked by another program, is to the game what content without a licence is
+// on a console: not available. It goes on without it, and the log says why. It ended the game.)
 ContentFile find_content(const std::string& path) {
     const ScopedBlocking blocking;  // (np.cpp's callers too: the core token isn't held while the host looks)
     const Resolved where = resolve(path);
@@ -1145,9 +1155,11 @@ ContentFile find_content(const std::string& path) {
         if (std::FILE* file = open_host(decrypted, "rb")) {
             const size_t got = std::fread(head, 1, sizeof head, file);
             std::fclose(file);
-            if (got == sizeof head && qilin::is_encrypted_edat(head))
-                fatal("%s is still encrypted: RPCS3 didn't decrypt it (its licence, the .rap, may be missing). %s", qilin::utf8_path(decrypted).c_str(),
-                      qilin::how_to_decrypt_content(where.host).c_str());
+            if (got == sizeof head && qilin::is_encrypted_edat(head)) {
+                note_left_out("%s is still encrypted: RPCS3 didn't decrypt it (its licence, the .rap, may be missing). %s", qilin::utf8_path(decrypted).c_str(),
+                              qilin::how_to_decrypt_content(where.host).c_str());
+                return {{}, kEacces};
+            }
         }
         return {decrypted, 0};
     }
@@ -1158,12 +1170,16 @@ ContentFile find_content(const std::string& path) {
     std::FILE* file = open_host(where.host, "rb");
     if (!file) {
         const int failed = errno;  // (before anything else can change it)
-        fatal("the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
-              qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        note_left_out("%s can't be opened (%s): check that the file can be read, and that no other program has it locked",
+                      qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        return {{}, file_error(failed)};
     }
     const size_t got = std::fread(head, 1, sizeof head, file);
     std::fclose(file);
-    if (got == sizeof head && qilin::is_encrypted_edat(head)) fatal("%s", qilin::how_to_decrypt_content(where.host).c_str());
+    if (got == sizeof head && qilin::is_encrypted_edat(head)) {
+        note_left_out("%s", qilin::how_to_decrypt_content(where.host).c_str());
+        return {{}, kEacces};
+    }
     return {where.host, 0};
 }
 

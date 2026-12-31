@@ -116,7 +116,8 @@ uint64_t receive_event(uint32_t, Event&) { return kEinval; }
 }  // namespace rr7
 
 namespace qilin::rt {
-void log(const char*, ...) {}
+int logged = 0;
+void log(const char*, ...) { ++logged; }
 [[noreturn]] void fatal(const char* message, ...) {
     std::va_list arguments;
     va_start(arguments, message);
@@ -127,11 +128,33 @@ void log(const char*, ...) {}
 }
 }  // namespace qilin::rt
 
-int main() {
+// Marks an SPU leaves in a taskset that no task stands behind (each ended the game): one never made is not started, one whose
+// program isn't there ends with SPURS's error, and both leave the taskset as it was.
+void marks_without_tasks() {
+    check(create_taskset(kTaskset) == rr7::kOk, "create a taskset");
+    check(atomic_watch != nullptr, "the runtime watches the SPUs' puts");
+    memory[kTaskset + 0x20] |= 0x40;  // task 1 marked to run, and not enabled
+    const int before = qilin::rt::logged;
+    atomic_watch(kTaskset);
+    check(launches.empty() && rr7::load32(kTaskset + 0x20) == 0 && rr7::load32(kTaskset) == 0, "a task that isn't there isn't started, and its mark goes");
+    check(qilin::rt::logged > before, "the log says so");
+    load_task_image = false;
+    queue_from_spu(2);
+    atomic_watch(kTaskset);
+    check(launches.empty() && rr7::load32(kTaskset) == 0 && rr7::load32(kTaskset + 0x20) == 0, "a task without a program ends at once");
+    load_task_image = true;
+    queue_from_spu(3);
+    atomic_watch(kTaskset);
+    check(launches.size() == 1 && launches.back().id == 3, "the next task is started as ever");
+    std::puts("marks without tasks: ok");
+}
+
+int main(int argc, char**) {
     rr7::Cpu c{};
     c.r[3] = kSpurs;
     c.r[4] = 4;
     check(call("cellSpursInitialize", c) == rr7::kOk, "initialize SPURS");
+    if (argc > 1) return marks_without_tasks(), 0;
     check(create_taskset(0xffffff80u) == 0x80410902u && create_taskset(kTaskset, UINT32_MAX - 3) == 0x80410902u,
           "the entire taskset and priority list must fit in guest memory");
     check(create_taskset(kTaskset) == rr7::kOk, "create a taskset");

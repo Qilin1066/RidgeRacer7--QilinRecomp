@@ -32,7 +32,7 @@ uint64_t run(void (*handler)(rr7::Cpu&), std::initializer_list<uint64_t> args) {
 uint64_t import(std::string_view library, std::string_view name, std::initializer_list<uint64_t> args = {}) {
     for (const auto& i : rr7::seldom_imports())
         if (library == i.library && name == i.name) return run(i.handler, args);
-    return run(rr7::seldom_offline(library), args);
+    return run(nullptr, args);
 }
 uint64_t system_call(uint32_t number, std::initializer_list<uint64_t> args) {
     for (const auto& i : rr7::seldom_system_calls())
@@ -61,15 +61,6 @@ void tty_text(uint32_t, uint32_t buffer, uint32_t length) { printed.append(reint
 }  // namespace rr7
 
 int main() {
-    constexpr uint64_t offline = 0x8002aa0cu;
-    // The network: whatever is asked of it.
-    for (const char* name : {"sceNpScoreInit", "sceNpBasicRegisterHandler", "sceNpSignalingCreateCtx", "sceNpMatchingCreateCtx", "sceNpManagerGetOnlineName"})
-        check(import("sceNp", name) == offline, "PlayStation Network is offline");
-    check(import("sceNpMatchingInt", "sceNpMatchingJoinRoomGUI") == offline, "matching is offline");
-    check(rr7::seldom_offline("cellGcmSys") == nullptr, "nothing else is answered so");
-    for (const char* name : {"socket", "bind", "sendto", "recvfrom", "socketclose"}) check(static_cast<int32_t>(import("sys_net", name)) == -1, "no socket");
-    check(import("cellSysutil", "cellOskDialogLoadAsync") != 0 && import("cellSysutil", "cellOskDialogUnloadAsync") != 0, "no keyboard opens");
-
     std::memcpy(memory.data() + 32, "PLAYER", 6), std::memcpy(memory.data() + 80, "PLAYER", 6);
     check(import("sceNp", "sceNpUtilCmpNpId", {32, 80}) == 0, "the same player");
     memory[84] = 'X';

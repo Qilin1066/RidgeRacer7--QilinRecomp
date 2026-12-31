@@ -70,13 +70,12 @@ std::span<const NativeImport> spu_imports();      // spu.cpp
 std::span<const NativeImport> audio_imports();  // audio.cpp
 std::span<const NativeImport> np_imports();  // np.cpp
 std::span<const NativeImport> seldom_imports();  // seldom.cpp
-void (*seldom_offline(std::string_view library))(Cpu&);  // for the rest of a library that is nothing without the network, else null
 std::span<const NativeImport> net_imports();  // net.cpp
 std::span<const NativeImport> fs_imports();  // fs.cpp
 void fs_report();  // the file calls' reads and waits for one another, at a timed run's end (fs.cpp)
 // Downloadable content the game names by its EDAT file (title.hpp, "Downloadable content"): the host's file to read in
-// its place (the copy RPCS3 decrypted), or the file system's error for the path. Stops the game, saying what to do, if
-// the content is there but still encrypted. fs.cpp.
+// its place (the copy RPCS3 decrypted), or the file system's error for the path. EACCES for
+// content that is there but still encrypted, the log saying what to do. fs.cpp.
 struct ContentFile {
     std::filesystem::path plain;
     uint64_t error = 0;
@@ -138,9 +137,11 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions);
 // From now on an exception nothing catches (std::terminate) is reported as a fault is (fault.cpp), to the console and
 // the log, instead of ending the program without a word. For the start of main: before the game's code is known.
 void report_uncaught();
-// After a stop's first line (report.hpp's set_after_fatal), or the game's own end with an error: where this guest thread is
-// in the game, then what stop_state.hpp holds.
+// After a stop's first line (report.hpp's set_after_fatal): where this guest thread is in the game, then
+// what stop_state.hpp holds.
 void say_where_and_state();
+// Before the game's own exit with an error (any code but 0): said as a stop is, with where in the game it was. Returns.
+void report_game_ended(int code);
 // RR7_PROFILE (a development aid, kernel.cpp): every millisecond, where each guest thread is (inside which system call,
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();

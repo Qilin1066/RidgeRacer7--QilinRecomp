@@ -1,12 +1,8 @@
-// What the game asks of the system only where hardly any player gets to: signed in to PlayStation Network (matching,
-// scores, messages, signalling, sockets), at the system's on-screen keyboard, or on its way out by its own exit().
-//
-// Every import and system call the game's program can reach was looked for in the runtime's tables; these were the ones
-// left, and each stopped the game by name. The network ones come after a sign-in np.cpp never reports, so an answer of
-// "offline" is what a console would give if one were reached all the same; none of them hides anything that was done.
+// What the game asks of the system only where hardly any player gets to and that belongs to no other file here: two players'
+// names compared, text from one encoding to another, and the C library's own files, which its exit() closes on its way out.
+// (PlayStation Network's functions: np.cpp; sockets: net.cpp; the on-screen keyboard: sysutil.cpp.)
 //
 // Runtime code: no std::format.
-#include <atomic>
 #include <cstring>
 
 #include "kernel.hpp"
@@ -18,22 +14,10 @@ namespace rr7 {
 
 namespace {
 
-constexpr uint64_t kNpInvalidArgument = 0x8002aa03u, kNpOffline = 0x8002aa0cu, kNpNotMatch = 0x8002a609u;
-constexpr uint64_t kKeyboardUnknown = 0x8002b503u;  // CELL_OSKDIALOG_ERROR_UNKNOWN
+constexpr uint64_t kNpInvalidArgument = 0x8002aa03u, kNpNotMatch = 0x8002a609u;
 constexpr uint64_t kEbadf = 0x8001002Au, kEspipe = 0x8001002Cu;
 
 bool spans(uint32_t address, uint64_t size) { return address && address + size <= (uint64_t{1} << 32); }
-
-void said_once(std::atomic<bool>& said, const char* what) {
-    if (!said.exchange(true)) qilin::rt::log("%s", what);
-}
-
-// Any of sceNp's functions beyond np.cpp's.
-void np_offline(Cpu& c) {
-    static std::atomic<bool> said{false};
-    said_once(said, "the game asks PlayStation Network for something: told that the console is offline");
-    c.r[3] = kNpOffline;
-}
 
 // sceNpUtilCmpNpId(const SceNpId* a, const SceNpId* b): 0 where they are the same player's: the name (16 bytes) and the
 // 8 bytes of options after its terminator.
@@ -45,17 +29,6 @@ void sceNpUtilCmpNpId(Cpu& c) {
     }
     const uint8_t* const m = guest_memory();
     c.r[3] = std::memcmp(m + a, m + b, 16) == 0 && std::memcmp(m + a + 20, m + b + 20, 8) == 0 ? kOk : kNpNotMatch;
-}
-
-// socket and the calls on one: none can be opened with no network.
-void no_socket(Cpu& c) { c.r[3] = ~uint64_t{0}; }
-
-// cellOskDialogLoadAsync, cellOskDialogUnloadAsync: the system's keyboard, which isn't here. The game takes a failure to
-// open it as the player having written nothing.
-void no_keyboard(Cpu& c) {
-    static std::atomic<bool> said{false};
-    said_once(said, "the game asks for the system's on-screen keyboard, which isn't here: told that it didn't open");
-    c.r[3] = kKeyboardUnknown;
 }
 
 // One character's UTF-8 (0 bytes for half a surrogate pair).
@@ -139,13 +112,6 @@ void UCS2stoUTF8s(Cpu& c) {
 
 constexpr NativeImport kImports[] = {
     {"sceNp", "sceNpUtilCmpNpId", sceNpUtilCmpNpId},
-    {"sys_net", "socket", no_socket},
-    {"sys_net", "bind", no_socket},
-    {"sys_net", "sendto", no_socket},
-    {"sys_net", "recvfrom", no_socket},
-    {"sys_net", "socketclose", no_socket},
-    {"cellSysutil", "cellOskDialogLoadAsync", no_keyboard},
-    {"cellSysutil", "cellOskDialogUnloadAsync", no_keyboard},
     {"cellL10n", "UTF16toUTF8", UTF16toUTF8},
     {"cellL10n", "UCS2stoUTF8s", UCS2stoUTF8s},
 };
@@ -207,9 +173,5 @@ constexpr NativeSystemCall kCalls[] = {
 
 std::span<const NativeImport> seldom_imports() { return kImports; }
 std::span<const NativeSystemCall> seldom_system_calls() { return kCalls; }
-
-void (*seldom_offline(std::string_view library))(Cpu&) {
-    return library == "sceNp" || library == "sceNpMatchingInt" ? np_offline : nullptr;
-}
 
 }  // namespace rr7

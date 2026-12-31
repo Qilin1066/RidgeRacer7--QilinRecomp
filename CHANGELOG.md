@@ -17,6 +17,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Choosing a car no longer ends the game with error code 1 (#49, #54). It happened when the next car was ready before the last one was gone: scrolling through the cars in Arcade mode, or taking the second car in the Grand Prix. The change in 0.19.1 didn't mend it.
 - A picture's part the renderer can't draw is left out and named in the log. It ended the game, as in #43.
+- Memory of the game's own that was written over at its edge no longer ends it with `abort() is called`: that block is left alone, and the log says so (#49, #54).
+- The log says at the start which places of the disc's program were found, and which of the mends for them are missing.
 - An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since. One whose putting back was cut off halfway is finished at the next start.
 - The button that closes the menu no longer counts in the game as well.
 - Android: turning the phone's bold text on or off no longer ends the game, and Android offers to keep your saves when the app is uninstalled.

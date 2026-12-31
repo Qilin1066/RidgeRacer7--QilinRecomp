@@ -1348,6 +1348,10 @@ extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 namespace rr7 {
 uint8_t* guest_memory() { return g_space->base(); }
 bool faults_handled() { return g_lazy; }
+bool rsx_has(uint32_t address, uint64_t bytes) { return rsx_can_read(address, bytes); }
+bool rsx_can_read(uint32_t address, uint64_t bytes) {
+    return address >= kRsxLocal ? address - kRsxLocal + bytes <= kRsxLocalSize : address >= kIo && address - kIo + bytes <= kIoSize;
+}
 uint32_t guest_page_size() { return g_page_bytes; }
 // (--cold: what each page is, 0 as any, 1 read-only, 2 unreadable, and the host's own protection so: a write the renderer
 // wasn't told of, or a page left as it was, stops the bench.)
@@ -1699,8 +1703,7 @@ struct RaceActs {
         rr7::GuestView view{rr7::guest_memory(), io_address, rr7::renderer_kept_indices};
         view.fragment_in_place = true;
         if (render) {
-            rr7::gather_state(*s, view, first, count, indexed, at, render->next_draw());
-            render->push_draw();
+            if (rr7::gather_state(*s, view, first, count, indexed, at, render->next_draw())) render->push_draw();
             return;
         }
         if (rr7::gather_draw(*s, view, first, count, indexed, at, d)) rr7::renderer_draw(d);
@@ -2714,7 +2717,26 @@ bool verify_left_out(rr7::RsxState& state, uint32_t bytes) {
         {"a texture of three dimensions", 0x1a04, (format & ~0xf0u) | 3u << 4, 0},
         {"a program not translated", 0x08e4, kUnknown | 1u, 0},
         {"a cube map where the program has no form for one (its first face)", 0x1a04, format | 4u, 1},
+        {"a texture that runs off the end of the RSX's memory", 0x1a00, rr7::kRsxLocalSize - 256, 0},
+        {"a surface in a context object unknown", 0x0194, 0x12345678, 0},
+        {"a surface where nothing is mapped", 0x0210, rr7::kRsxLocalSize + 0x10000, 0},
+        {"a colour surface of an unknown format", 0x0208, (registers(0x0208) & ~0x1fu) | 9, 0},
+        {"an antialiased surface", 0x0208, registers(0x0208) | 3u << 12, 0},
+        {"colour surface B alone", 0x0220, 2, 0},
+        {"colour surfaces A and B (A drawn)", 0x0220, 0x13, 1},
+        {"a blend factor there isn't", 0x0314, 0x03020309, 0},
+        {"a blend equation there isn't", 0x0320, 0x80068009, 0},
+        {"a face to cull there isn't", 0x1830, 0x406, 0},
+        {"a vertex attribute of an unknown type", 0x1740, (registers(0x1740) & ~0xfu) | 6, 0},
+        {"vertices that run off the end of the RSX's memory", 0x1680, rr7::kRsxLocalSize - 40, 0},
+        {"vertices where nothing is mapped", 0x1680, 0x80000000u | (kIoSize + 4096), 0},
+        {"a vertex program past the last instruction", 0x1ea0, 600, 0},
+        {"a vertex program with no end", 0x1ea0, 500, 0},
+        {"a fragment program nowhere", 0x08e4, registers(0x08e4) & ~3u, 0},
+        {"a base index", 0x173c, 7, 0},
     };
+    set(0x0310, {1}), set(0x0314, {0x03020302, 0x03030303}), set(0x0320, {0x80068006});  // (blended, and with culling: their fields are read)
+    set(0x183c, {1}), set(0x1830, {0x405, 0x901});
     for (const bool between : {false, true}) {
         rr7::renderer_set_interpolation(between);
         for (const Case& c : cases) {
@@ -2726,8 +2748,53 @@ bool verify_left_out(rr7::RsxState& state, uint32_t bytes) {
             set(c.method, {was});
             if (draws() != 1) return std::fprintf(stderr, "the draw after %s isn't drawn\n", c.what), false;
         }
+        // An index out of its place: millions of vertices, or past the end of memory.
+        const auto indexed_draws = [&](uint32_t bad) {
+            for (uint32_t i = 0; i < 3; ++i) put_be32(rr7::guest_memory() + rr7::kRsxLocal + kIndices + 4 * i, i == 2 ? bad : i);
+            set(0x181c, {kIndices, 0});
+            const uint64_t before = g_drawn;
+            set(0x1808, {5}), set(0x1824, {2u << 24}), set(0x1808, {0});
+            return g_drawn - before;
+        };
+        if (indexed_draws(2) != 1 || indexed_draws(0xfffff0) != 0 || indexed_draws(0x7fffffff) != 0 || indexed_draws(2) != 1)
+            return std::fprintf(stderr, "a draw with a bad index isn't left out by itself\n"), false;
         rr7::renderer_flush("a flip");
     }
+    // The copy the game's library makes of the screen into a texture (cellGcmSetTransferImage, one of its pieces), and those left out.
+    {
+        const rr7::GuestView view{rr7::guest_memory(), io_address};
+        set(0x6188, {0xfeed0000u}), set(0xc184, {0xfeed0000u}), set(0x6300, {0xa, 0x14001400u, 0, 0x500000u});
+        set(0xc2fc, {1, 3, 3, 0x00020010u, 0x00100020u, 0x00020010u, 0x00100020u, 1u << 20, 1u << 20}), set(0xc400, {0x00100020u, 0x1400u | 2u << 16, 0x1000u});
+        const auto refused = [&](uint32_t place) {
+            try {
+                (void)rr7::image_copy(state, view, place);
+            } catch (const rr7::LeftOut&) {
+                return true;
+            }
+            return false;
+        };
+        const rr7::ImageCopy copy = rr7::image_copy(state, view, 3u << 20 | 5u << 4);
+        if (copy.from != rr7::kRsxLocal + 0x1000 + 3 * 0x1400 + 5 * 4 || copy.to != rr7::kRsxLocal + 0x500000 + 2 * 0x1400 + 0x10 * 4 || copy.bytes != 0x20 * 4 || copy.rows != 0x10 ||
+            copy.from_pitch != 0x1400 || copy.to_pitch != 0x1400 || refused(0) || !refused(8))
+            return std::fputs("an image copied isn't where the RSX has it\n", stderr), false;
+        set(0xc318, {1u << 19});
+        if (!refused(0)) return std::fputs("a copy that scales isn't left out\n", stderr), false;
+        set(0xc318, {1u << 20}), set(0x630c, {rr7::kRsxLocalSize - 256});
+        if (!refused(0)) return std::fputs("a copy off the end of memory isn't left out\n", stderr), false;
+    }
+    // Words the chip has no place for: nothing past the programs' and constants' memory is written, and what is in place is.
+    const auto constants = state.constants;
+    const auto program = state.program;
+    set(0x1efc, {467}), set(0x1f00, {0, 0, 0, 0x3f800000, 1, 2, 3, 4});
+    std::array<uint8_t, 32> words{};
+    set(0x1efc, {467}), rr7::run_command(state, 0x1f00, 8, false, words.data(), 0, acts), set(0x1efc, {900}), set(0x1f00, {1, 2, 3, 4});
+    set(0x1e9c, {511}), rr7::run_command(state, 0x0b80, 8, false, words.data(), 0, acts), set(0x1e9c, {512}), set(0x0b80, {1, 2, 3, 4});
+    if (std::memcmp(constants.data(), state.constants.data(), 467 * 16) != 0 || state.constants[467 * 4 + 3] != 0.0f ||
+        std::memcmp(program.data(), state.program.data(), 511 * 16) != 0 || state.program_at != 512 * 4 || state.constant_at != 468 * 4)
+        return std::fputs("words past the programs' or constants' memory weren't left out\n", stderr), false;
+    set(0x1814, {2u << 24}), set(0x1824, {2u << 24});  // (vertices of no primitive)
+    if (!state.ranges.empty() || draws() != 1) return std::fputs("vertices outside a primitive weren't left out\n", stderr), false;
+    rr7::renderer_flush("a flip");
     std::puts("draws left out: ok");
     return true;
 }
@@ -2761,11 +2828,13 @@ bool verify_kept_state(rr7::RsxState state) {
         {0x0310, {0, 1, 1}}, {0x0314, {1, 0x302, 0}}, {0x0318, {0, 0x303, 1}}, {0x0320, {0x80068006, 0x8006800a, 0}}, {0x031c, {0, ~0u, 5}}, {0x037c, {0, 7, 9}}, {0x036c, {0, 2, 0}},
         {0x0370, {0, 0xf0, 0}}, {0x183c, {0, 1, 1}}, {0x1830, {0x404, 0x405, 0x408}}, {0x1834, {0x900, 0x901, 0x900}}, {0x1738, {0, 256, 512}}, {0x1680, {0, 4096, 8192}},
         {0x16bc, {0, 4096, 8192}}, {0x1740, {0, 0x1032, 0x2042}}, {0x177c, {0, 0x1032, 0x2042}}, {0x1d60, {1, 2, 3}},
+        {0x0220, {1, 1, 2}}, {0x1ea0, {0, 0, 600}}, {0x0304, {0, 1, 1}},  // (the second colour surface, no such vertex program: left out)
     };
     uint32_t seed = 12345;
     const auto random = [&](uint32_t below) { return (seed = seed * 1664525u + 1013904223u, (seed >> 8) % below); };
     const rr7::GuestView view{rr7::guest_memory(), io_address};
     rr7::Draw kept;
+    bool first = true;
     std::array<float, 468 * 4> constants{};
     for (uint32_t n = 0; n < 4000; ++n) {
         for (uint32_t writes = random(6); writes; --writes) {
@@ -2785,7 +2854,9 @@ bool verify_kept_state(rr7::RsxState state) {
                 rr7::run_method(state, c.method, c.values[random(3)], 0, acts);
             }
         }
-        rr7::gather_state(state, view, 0, 3, false, 0, kept);
+        const bool taken = rr7::gather_state(state, view, 0, 3, false, 0, kept);
+        if (taken != (state[0x0220] == 1 && state[0x1ea0] == 0)) return std::fprintf(stderr, "draw %u is %s\n", n, taken ? "taken" : "left out"), false;
+        if (!taken) continue;  // (the next one is still told all that changed)
         for (uint32_t i = 0; i < kept.constants_runs; ++i)
             std::memcpy(constants.data() + kept.constants_changed[i].first, state.constants.data() + kept.constants_changed[i].first,
                         size_t{kept.constants_changed[i].end - kept.constants_changed[i].first} * 4);
@@ -2798,8 +2869,9 @@ bool verify_kept_state(rr7::RsxState state) {
             anew.attribute_address != kept.attribute_address || anew.vertex_program != kept.vertex_program || anew.fragment_address != kept.fragment_address ||
             std::memcmp(anew.textures.data(), kept.textures.data(), sizeof anew.textures) != 0)
             return std::fprintf(stderr, "draw %u gathered from what changed isn't as gathered anew\n", n), false;
-        if (n && std::memcmp(constants.data(), state.constants.data(), sizeof constants) != 0) return std::fprintf(stderr, "a change of the constants before draw %u isn't told\n", n), false;
-        if (!n) constants = state.constants;
+        if (!first && std::memcmp(constants.data(), state.constants.data(), sizeof constants) != 0) return std::fprintf(stderr, "a change of the constants before draw %u isn't told\n", n), false;
+        if (first) constants = state.constants;
+        first = false;
     }
     return true;
 }

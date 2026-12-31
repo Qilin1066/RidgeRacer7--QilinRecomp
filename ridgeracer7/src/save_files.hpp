@@ -58,6 +58,11 @@ std::optional<std::string> read_whole_file(const std::filesystem::path& path);
 // and the system's reason; the folder itself is only read.
 bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies, std::string* why = nullptr);
 
+// A copy the game has just taken in the place of the damaged save in `folder`: that one's files are kept in `damaged`/1 (the
+// three last such) before any is written over, then each of the copy's takes its place whole, PARAM.SFO last. Cut short, it
+// leaves a save that is still damaged, to be found so at the next start. False with `why` if it can't be.
+bool replace_damaged_save(const std::filesystem::path& folder, const std::filesystem::path& copy, const std::filesystem::path& damaged, std::string* why = nullptr);
+
 // ---- An older copy of a save put back (the settings menu's Save recovery) ----
 // `histories`: the data folder's save-history, which has a folder for each save (<name>/1 to 5).
 struct SaveCopy {

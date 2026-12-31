@@ -134,7 +134,7 @@ struct Settings {
     unsigned draw_distance = 1;       // game camera and scene depth limit, from the next start
     unsigned anisotropy = 1;          // texture filtering at least: 1 (the game's own), 2, 4, 8 or 16
     unsigned render_resolution = 1;   // the surfaces drawn 1-4 times the game's size each way (at once)
-    // The picture's shape (from the next start): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9
+    // The picture's shape (at once): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9
     // (ultrawide, 64:27) or 32:9 (super ultrawide). Narrower screens show the game's 16:9 letterboxed.
     std::string aspect_ratio = "16:9";
     // Where the 2D (the HUD, the menus) goes on a picture wider than 16:9: edges (each part of the race's HUD at

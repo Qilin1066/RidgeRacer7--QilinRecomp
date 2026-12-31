@@ -872,7 +872,7 @@ std::string settings_text(const Settings& s) {
         "# draw_distance: 1 (original), 2, 4, 8 or 16. The camera updates on resume and scene depth when a race loads.\n"
         "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
-        "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched. From the next start.\n"
+        "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"
         "# hud: on a picture wider than 16:9, where the 2D goes: edges (each part of the race's HUD at the nearer\n"
         "# side; the menus stay in the middle), middle (all of it in the middle 16:9) or stretched (the whole width,\n"

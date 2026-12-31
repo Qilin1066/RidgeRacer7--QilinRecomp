@@ -1937,6 +1937,15 @@ void stub_depth_images() {
         }
     };
 }
+// As a graphics card with that many MB for the picture (renderer.cpp: graphics_memory), whatever this computer's has.
+void set_card(int mb) {
+#if defined(_WIN32)
+    _putenv_s("RR7_GRAPHICS_MEMORY", std::to_string(mb).c_str());
+#else
+    setenv("RR7_GRAPHICS_MEMORY", std::to_string(mb).c_str(), 1);
+#endif
+}
+
 bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     if (rr7::renderer_render_scale() != 2 || !(rr7::renderer_widescreen() > 1.3f))
         return std::fprintf(stderr, "2x and widescreen are refused: %ux, %.3f\n", rr7::renderer_render_scale(), static_cast<double>(rr7::renderer_widescreen())), false;
@@ -1985,6 +1994,32 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     };
     for (const uint32_t scale : {1u, 3u, 1u, 4u, 2u, 3u, 1u, 2u})
         if (!turn(scale, scale)) return false;
+    // Another width too.
+    for (const float wide : {1.0f, 2.0f, 4.0f / 3.0f}) {
+        rr7::renderer_set_widescreen(wide);
+        if (!turn(2, 2)) return false;
+        if (rr7::renderer_widescreen() != wide) return std::fprintf(stderr, "%.3f times as wide asked while playing: %.3f drawn\n", static_cast<double>(wide), static_cast<double>(rr7::renderer_widescreen())), false;
+    }
+    // A card whose memory doesn't hold 4x: a step it does hold, from the start, told once; what it holds isn't refused.
+    static_cast<void>(rr7::renderer_take_refused_scale());
+    set_card(1500);
+    if (!turn(4, 3) && !turn(4, 2)) return false;
+    if (rr7::renderer_take_refused_scale() != rr7::renderer_render_scale() || rr7::renderer_take_refused_scale() != 0) return std::fprintf(stderr, "a render resolution refused isn't told once\n"), false;
+    if (rr7::renderer_scale_for(4) == 4) return std::fprintf(stderr, "the menu offers 4x where the memory doesn't hold it\n"), false;
+    set_card(100000);
+    if (!turn(2, 2)) return false;
+    // More in use than the card has for this program: not at once (it may be a moment's), and not while another is in front.
+    set_card(100);
+    rr7::renderer_set_in_front(false);
+    for (int i = 0; i < 900; ++i) flip();
+    if (rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "behind another window the picture was made smaller\n"), false;
+    rr7::renderer_set_in_front(true);
+    for (int i = 0; i < 130; ++i) flip();
+    if (rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "the picture was made smaller at the first sign of too little memory\n"), false;
+    for (int i = 0; i < 600 && rr7::renderer_render_scale() == 2; ++i) flip();
+    if (rr7::renderer_render_scale() != 1 || rr7::renderer_take_lowered_scale() != 1) return std::fprintf(stderr, "with too little memory for long, %ux is still drawn\n", rr7::renderer_render_scale()), false;
+    set_card(100000);
+    if (!turn(1, 1) || !turn(2, 2)) return false;
     // No memory for a larger picture: a step less, told once, and the game goes on.
     static const auto allocate = vkAllocateMemory;
     vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
@@ -2986,6 +3021,7 @@ int main(int argc, char** argv) {
     gpu.texture_bc1 = g_cold;
     if (g_scaled) {
         stub_depth_images();
+        set_card(100000);
         gpu.properties.limits.maxImageDimension2D = gpu.properties.limits.maxFramebufferWidth = 16384;
         rr7::renderer_set_render_scale(2), rr7::renderer_set_widescreen(4.0f / 3.0f);
     }

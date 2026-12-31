@@ -1550,9 +1550,8 @@ void Menu::display_page() {
         set_draw_distance_patch(s_.draw_distance);  // (live, as the menu's own choice of it is)
     }
     if (original) {
-        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The widescreen "
-                           "shape stays as the game started with it; Original isn't kept: the next start is "
-                           "with your settings.)");
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. "
+                           "(Original isn't kept: the next start is with your settings.)");
         return;
     }
 #if !defined(QILIN_MENU_HANDHELD)
@@ -1743,7 +1742,15 @@ void Menu::display_page() {
     {
         static const char* const kScales[] = {"1x (the game's own, 1920 by 1080)", "2x (3840 by 2160)", "3x (5760 by 3240)", "4x (7680 by 4320)"};
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
-        if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
+        // (Each step the graphics card doesn't hold says so before it is chosen: renderer_scale_for.)
+        std::array<std::string, 4> steps;
+        std::array<const char*, 4> shown_steps{};
+        for (unsigned i = 0; i < 4; ++i) {
+            steps[i] = qilin::text::say(kScales[i]);
+            if (!draw_as_usual_ && renderer_scale_for(i + 1) != i + 1) steps[i] += " " + qilin::text::say("(too much for this graphics card)");
+            shown_steps[i] = steps[i].c_str();
+        }
+        if (ImGui::Combo("Render resolution", &at, shown_steps.data(), 4)) s_.render_resolution = unsigned(at + 1);
         ImGui::TextDisabled("Sharper edges and detail; each step asks a lot more of the graphics card.");
         // (Said for as long as it is so: the notice at the start is gone before a player looks for it here, #53.)
         if (!draw_as_usual_ && renderer_scale_for(s_.render_resolution) != s_.render_resolution)
@@ -1760,8 +1767,8 @@ void Menu::display_page() {
         for (int i = 0; i < 4; ++i)
             if (s_.aspect_ratio == kAspectNames[i]) aspect = i;
         if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 4)) s_.aspect_ratio = kAspectNames[aspect];
-        ImGui::TextDisabled("From the next start. Wider: the race seen wider, not stretched; 4:3 and 16:10 screens show 16:9.");
-        if (!width_refused_.empty() && s_.aspect_ratio == started_aspect_) ImGui::TextWrapped("%s", width_refused_.c_str());
+        ImGui::TextDisabled("Wider: the race seen wider, not stretched; 4:3 and 16:10 screens show 16:9.");
+        if (!width_refused_.empty()) ImGui::TextWrapped("%s", width_refused_.c_str());
         static const char* const kDistances[] = {"1x (original)", "2x", "4x", "8x", "16x"};
         int distance = std::countr_zero(s_.draw_distance);
         if (ImGui::Combo("Draw distance", &distance, kDistances, 5)) {

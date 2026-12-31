@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -277,9 +278,14 @@ rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::
     return t;
 }
 
+std::string no_memory_for_it(uint32_t drawn) {
+    return "The graphics card's memory doesn't hold that render resolution. The game draws at " + std::to_string(drawn) + "x now.";
+}
+
 // A development aid: RR7_SET=<setting>=<value>@<flip>[,...] changes a setting from that flip on as the menu does while the game
 // runs, so that one run can go through several (docs/runtime.md). Nothing is saved.
-void change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
+bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
+    bool changed = false;
     static std::vector<std::pair<uint64_t, std::string>> asked = [] {
         std::vector<std::pair<uint64_t, std::string>> out;
         const char* const list = std::getenv("RR7_SET");
@@ -305,8 +311,9 @@ void change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
         for (std::string line; std::getline(lines, line);) text += (line.starts_with(name) ? at->second : line) + "\n";
         if (!rr7::parse_settings(text, settings, error)) qilin::rt::fatal("RR7_SET: %s", error.c_str());
         qilin::rt::log("RR7_SET: %s at flip %llu", at->second.c_str(), static_cast<unsigned long long>(flips));
-        at = asked.erase(at);
+        at = asked.erase(at), changed = true;
     }
+    return changed;
 }
 
 // A development aid: RR7_PRESS=<button>@<flip>[,...] holds a button for six flips from that flip (cross, circle, square,
@@ -677,15 +684,22 @@ int main(int argc, char** argv) {
     o.x = settings.window_x == rr7::kWindowCentered ? o.kCentered : settings.window_x;
     o.y = settings.window_y == rr7::kWindowCentered ? o.kCentered : settings.window_y;
     o.maximized = settings.window_maximized;
-    // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
+    // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would;
+    // ,<w>x<h>@<flip> after it: another size from that flip on, as a window dragged to it), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
-    if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
-        const std::string_view dims(size);
-        const auto split = dims.find('x');
-        const auto w = unsigned_number(dims.substr(0, split));
-        const auto h = split == dims.npos ? std::nullopt : unsigned_number(dims.substr(split + 1));
-        if (!w || !h || !*w || !*h || *w > 8192 || *h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
-        o.width = static_cast<int>(*w), o.height = static_cast<int>(*h);
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> shown_sizes;
+    if (const char* sizes = std::getenv("RR7_SHOWN_SIZE"); quiet && sizes) {
+        std::istringstream items(sizes);
+        for (std::string item; std::getline(items, item, ',');) {
+            const std::string_view all(item);
+            const auto flip_at = std::min(all.find('@'), all.size()), split = all.substr(0, flip_at).find('x');
+            const auto w = unsigned_number(all.substr(0, split));
+            const auto h = split == all.npos ? std::nullopt : unsigned_number(all.substr(split + 1, flip_at - split - 1));
+            const auto flip = flip_at == all.size() ? std::optional<decltype(w)::value_type>(0) : unsigned_number(all.substr(flip_at + 1));
+            if (!w || !h || !flip || !*w || !*h || *w > 8192 || *h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>[,<width>x<height>@<flip>...], not \"%s\"", sizes);
+            shown_sizes[*flip] = {static_cast<uint32_t>(*w), static_cast<uint32_t>(*h)};
+        }
+        if (const auto first = shown_sizes.find(0); first != shown_sizes.end()) o.width = static_cast<int>(first->second.first), o.height = static_cast<int>(first->second.second);
     }
     o.headless = quiet;
     o.fullscreen = settings.fullscreen && !quiet;
@@ -741,26 +755,32 @@ int main(int argc, char** argv) {
                                             "(Steam's, OBS's, RivaTuner's...) out of the game. If this start works, one of those was the cause.");
         }
     }
-    float requested_width = 1.0f;
-    std::string no_width;  // (why it isn't that wide)
-    {
-        // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
-        // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
+    // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
+    // picture): how many times 16:9's width it asks for.
+    const bool cameras_known = rr7::camera_aspect_known(*elf);
+    const auto width_asked = [&] {
         float screen = static_cast<float>(o.width) / static_cast<float>(o.height);
         if (SDL_Window* window = static_cast<SDL_Window*>(display.sdl_window()))
             if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window)); mode && mode->w > 0 && mode->h > 0)
                 screen = static_cast<float>(mode->w) / static_cast<float>(mode->h);
-        float wide = rr7::widescreen_factor(settings, screen);
-        if (wide > 1.0f && !rr7::camera_aspect_known(*elf)) {
-            // (Another build than those whose cameras are known: played at 16:9 rather than stopped, as it was.)
+        return rr7::widescreen_factor(settings, screen);
+    };
+    // ...and why it can't be that wide ("" where it can).
+    const auto why_no_width = [&](float asked) -> std::string {
+        if (asked <= 1.0f) return "";
+        if (!cameras_known) return "This game build's cameras are unsupported in widescreen. Using 16:9.";
+        return rr7::renderer_widescreen_for(asked) > 1.0f ? "" : "This graphics device cannot use widescreen at this render resolution. Using 16:9.";
+    };
+    float requested_width = width_asked();
+    {
+        // (Before the renderer starts and the game reads its cameras' shape: machine.hpp. Another build than those whose cameras
+        // are known is played at 16:9 rather than stopped, as it was.)
+        if (requested_width > 1.0f && !cameras_known)
             qilin::rt::log("widescreen: this copy's program keeps its cameras' shape where this port doesn't know: the picture stays 16:9 (aspect_ratio %s)",
                            settings.aspect_ratio.c_str());
-            settings_problems.push_back(no_width = "This game build's cameras are unsupported in widescreen. Using 16:9.");
-            wide = 1.0f;
-        }
-        requested_width = wide;
-        rr7::renderer_set_widescreen(wide);
-        if (wide > 1.0f) qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", wide, settings.aspect_ratio.c_str());
+        else if (requested_width > 1.0f)
+            qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", static_cast<double>(requested_width), settings.aspect_ratio.c_str());
+        rr7::renderer_set_widescreen(cameras_known ? requested_width : 1.0f);
     }
     static std::mutex queue;  // the GPU's queue: the renderer's draws and the window's presentation take turns on it
     // (The window takes it only while it uses the queue, not while it waits for the screen: the RSX's thread, flushing the
@@ -771,10 +791,11 @@ int main(int argc, char** argv) {
     if (!display.gpu().care) care_kept.reset();  // (another card's, or another driver's)
     if (rr7::renderer_render_scale() != settings.render_resolution) {
         if (display.gpu().care > 1) settings_problems.push_back("This graphics device's driver stopped again and again, so the game draws at 1x for now. Settings, Display: a button draws as usual again.");
+        else if (const uint32_t instead = rr7::renderer_take_refused_scale()) settings_problems.push_back(no_memory_for_it(instead));
         else settings_problems.push_back("This graphics device cannot use the requested render resolution. Using " + std::to_string(rr7::renderer_render_scale()) + "x.");
     }
-    if (requested_width > 1.0f && rr7::renderer_widescreen() == 1.0f)
-        settings_problems.push_back(no_width = "This graphics device cannot use widescreen at this render resolution. Using 16:9.");
+    const std::string no_width = why_no_width(requested_width);
+    if (!no_width.empty()) settings_problems.push_back(no_width);
     display.set_pipeline_cache(rr7::renderer_pipeline_cache());
     const auto configure_texture_packs = [&](bool load, bool dump) {
         rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
@@ -1008,6 +1029,11 @@ int main(int argc, char** argv) {
     // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
     // (which holds that loop on Windows).
     const auto show_picture_now = [&] {
+        while (!shown_sizes.empty() && flips.load() >= shown_sizes.begin()->first) {
+            const auto [w, h] = shown_sizes.begin()->second;
+            display.resize_headless(w, h), o.width = static_cast<int>(w), o.height = static_cast<int>(h);
+            shown_sizes.erase(shown_sizes.begin());
+        }
         if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
         {
             const std::lock_guard lock(frame_mutex);
@@ -1261,14 +1287,32 @@ int main(int argc, char** argv) {
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
-        change_settings_when_asked(settings, flips);
+        if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
         rr7::renderer_set_render_scale(settings.render_resolution);
         // The graphics memory didn't hold the render resolution asked for: what is drawn now is what is asked for from here on.
         if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) {
             settings.render_resolution = lowered;
             rr7::save_settings_later(data_folder, settings);
-            menu.notify("The graphics card's memory doesn't hold that render resolution. The game draws at " + std::to_string(lowered) + "x now.");
+            menu.notify(no_memory_for_it(lowered));
         }
+        // ...or wouldn't hold it, by what the graphics card says it has: not begun with, and the setting kept.
+        if (const uint32_t instead = rr7::renderer_take_refused_scale()) menu.notify(no_memory_for_it(instead));
+        rr7::renderer_set_in_front(quiet || display.focused());
+        // Another shape of the picture, by the setting or as the window goes to another monitor: the renderer's from its next
+        // flip, and the game's cameras' as soon as it is so.
+        static auto next_shape = std::chrono::steady_clock::time_point{};
+        static std::string shape_seen = settings.aspect_ratio;
+        if (const auto now = std::chrono::steady_clock::now(); settings.aspect_ratio != shape_seen || now >= next_shape) {
+            next_shape = now + std::chrono::seconds(1), shape_seen = settings.aspect_ratio;
+            if (const float asked = width_asked(); asked != requested_width) {
+                requested_width = asked;
+                menu.width_refused(why_no_width(asked));
+                // (Lifted code older than this doesn't say when a camera is updated: from the next start there.)
+                if (cameras_known && rr7::cameras_follow_the_width()) rr7::renderer_set_widescreen(asked);
+            }
+        }
+        static float cameras_width = rr7::renderer_widescreen();
+        if (const float now = rr7::renderer_widescreen(); now != cameras_width) rr7::set_aspect_patch(cameras_width = now);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
         rr7::renderer_set_motion_blur(settings.motion_blur);
         // A phone or tablet that is hot or saves its battery draws the game's own pictures only, until it is itself again.

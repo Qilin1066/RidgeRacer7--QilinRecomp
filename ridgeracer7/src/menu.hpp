@@ -84,7 +84,7 @@ public:
     // The game is drawn more carefully than usual after its graphics driver stopped (graphics_care.hpp): the Display page says so,
     // with a button that calls `undo`. Empty: it isn't.
     void drawn_carefully(std::function<void()> undo) { draw_as_usual_ = std::move(undo); }
-    // Why the picture isn't as wide as the settings asked at the start (the Display page says it while they still ask); "": it is.
+    // Why the picture isn't as wide as the settings ask (the Display page says it); "": it is.
     void width_refused(const std::string& why) { width_refused_ = why; }
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
     bool take_controls_changed();
@@ -156,8 +156,6 @@ private:
     Banner banner_;
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
     std::string width_refused_;
-    // What the settings asked for as the game started, which is what the picture shows.
-    std::string started_aspect_ = s_.aspect_ratio;
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.
     int capture_ = -1;           // the row being set (a Control, or Settings::kMuteRow), or -1

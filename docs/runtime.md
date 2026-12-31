@@ -215,7 +215,11 @@ The game writes the RSX's commands itself (that code is the game's, and lifted),
 
 ## Render resolution
 
-`render_resolution` holds from the next flip (`take_scale`): what is recorded is submitted and waited for, every surface still to be written back goes to guest memory, and their images are let go of, to be made again at the new size as each is next used. A picture the game drew once and keeps is softer until it draws it again. Where the graphics memory doesn't hold an image at a larger size, that draw is left out, the next flip goes a step down, and the setting with it (the player is told); at 1x the memory is asked for again for three seconds and then the game ends with the reason. The width (`aspect_ratio`) is set once at the start, as the game reads its cameras' then.
+`render_resolution` holds from the next flip (`take_size`): what is recorded is submitted and waited for, every surface still to be written back goes to guest memory, and their images are let go of, to be made again at the new size as each is next used. A picture the game drew once and keeps is softer until it draws it again. Where the graphics memory doesn't hold an image at a larger size, that draw is left out, the next flip goes a step down, and the setting with it (the player is told); at 1x the memory is asked for again for three seconds and then the game ends with the reason. The width (`aspect_ratio`) changes in the same way; the game's cameras follow as each next makes its projection (`camera_width.hpp`: those of the whole screen or of a player's part of it).
+
+A driver doesn't refuse what is more than the card's memory: it keeps the rest in the computer's, and the game crawls. So a larger picture is reckoned before it is begun with (`picture_memory.hpp`), against what the driver says this program may have (`VK_EXT_memory_budget`; three quarters of the card's where it doesn't say): the largest step that fits is drawn, the setting is kept and the player told, and the settings' menu marks the steps that don't fit. Where more than that is in use for ten seconds with the game in front, the picture goes a step down. `RR7_GRAPHICS_MEMORY=<MB>` plays as a card with that much (a development aid).
+
+The window's picture is the mean, in linear light, of all of the drawn picture's pixels that each of its own covers (`host/shaders/plain.frag`).
 
 ## FSR 3 (`renderer.cpp`, `fsr3/`)
 

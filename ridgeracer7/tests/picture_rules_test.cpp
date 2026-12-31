@@ -13,9 +13,11 @@
 #include "banner.hpp"
 #include "camera_constants.hpp"
 #include "camera_motion.hpp"
+#include "camera_width.hpp"
 #include "elf.hpp"
 #include "graphics_care.hpp"
 #include "hud_groups.hpp"
+#include "picture_memory.hpp"
 #include "render_formats.hpp"
 #include "renderer_pipelines.hpp"
 
@@ -70,6 +72,37 @@ void sizes() {
     check(is(rr7::fitting_picture(4, 1.0f, 4096), 2, 1.0f), "at 16:9 too");
     check(is(rr7::fitting_picture(2, 4.0f, 4096), 2, 1.0f), "a width no image takes is given up");
     check(is(rr7::fitting_picture(1, 1.0f, 4096), 1, 1.0f), "nothing asked, nothing changed");
+}
+
+void memory() {
+    constexpr uint64_t kMb = 1 << 20;
+    const auto fits = [&](uint32_t asked, uint64_t may, uint64_t used, uint64_t held, bool first, float wide = 1.0f, rr7::PictureExtras extras = {}) {
+        return rr7::scale_that_fits(asked, wide, extras, held, {may * kMb, used * kMb, true}, first);
+    };
+    check(fits(4, 11000, 0, 0, true) == 4, "a card with 12 GB draws 4x");
+    check(fits(4, 1500, 0, 0, true) < 4 && fits(4, 1500, 0, 0, true) > 1, "one with 2 GB draws less, but more than 1x");
+    check(fits(4, 100, 0, 0, true) == 1 && fits(4, 0, 0, 0, true) == 1, "without memory for anything it is 1x");
+    check(fits(1, 0, 0, 0, true) == 1, "which is never refused");
+    check(fits(4, 6000, 5900, 0, false) == 1, "what else is in use counts");
+    check(fits(2, 2000, 1900, rr7::picture_bytes(4, 1.0f, {}), false) == 2, "but not the picture there is now, which goes");
+    for (const uint64_t may : {1000u, 2000u, 3000u, 4000u, 6000u}) {
+        check(fits(4, may, 0, 0, true, 2.0f) <= fits(4, may, 0, 0, true), "a wider picture never fits where a narrower doesn't");
+        check(fits(4, may, 0, 0, true, 1.0f, {true, true}) <= fits(4, may, 0, 0, true, 1.0f, {true, false}) &&
+                  fits(4, may, 0, 0, true, 1.0f, {true, false}) <= fits(4, may, 0, 0, true), "nor one with FSR 3 where one without doesn't");
+    }
+}
+
+void camera_widths() {
+    constexpr float k16By9 = 16.0f / 9.0f;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+    check(near(rr7::camera_aspect(k16By9, 1920, 1080, 2.0f), 2 * k16By9), "the whole screen's camera is made wider");
+    check(near(rr7::camera_aspect(2 * k16By9, 1920, 1080, 4.0f / 3.0f), k16By9 * 4 / 3), "and another width again");
+    check(near(rr7::camera_aspect(2 * k16By9, 1920, 1080, 1.0f), k16By9), "and the game's own");
+    check(near(rr7::camera_aspect(2 * k16By9, 1920, 540, 2.0f), 4 * k16By9), "one of two players' is as much wider");
+    check(rr7::camera_aspect(1.0f, 1920, 1080, 2.0f) == 1.0f && rr7::camera_aspect(1.0f, 256, 256, 2.0f) == 1.0f, "a reflection's side stays square");
+    check(rr7::camera_aspect(4.0f, 512, 128, 2.0f) == 4.0f, "and the mirror its shape");
+    const float now = rr7::camera_aspect(k16By9, 1920, 1080, 2.0f);
+    check(rr7::camera_aspect(now, 1920, 1080, 2.0f) == now, "one already so isn't touched");
 }
 
 void depth_rows() {
@@ -208,7 +241,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups();
+    cameras(), sizes(), memory(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

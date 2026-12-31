@@ -28,6 +28,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- A render resolution that needs more than the graphics card's memory is no longer begun with: the game crawled. It draws the largest that fits and tells you, and the Display page marks the steps that are too much. Where another program takes the memory later, the game goes a step lower and says so.
 - FSR 3 smeared the race where it wasn't told how the scenery moves. It now follows the camera's own movement everywhere, and no longer works on the cars' shadows instead of the race, as it did in many frames.
 - A higher render resolution reaches the whole picture. The race was drawn at 2x to 4x and then brought back to 1920 by 1080 before it was shown; only the speedometer, the map and the menus were sharper.
 - A picture the game's own program had looked at is still shown at the render resolution and width you chose, not at 1x and 16:9.

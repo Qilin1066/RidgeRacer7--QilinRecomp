@@ -37,6 +37,7 @@
 #include "texture_forms.hpp"
 #include "camera_motion.hpp"
 #include "hud_groups.hpp"
+#include "picture_memory.hpp"
 #include "image_pool.hpp"
 #include "interpolation_cadence.hpp"
 #include "kernel.hpp"
@@ -1306,8 +1307,11 @@ struct Renderer {
     unsigned biases_logged = 0;
     std::array<float, 2> logged_bias{0.0f, 0.0f};
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
-    uint32_t scale_asked = 1;  // the setting it comes of (take_scale)
-    uint32_t scale_most = 4;   // the most the GPU's memory was found to hold since the setting was last changed
+    uint32_t scale_asked = 1;  // the setting it comes of (take_size)
+    float wide_asked = 1.0f;   // (renderer_set_widescreen)
+    PictureExtras extras;      // what else took of the graphics memory as scale_most was reckoned
+    uint32_t scale_most = 4;   // the most the GPU's memory holds, as reckoned or found, since the settings were last changed
+    uint32_t memory_turn = 0, memory_over = 0;  // flips since the memory was last looked at, and how often it was too much in a row
     bool scale_short = false;  // an image at `scale` found no memory: one step less from the next flip
     uint32_t image_most = 0;   // the GPU's largest image side
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
@@ -2180,6 +2184,7 @@ std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<uint32_t> g_scale_now{1};     // ...and as it is drawn (Renderer::scale, for any thread)
+std::atomic<float> g_wide_now{1.0f};       // the width as it is drawn (Renderer::wide, for any thread)
 std::atomic<uint32_t> g_scale_lowered{0};  // renderer_take_lowered_scale
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) {
@@ -2193,10 +2198,81 @@ void renderer_reload_texture_packs() {
 }
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
 uint32_t renderer_render_scale() { return g_scale_now.load(std::memory_order_relaxed); }
-uint32_t renderer_scale_for(uint32_t scale) {
-    // (Nothing here changes after renderer_start.)
-    return !g_renderer ? scale : g_renderer->care > 1 ? 1 : fitting_picture(scale, g_renderer->wide, g_renderer->image_most).scale;
+float renderer_widescreen() { return g_wide_now.load(std::memory_order_relaxed); }
+constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
+constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
+constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
+    // The clamped ratio is nonnegative. Its sign bit has room for frame generation, keeping all three settings atomic.
+    ratio = ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f;
+    sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    return (uint64_t{std::bit_cast<uint32_t>(ratio)} << 32) | std::bit_cast<uint32_t>(sharpness) |
+           (frame_generation ? kFsr3FrameGeneration : 0);
 }
+std::atomic<uint32_t> g_scale_refused{0};  // renderer_take_refused_scale
+std::atomic<bool> g_in_front{true};
+void renderer_set_in_front(bool in_front) { g_in_front.store(in_front, std::memory_order_relaxed); }
+std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
+static PictureExtras picture_extras() {
+    const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
+    return {(options & kFsr3RatioMask) != 0, (options & kFsr3RatioMask) && (options & kFsr3FrameGeneration)};
+}
+// What this program holds of the graphics card's memory, and what it may (host::Gpu's largest heap of the card's own; for a
+// chip in the processor, of the computer's). RR7_GRAPHICS_MEMORY=<MB>: as a card with that much for the picture (a
+// development aid).
+static GraphicsMemory graphics_memory(const host::Gpu& gpu) {
+    if (const char* asked = std::getenv("RR7_GRAPHICS_MEMORY"); asked && *asked) {
+        const uint64_t may = std::strtoull(asked, nullptr, 10) << 20;
+        return {may, g_renderer ? picture_bytes(g_scale_now.load(std::memory_order_relaxed), g_wide_now.load(std::memory_order_relaxed), g_renderer->extras) : 0, true};
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 all{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    // (A query of the physical device: Vulkan allows it wherever the device lists the extension, enabled or not.)
+    static const bool known = [&] {
+        std::vector<VkExtensionProperties> have;
+        uint32_t count = 0;
+        if (!vkEnumerateDeviceExtensionProperties || vkEnumerateDeviceExtensionProperties(gpu.physical, nullptr, &count, nullptr) != VK_SUCCESS) return false;
+        have.resize(count);
+        if (vkEnumerateDeviceExtensionProperties(gpu.physical, nullptr, &count, have.data()) < VK_SUCCESS) return false;
+        return std::any_of(have.begin(), have.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0; });
+    }();
+    if (known) all.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(gpu.physical, &all);
+    uint32_t largest = VK_MAX_MEMORY_HEAPS;
+    const VkPhysicalDeviceMemoryProperties& m = all.memoryProperties;
+    for (uint32_t i = 0; i < m.memoryHeapCount; ++i)
+        if ((m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && (largest == VK_MAX_MEMORY_HEAPS || m.memoryHeaps[i].size > m.memoryHeaps[largest].size))
+            largest = i;
+    if (largest == VK_MAX_MEMORY_HEAPS) return {};
+    if (known && budget.heapBudget[largest]) return {budget.heapBudget[largest], budget.heapUsage[largest], true};
+    // (Not told: three quarters of the card's, for this program and all else that is on the screen.)
+    return {m.memoryHeaps[largest].size / 4 * 3, 0, false};
+}
+// The most times the game's resolution, up to `asked`, that the graphics memory holds with these. `now`: what is drawn now,
+// whose memory is given back for it; a scale of 0, nothing yet.
+static uint32_t scale_in_memory(const host::Gpu& gpu, uint32_t asked, float wide, const PictureExtras& extras, const PictureSize& now, const PictureExtras& extras_now) {
+    return asked <= 1 ? asked : scale_that_fits(asked, wide, extras, now.scale ? picture_bytes(now.scale, now.wide, extras_now) : 0, graphics_memory(gpu), now.scale == 0);
+}
+uint32_t renderer_scale_for(uint32_t scale) {
+    const Renderer* const r = g_renderer;
+    if (!r) return scale;
+    if (r->care > 1) return 1;
+    const PictureSize now{renderer_render_scale(), renderer_widescreen()};
+    const uint32_t taken = fitting_picture(scale, now.wide, r->image_most).scale;
+    if (taken <= now.scale) return taken;  // (it holds more than that already)
+    // (The settings' menu asks for each step at every picture it draws.)
+    static std::array<std::pair<Clock::time_point, uint32_t>, 5> known;
+    auto& [at, most] = known[std::min<uint32_t>(taken, 4)];
+    if (at == Clock::time_point{} || Clock::now() - at > std::chrono::seconds(1))
+        at = Clock::now(), most = scale_in_memory(*r->gpu, taken, now.wide, picture_extras(), now, picture_extras());
+    return std::min(taken, most);
+}
+static void say_scale_refused(const host::Gpu& gpu, uint32_t asked, uint32_t drawn) {
+    const GraphicsMemory m = graphics_memory(gpu);
+    qilin::rt::log("renderer: %ux the game's resolution isn't drawn: of the %llu MB of graphics memory this program may have, %llu are in use%s; %ux instead", asked,
+                   static_cast<unsigned long long>(m.may >> 20), static_cast<unsigned long long>(m.used >> 20), m.told ? "" : " (not told by this driver)", drawn);
+    g_scale_refused.store(drawn, std::memory_order_relaxed);
+}
+uint32_t renderer_take_refused_scale() { return g_scale_refused.exchange(0, std::memory_order_relaxed); }
 uint32_t renderer_take_lowered_scale() { return g_scale_lowered.exchange(0, std::memory_order_relaxed); }
 std::atomic<bool> g_motion_blur{true};
 void renderer_set_motion_blur(bool on) { g_motion_blur.store(on, std::memory_order_relaxed); }
@@ -2212,23 +2288,16 @@ bool fsr3_may_be_scene(const Surface& surface) {
     return may_be_scene(surface.width, surface.height, static_cast<uint32_t>(display >> 32), static_cast<uint32_t>(display));
 }
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
-float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
+float renderer_widescreen_for(float wide) {
+    const Renderer* const r = g_renderer;
+    return r ? fitting_picture(1, std::clamp(wide, 1.0f, 4.0f), r->image_most).wide : wide;
+}
 void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_size.store(display_size(width, height), std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on, double refresh_hz) {
     g_interpolation_hz.store(on && std::isfinite(refresh_hz) ? std::clamp(refresh_hz, 0.0, 240.0) : 0.0, std::memory_order_relaxed);
 }
-constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
-constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
-constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
-    // The clamped ratio is nonnegative. Its sign bit has room for frame generation, keeping all three settings atomic.
-    ratio = ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f;
-    sharpness = std::clamp(sharpness, 0.0f, 1.0f);
-    return (uint64_t{std::bit_cast<uint32_t>(ratio)} << 32) | std::bit_cast<uint32_t>(sharpness) |
-           (frame_generation ? kFsr3FrameGeneration : 0);
-}
-std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
     const uint64_t options = fsr3_options(ratio, sharpness, frame_generation);
     if (g_fsr3_options.load(std::memory_order_relaxed) != options)
@@ -2413,7 +2482,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         give_arena(*r, b, kArenaBytes);
     }
     uint32_t asked = r->scale_asked = g_render_scale.load(std::memory_order_relaxed);
-    const float wide = g_widescreen.load(std::memory_order_relaxed);
+    const float wide = r->wide_asked = g_widescreen.load(std::memory_order_relaxed);
     const uint32_t max_image_side = std::min(gpu.properties.limits.maxImageDimension2D, gpu.properties.limits.maxFramebufferWidth);
     const auto features = [&](VkFormat format) {
         VkFormatProperties p{};
@@ -2424,7 +2493,13 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     // needn't be blitted: AMD's drivers don't blit to one, and the render resolution and widescreen were refused there, #53.)
     // (A card that lost the device twice within two minutes draws the game's own size: the least work at a time.)
     if (gpu.care > 1 && asked > 1) qilin::rt::log("the render resolution is 1x for now, as this graphics driver stopped again and again"), asked = 1;
-    const PictureSize fits = asked > 1 || wide > 1.0f ? fitting_picture(asked, wide, max_image_side) : PictureSize{};
+    PictureSize fits = asked > 1 || wide > 1.0f ? fitting_picture(asked, wide, max_image_side) : PictureSize{};
+    r->extras = picture_extras();
+    if (fits.scale > 1) {
+        r->scale_most = scale_in_memory(gpu, fits.scale, fits.wide, r->extras, {0, 1.0f}, {});
+        if (r->scale_most < fits.scale) say_scale_refused(gpu, fits.scale, r->scale_most), fits.scale = r->scale_most;
+        else r->scale_most = 4;
+    }
     const bool wants_resize = fits.scale > 1 || fits.wide > 1.0f;
     // Native transfers prefer D32S8. With larger images, try the other format if only it supports blitting.
     const auto d32 = features(VK_FORMAT_D32_SFLOAT_S8_UINT);
@@ -2437,7 +2512,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     const char* by_buffer = std::getenv("RR7_DEPTH_BY_BUFFER");
     r->depth_blits = (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures && !(by_buffer && *by_buffer && *by_buffer != '0');
     r->scale = fits.scale, r->wide = fits.wide, r->image_most = max_image_side;
-    g_scale_now.store(r->scale, std::memory_order_relaxed);
+    g_scale_now.store(r->scale, std::memory_order_relaxed), g_wide_now.store(r->wide, std::memory_order_relaxed);
     if (asked > 1 || wide > 1.0f)
         qilin::rt::log("the renderer draws at %ux the game's resolution and %.3f times as wide (asked: %ux, %.3f; the GPU's images go to %u across; depth %s, blits 0x%x)",
                        r->scale, static_cast<double>(r->wide), asked, static_cast<double>(wide), max_image_side,
@@ -3205,16 +3280,44 @@ void drop_images(Renderer& r, SurfaceEntry& e) {
     e.drawn_x0 = e.drawn_y0 = UINT32_MAX, e.drawn_x1 = e.drawn_y1 = 0;
 }
 
-// Between frames: the render resolution as the settings have it now, or a step less where the GPU's memory didn't hold it. What
-// the surfaces hold goes to guest memory, and their images are made again at the new size as each is next used; so the picture
-// goes on, and what the game drew once and keeps is a little softer until it draws it again.
-void take_scale(Renderer& r) {
+// Between frames: the render resolution and the picture's width as the settings have them now, or a step less where the GPU's
+// memory doesn't hold it, by what the card says is left, or because it was found so. What the surfaces hold goes to guest
+// memory, and their images are made again at the new size as each is next used; so the picture goes on, and what the game drew
+// once and keeps is a little softer until it draws it again.
+void take_size(Renderer& r) {
     const uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
-    if (asked != r.scale_asked) r.scale_asked = asked, r.scale_most = 4;
+    const float asked_wide = g_widescreen.load(std::memory_order_relaxed);
+    const PictureExtras extras = picture_extras();
+    if (asked != r.scale_asked || asked_wide != r.wide_asked || extras != r.extras) {
+        // (More is asked for: does the memory hold it? Where it doesn't, less from the start, and not after the game crawled.)
+        r.scale_asked = asked, r.wide_asked = asked_wide, r.scale_most = 4;
+        const PictureSize wish = fitting_picture(asked, asked_wide, r.image_most);
+        if (wish.scale > 1 && r.care < 2 && picture_bytes(wish.scale, wish.wide, extras) > picture_bytes(r.scale, r.wide, r.extras)) {
+            r.scale_most = scale_in_memory(*r.gpu, wish.scale, wish.wide, extras, {r.scale, r.wide}, r.extras);
+            if (r.scale_most < wish.scale) say_scale_refused(*r.gpu, wish.scale, r.scale_most);
+        }
+        r.extras = extras, r.memory_turn = r.memory_over = 0;
+    }
+    // Every two seconds or so: more in use than the card has for this program (another took it meanwhile), and the driver moves
+    // the pictures to and fro between its memory and the computer's. A step less where that goes on for ten. (Not while
+    // another program is in front: the system then gives this one less, for as long.)
+    if (constexpr uint32_t kTurn = 120, kOver = 5; ++r.memory_turn % kTurn == 0) {
+        const GraphicsMemory m = graphics_memory(*r.gpu);
+        if (r.memory_turn == kTurn && (r.scale > 1 || r.wide > 1.0f))
+            qilin::rt::log("renderer: %llu MB of graphics memory in use at %ux, of the %llu this program may have", static_cast<unsigned long long>(m.used >> 20), r.scale,
+                           static_cast<unsigned long long>(m.may >> 20));
+        r.memory_over = r.scale > 1 && m.told && m.used > m.may && g_in_front.load(std::memory_order_relaxed) ? r.memory_over + 1 : 0;
+        if (r.memory_over >= kOver) {
+            qilin::rt::log("renderer: %llu MB of graphics memory in use, and this program may have %llu", static_cast<unsigned long long>(m.used >> 20),
+                           static_cast<unsigned long long>(m.may >> 20));
+            r.scale_short = true, r.memory_over = 0;
+        }
+    }
     if (r.scale_short) r.scale_most = std::max(r.scale - 1, 1u);
     // (A driver that stopped again and again is drawn for as carefully as can be: renderer_start.)
-    const uint32_t wanted = renderer_scale_for(std::min(asked, r.scale_most));
-    if (wanted == r.scale) {
+    const PictureSize fits = fitting_picture(r.care > 1 ? 1 : std::min(asked, r.scale_most), asked_wide, r.image_most);
+    const uint32_t wanted = fits.scale;
+    if (wanted == r.scale && fits.wide == r.wide) {
         r.scale_short = false;
         return;
     }
@@ -3232,13 +3335,18 @@ void take_scale(Renderer& r) {
         for (auto& [key, e] : r.shadows) drop_images(r, e), e.shadow_replay = 0;
         r.cube_wanted = {}, r.cubes_made.clear();
         r.surface_pool.let_go(*r.gpu);
+        if ((fits.wide > 1.0f) != (r.wide > 1.0f)) {  // (each made for a wide picture, or for one never wide)
+            for (const auto& [key, pipeline] : r.fsr3.motion_pipelines) vkDestroyPipeline(r.gpu->device, pipeline, nullptr);
+            r.fsr3.motion_pipelines.clear();
+        }
     }
     r.replay_matched = false;
     if (r.scale_short) g_scale_lowered.store(wanted, std::memory_order_relaxed);
+    if (fits.wide != r.wide) qilin::rt::log("renderer: the picture %.4g times as wide as the game's 16:9 from here on, %.4g before", static_cast<double>(fits.wide), static_cast<double>(r.wide));
     qilin::rt::log("renderer: %ux the game's resolution from here on, %ux before (asked: %ux%s; %.1f ms)", wanted, r.scale, asked,
                    r.scale_short ? ", which the graphics memory doesn't hold" : "", static_cast<double>(since(start)) / 1e6);
-    r.scale = wanted, r.scale_short = false;
-    g_scale_now.store(wanted, std::memory_order_relaxed);
+    r.scale = wanted, r.wide = fits.wide, r.scale_short = false, r.memory_turn = 0;
+    g_scale_now.store(wanted, std::memory_order_relaxed), g_wide_now.store(fits.wide, std::memory_order_relaxed);
 }
 
 // A surface drawn larger than its image so far: the batch flushed, everything on the GPU finished (the image may be in
@@ -4914,6 +5022,10 @@ void fsr3_keep(Renderer& r, const Draw& d, const qilin::rt::TranslatedShader& vs
 void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
     Fsr3State& f = r.fsr3;
     if (f.moved_batch != r.flushes) f.dropped += f.moved.size(), f.moved.clear();
+    // (A development aid: RR7_FSR3_REJECT=<n> has every one of them rejected, as by a driver that gives another depth, for n
+    // scenes of every 2 n.)
+    static const uint64_t reject = [] { const char* n = std::getenv("RR7_FSR3_REJECT"); return n ? std::strtoull(n, nullptr, 10) : 0; }();
+    if (reject && f.scenes / reject % 2) f.moved.clear();
     if (f.moved.empty() || !fsr3_motion_layout(r)) return;
     const VkCommandBuffer cmd = r.cmd;
     const size_t slot = r.flushes % kBatchesInFlight;
@@ -5022,10 +5134,6 @@ void fsr3_end_scene(Renderer& r) {
     SurfaceEntry& colour = colour_it->second;
     SurfaceEntry& depth = depth_it->second;
     if (colour.cube) return;  // (a cube map's face: no picture for the screen)
-    // (A development aid: RR7_FSR3_REJECT=<n> has every one of them rejected, as by a driver that gives another depth, for n
-    // scenes of every 2 n.)
-    static const uint64_t reject = [] { const char* n = std::getenv("RR7_FSR3_REJECT"); return n ? std::strtoull(n, nullptr, 10) : 0; }();
-    if (reject && f.scenes / reject % 2) f.moved.clear();
     if (!colour.image.image || !depth.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h || depth.image.width < f.render_w ||
         depth.image.height < f.render_h)
         return;
@@ -5222,6 +5330,11 @@ bool fsr3_make_between(Renderer& r, const SurfaceEntry& display, uint32_t width,
 // The game's programs that make its motion blur (renderer_set_motion_blur), by their keys (shaders.hpp).
 constexpr uint64_t kLightTrails = 0x6433cfb568fd74d1ull, kBlurredPicture = 0x4303f7e33239f15bull, kBlurredPictureToo = 0x7f6d0491ccad0971ull;
 constexpr uint32_t kBlendOne = 1;
+// ...and the one of its nitrous (its CFilterCompornentNitro), that draws the whole picture again, each of its pixels fetched from nearer the middle by a texture of noise, as
+// streaks: drawn all the same, or the picture would be lost, with a strength of nothing. (The constant after its eighth word of
+// four, whose w is the strength.)
+constexpr std::array<uint64_t, 3> kStreakedPicture{0x50e85d4a7a3c9686ull, 0x6c86ae3884a86eacull, 0x8a4e306607e3e2b9ull};
+constexpr uint32_t kStreakStrengthAt = 128;
 static void draw_now(const Draw& d) {
     if (!g_renderer) fatal("the game draws, and there is no renderer (no window)");
     const Clock::time_point draw_start = timed_now();
@@ -5334,11 +5447,6 @@ static void draw_now(const Draw& d) {
             // (A GPU without shaderClipDistance draws the whole primitive, unclipped, said once: the game went on drawing
             // where it ended here.)
             static bool said = false;
-// ...and the one of its nitrous (its CFilterCompornentNitro), that draws the whole picture again, each of its pixels fetched from nearer the middle by a texture of noise, as
-// streaks: drawn all the same, or the picture would be lost, with a strength of nothing. (The constant after its eighth word of
-// four, whose w is the strength.)
-constexpr std::array<uint64_t, 3> kStreakedPicture{0x50e85d4a7a3c9686ull, 0x6c86ae3884a86eacull, 0x8a4e306607e3e2b9ull};
-constexpr uint32_t kStreakStrengthAt = 128;
             if (!said) qilin::rt::log("renderer: a draw with user clip planes, which this GPU can't (shaderClipDistance): drawn unclipped");
             said = true;
             forms.clip = {};
@@ -6008,10 +6116,12 @@ constexpr uint32_t kStreakStrengthAt = 128;
         static std::vector<uint32_t> values;
         if (values.size() < range_words) values.resize(range_words);
         uint64_t h = words;
+        const bool no_streaks = !g_motion_blur.load(std::memory_order_relaxed) && std::find(kStreakedPicture.begin(), kStreakedPicture.end(), fs.key) != kStreakedPicture.end();
         for (size_t i = 0; i < fs.constant_slot_count; ++i) {
             uint32_t w[4];
             std::memcpy(w, fragment_bytes + fs.constant_slots[i], 16);
             for (uint32_t& v : w) v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+            if (no_streaks && fs.constant_slots[i] == kStreakStrengthAt) w[3] = 0;
             std::memcpy(values.data() + 4 * i, w, 16);
             for (unsigned c = 0; c < 4; c += 2) h = (h ^ (uint64_t{w[c]} << 32 | w[c + 1])) * 0xff51afd7ed558ccdull, h ^= h >> 32;
         }
@@ -6120,12 +6230,10 @@ constexpr uint32_t kStreakStrengthAt = 128;
             // before it all the same, by the queue.)
             // (Decoded straight into the arena: by a worker when large, before the batch is submitted, like the vertices.)
             // (From its shadow: its rows that changed, copied on this thread, as the shadow may change at its next use.)
-        const bool no_streaks = !g_motion_blur.load(std::memory_order_relaxed) && std::find(kStreakedPicture.begin(), kStreakedPicture.end(), fs.key) != kStreakedPicture.end();
             const TextureLayout& texels = up.from_shadow ? up.part : up.texels;
             const VkDeviceSize at = arena_take(r, texels.bytes);
             arena_wrote(kArenaTexels, texels.bytes);
             // (A pack's picture stays until packs.update, which only begins a batch: after the flush's finish.)
-            if (no_streaks && fs.constant_slots[i] == kStreakStrengthAt) w[3] = 0;
             const auto* const pack_pixels = up.replacement ? reinterpret_cast<const uint8_t*>(up.replacement->pixels.data()) : nullptr;
             if (pack_pixels && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_copy(pack_pixels, arena_at(r, at), up.texels.bytes);
             else if (pack_pixels) std::memcpy(arena_at(r, at), pack_pixels, up.texels.bytes);
@@ -6667,7 +6775,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
             if (g_let_go.load() != let_go) return;  // (the game was held at this flip, and the Renderer let go of meanwhile)
             g_record_now ^= 1, g_records[g_record_now].reset();
             try {
-                take_scale(r);
+                take_size(r);
                 fsr3_turn(r);
             } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
             }

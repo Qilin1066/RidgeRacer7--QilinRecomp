@@ -495,9 +495,21 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
         const StreamLock lock(stream_);
         if (!lock.locked) return "can't lock its stream";
         if (std::exchange(fresh_, false)) prime_frames = std::max(prime_frames, primed_);
-        const int queued = prime_frames ? SDL_GetAudioStreamQueued(stream_) : 0;
+        const int queued = SDL_GetAudioStreamQueued(stream_);
         if (queued < 0) return "can't say what it has queued";
-        const size_t queued_frames = static_cast<size_t>(queued) / 4;
+        size_t queued_frames = static_cast<size_t>(queued) / 4;
+        // The card takes nothing: SDL holds it while a new default one opens (a Bluetooth headset, for a second or two).
+        // All that came meanwhile stayed queued, and the sound was late by as long for seconds after: only the newest is kept.
+        constexpr uint64_t kHeldMs = 250;
+        const uint64_t now = SDL_GetTicks();
+        const uint32_t requests = pulls_->alive.load(std::memory_order_relaxed);
+        if (std::exchange(requests_seen_, requests) != requests || now - put_at_ > kHeldMs) still_since_ = now;
+        put_at_ = now;
+        if (now - still_since_ >= kHeldMs && queued_frames > primed_) {
+            if (!SDL_ClearAudioStream(stream_)) return "can't let go of late sound";
+            queued_frames = 0;
+            prime_frames = std::max(prime_frames, primed_);
+        }
         if (queued_frames + frames < prime_frames) {
             silence_.assign((prime_frames - queued_frames - frames) * 2, 0);
             if (!send(silence_.data(), silence_.size() / 2))

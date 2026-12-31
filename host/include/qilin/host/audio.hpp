@@ -134,6 +134,9 @@ private:
     std::vector<int16_t> shaped_;
     AudioBandLimit band_limit_;  // what a low-rate card can't play, taken out last (send)
     size_t primed_ = 0;       // what put() was last asked to prime the queue to
+    // put()'s own: the card's requests as it last saw them, since when there were none, and when it was last called.
+    uint32_t requests_seen_ = 0;
+    uint64_t still_since_ = 0, put_at_ = 0;
     std::chrono::steady_clock::time_point retry_at_{}, checked_{}, wanted_checked_{};
     std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;

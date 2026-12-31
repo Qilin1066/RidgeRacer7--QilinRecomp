@@ -289,6 +289,7 @@ int main() {
         // mustn't wait for it, nor take the output for lost. (Here a second stream on the same device whose mix takes 1.8 s:
         // SDL holds the device meanwhile.)
         AudioOut out(48000);
+        out.put(block.data(), kBlock, 2400);
         const auto play_for = [&](Uint64 ms) {  // the longest put
             Uint64 longest = 0;
             for (const Uint64 end = SDL_GetTicks() + ms; SDL_GetTicks() < end; SDL_DelayPrecise(5'000'000)) {
@@ -308,6 +309,9 @@ int main() {
         const Uint64 longest = play_for(2100);
         std::printf("     a device held for 1.8 s: the longest put %d ms\n", static_cast<int>(longest));
         check(held.load() && longest <= 700, "a put doesn't wait for a device SDL holds");
+        const size_t left = out.queued_frames();
+        std::printf("     %d ms queued after it\n", static_cast<int>(left / 48));
+        check(left < 48 * 300, "and what came meanwhile isn't played late");
         check(out.playing() && out.take_notes().empty(), "and the device isn't taken for lost");
         SDL_DestroyAudioStream(other);
     }

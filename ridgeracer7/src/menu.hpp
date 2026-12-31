@@ -81,6 +81,9 @@ public:
     void notify(const std::string& text, uint64_t ms = 20000);
     // Why the game stands still, beside that until the next call; "": it goes on.
     void pause_note(const std::string& why);
+    // The game is drawn more carefully than usual after its graphics driver stopped (graphics_care.hpp): the Display page says so,
+    // with a button that calls `undo`. Empty: it isn't.
+    void drawn_carefully(std::function<void()> undo) { draw_as_usual_ = std::move(undo); }
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
     bool take_controls_changed();
     // What the fingers on the controls drawn on the screen press (main.cpp adds it to the controller's).
@@ -149,6 +152,7 @@ private:
     void overlay_use();
     bool capture_stuck_ = false;
     Banner banner_;
+    std::function<void()> draw_as_usual_;  // (drawn_carefully)
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.
     int capture_ = -1;           // the row being set (a Control, or Settings::kMuteRow), or -1

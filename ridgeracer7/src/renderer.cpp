@@ -1220,6 +1220,7 @@ struct Renderer {
     };
     std::vector<Freed> kept_freed;
     size_t most_textures = kMostTextures;         // less once the system has run out of memory (renderer_low_memory)
+    unsigned giving_back = 0;                     // and until they are that few, and a look more, the memory they leave goes back to the system
     uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
     size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
     bool kept_full = false;  // a run found no room in the batch being recorded
@@ -2310,7 +2311,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     // After a lost device, and from the first picture with a card and driver that lost it again and again (graphics_care.hpp):
     // surfaces are copied before they are sampled, reflections' faces kept apart, and where the GPU is, is marked; the
     // device checks each read of a buffer against its end (host::Gpu::care). A step further: a batch at a time too, all it
-    // draws stored, and the blending compiled into the pipelines rather than set per draw.
+    // draws stored, at the game's own resolution.
     r->care = std::max(gpu.care, recovering ? 1u : 0u);
     if (r->care) {
         r->marks = host::Buffer::host_visible(gpu, 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -4027,7 +4028,7 @@ static void flush_now(const char* why) {
         g_stats.evict_ns += since(evict_start);
     }
     if (g_low_memory.exchange(false)) {
-        r.most_textures = std::max(kFewestTextures, std::min(r.most_textures, r.textures.size()) / 2), r.next_evict = 0;
+        r.most_textures = std::max(kFewestTextures, std::min(r.most_textures, r.textures.size()) / 2), r.next_evict = 0, r.giving_back = 2;
         qilin::rt::log("the system runs out of memory: %zu textures are kept, at most %zu from now on", r.textures.size(), r.most_textures);
     }
     if (r.textures.size() > r.most_textures && r.flushes >= r.next_evict) {
@@ -4063,6 +4064,12 @@ static void flush_now(const char* why) {
                 return false;
             });
         g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
+    }
+    // (The textures let go leave room in the pools' blocks, which are kept: the system has none of it back until a block nothing
+    // is in is let go too.)
+    if (r.giving_back && r.flushes % 32 == 0) {
+        let_go_of_spares(r);
+        if (r.textures.size() <= r.most_textures) --r.giving_back;  // (twice: the last ones go once no batch in flight uses them)
     }
     // And when the kept texture sets near the pool's size, those unbound for 300 batches, a few at a flush.
     if (r.lasting_sets.size() > kLastingSets - kLastingSets / 8 && r.flushes >= r.next_set_scan) {

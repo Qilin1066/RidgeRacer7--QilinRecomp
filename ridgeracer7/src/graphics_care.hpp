@@ -1,6 +1,8 @@
 // A graphics driver that stopped under the game twice in a short while (the graphics device lost), remembered with the card
 // and the driver's version, so that the next start draws the careful way from the first picture on instead of losing the
-// device in the same race again. Another card, or another version of the driver, starts as usual.
+// device in the same race again. Another card, or another version of the driver, starts as usual. Not for good: two stops can
+// come of what is over (the driver updated under the game, the computer woken), so half an hour of play without one makes the
+// next start a step less careful, and the settings have a button that forgets it at once.
 #pragma once
 
 #include <charconv>
@@ -23,6 +25,15 @@ struct GraphicsCare {
 constexpr unsigned next_care(unsigned now, size_t losses) {
     const unsigned asked = losses >= 2 ? 2u : losses ? 1u : 0u;
     return now > asked ? now : asked;
+}
+
+// The game's pictures shown in one run without a loss, 60 a second and none while it is paused, that make the next start a step
+// less careful; and that step: nothing once it is as usual.
+inline constexpr uint64_t kCalmFlips = 30 * 60 * 60;
+constexpr std::optional<GraphicsCare> less_careful(GraphicsCare c) {
+    if (c.level < 2) return std::nullopt;
+    --c.level;
+    return c;
 }
 
 inline std::string to_text(const GraphicsCare& c) {

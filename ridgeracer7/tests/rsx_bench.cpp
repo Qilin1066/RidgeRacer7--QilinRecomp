@@ -238,6 +238,7 @@ std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g
 uint64_t g_pipelines_made = 0;
 uint32_t g_pipeline_cache_loads = 0;
 bool g_scaled = false;  // --scaled: 2x and widescreen on a GPU that blits to no depth format (AMD's drivers)
+VkDeviceSize g_image_bytes = 256;  // what each image takes
 std::set<VkImage> g_copied_images;  // made for copies alone
 uint32_t g_marks = 0;   // numbers the renderer had the GPU write (vkCmdFillBuffer)
 
@@ -441,10 +442,12 @@ void digest_draw(uint32_t vertices) {
 // The memory allocated, for a device let go of with what is on it (--lost: host::Gpu::destroy does so).
 std::mutex g_memory_mutex;
 std::unordered_set<void*> g_memories;
+constexpr VkDeviceSize kImageBlock = VkDeviceSize{64} << 20;  // rr7::TexturePool::kBlockBytes
+std::unordered_set<void*> g_image_blocks;                     // those of them that are so large
 void end_device() {
     const std::lock_guard lock(g_memory_mutex);
     for (void* const m : g_memories) std::free(m);
-    g_memories.clear(), ++g_devices;
+    g_memories.clear(), g_image_blocks.clear(), ++g_devices;
 }
 
 void stub_vulkan() {
@@ -462,7 +465,7 @@ void stub_vulkan() {
     };
     vkGetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements* req) {
         *req = {};
-        req->size = 256, req->alignment = 256, req->memoryTypeBits = g_discrete ? 2 : 1;
+        req->size = g_image_bytes, req->alignment = 256, req->memoryTypeBits = g_discrete ? 2 : 1;
     };
     vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
         void* const memory = std::calloc(1, info->allocationSize);
@@ -470,12 +473,14 @@ void stub_vulkan() {
         *out = reinterpret_cast<VkDeviceMemory>(memory);
         const std::lock_guard lock(g_memory_mutex);
         g_memories.insert(memory);
+        if (info->allocationSize == kImageBlock) g_image_blocks.insert(memory);
         return VK_SUCCESS;
     };
     vkFreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks*) {
         {
             const std::lock_guard lock(g_memory_mutex);
             g_memories.erase(reinterpret_cast<void*>(m));
+            g_image_blocks.erase(reinterpret_cast<void*>(m));
         }
         std::free(reinterpret_cast<void*>(m));
     };
@@ -2231,6 +2236,30 @@ bool verify_cold(rr7::RsxState& s) {
 // A long session (--session): the same course raced ten times, its data loaded over the last race's each time, then five
 // courses in turn, three times, each time with other textures (1,500 in all, and 20,000 runs of vertices and lists). What is drawn must be what guest memory holds, and the last race must be read from guest memory as
 // little as the first (after four loadings nothing was watched any more, and every frame hashed all it drew).
+// The system out of memory (--low-memory, with --discrete): textures long unused are let go, and the blocks of memory they were in
+// go back to the system, which got none of it back while the pool kept them.
+bool verify_low_memory(rr7::RsxState& s) {
+    g_image_bytes = 1 << 20;  // (64 textures to a block)
+    Acts acts;
+    acts.s = &s;
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) {
+        cold_fill(scene, scene);
+        const uint32_t bytes = cold_commands(scene, 500);  // (each of its textures)
+        for (uint32_t frame = 0; frame < 2; ++frame) run_frame(s, acts, bytes);
+    }
+    const size_t before = g_image_blocks.size();
+    const uint32_t bytes = cold_commands(kColdScenes - 1, 1, kColdDraws - 1);
+    const auto pass_time = [&] { for (uint32_t i = 0; i < 1000; ++i) run_frame(s, acts, bytes); };
+    pass_time();
+    if (g_image_blocks.size() != before) return std::fprintf(stderr, "memory for textures given back with nobody asking\n"), false;
+    rr7::renderer_low_memory();
+    pass_time();
+    std::printf("out of memory: %llu textures let go, %zu blocks of memory for textures of %zu kept\n",
+                static_cast<unsigned long long>(rr7::renderer_times().evicted), g_image_blocks.size(), before);
+    if (before < 3 || g_image_blocks.size() + 1 >= before) return std::fprintf(stderr, "their memory didn't go back to the system\n"), false;
+    return true;
+}
+
 bool verify_session(rr7::RsxState& s) {
     Acts acts;
     acts.s = &s;
@@ -2776,7 +2805,7 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false;
-    bool timing_only = false, session = false, lost = false;
+    bool timing_only = false, session = false, low_memory = false, lost = false;
     uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2802,6 +2831,7 @@ int main(int argc, char** argv) {
         else if (a == "--lost") lost = true;
         else if (a == "--scaled") g_lazy = g_scaled = true;
         else if (a == "--session") g_lazy = g_cold = session = true;
+        else if (a == "--low-memory") g_lazy = g_cold = low_memory = true;
         else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
@@ -2812,7 +2842,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session|--low-memory] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -2875,6 +2905,7 @@ int main(int argc, char** argv) {
     if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats, pipelines) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {
+        if (low_memory) return verify_low_memory(s) ? 0 : 1;
         if (session) return verify_session(s) ? 0 : 1;
         if (!timing_only) return verify_cold(s) ? 0 : 1;
         for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene, scene);

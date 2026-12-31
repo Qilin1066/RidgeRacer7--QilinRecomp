@@ -286,8 +286,8 @@ void test_messages() {
        "Hochschalten: R1 (W; Pad RB), herunter: L1 (Q; Pad LB). Menüs: Kreuz (Z; Pad A) bestätigt, Kreis (X; Pad B) geht zurück.");
     is("ridgeracer7.ini: 2 lines didn't read and went back to the default:\n  line 3: vsync is true or false\n  ... (the log has the rest)",
        "ridgeracer7.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
-    is("This graphics device cannot use the requested render resolution, or its driver stopped again and again. Using 2x.",
-       "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen, oder sein Treiber ist immer wieder ausgefallen. Es wird 2x verwendet.");
+    is("This graphics device cannot use the requested render resolution. Using 2x.",
+       "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
     is("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).",
        "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen (Esc).");
 }

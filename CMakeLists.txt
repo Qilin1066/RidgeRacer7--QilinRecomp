@@ -839,6 +839,8 @@ add_test(NAME ridgeracer7_rsx_cold_discrete COMMAND ridgeracer7_rsx_bench --cold
 # The same with pages of 16 KB, as Macs with Apple's processors and some phones have: more of what is drawn shares a page.
 add_test(NAME ridgeracer7_rsx_cold_16k COMMAND ridgeracer7_rsx_bench --cold --page-size 16384)
 add_test(NAME ridgeracer7_rsx_cold_discrete_16k COMMAND ridgeracer7_rsx_bench --cold --discrete --page-size 16384)
+# The system out of memory: that of textures long unused goes back to it.
+add_test(NAME ridgeracer7_rsx_low_memory COMMAND ridgeracer7_rsx_bench --low-memory --discrete)
 # Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
 add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
 add_test(NAME ridgeracer7_rsx_session_16k COMMAND ridgeracer7_rsx_bench --session --page-size 16384)

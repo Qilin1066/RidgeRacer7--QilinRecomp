@@ -651,11 +651,13 @@ int main(int argc, char** argv) {
     o.monitor = settings.monitor;
     o.picture = rr7::picture_of(settings);
     host::Gpu::prefer(settings.gpu);
+    std::optional<rr7::GraphicsCare> care_kept;  // (what the file says of the card drawn with; none: as usual)
     if (std::FILE* const kept = qilin::open_file(data_folder / rr7::kGraphicsCareFile, "rb")) {
         std::array<char, 1024> text;
         const size_t bytes = std::fread(text.data(), 1, text.size(), kept);
         std::fclose(kept);
-        if (const auto care = rr7::care_from_text({text.data(), bytes})) host::Gpu::careful_with(care->vendor, care->device, care->driver, care->level);
+        care_kept = rr7::care_from_text({text.data(), bytes});
+        if (care_kept) host::Gpu::careful_with(care_kept->vendor, care_kept->device, care_kept->driver, care_kept->level);
     }
     if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
@@ -724,8 +726,11 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
-    if (rr7::renderer_render_scale() != settings.render_resolution)
-        settings_problems.push_back("This graphics device cannot use the requested render resolution, or its driver stopped again and again. Using " + std::to_string(rr7::renderer_render_scale()) + "x.");
+    if (!display.gpu().care) care_kept.reset();  // (another card's, or another driver's)
+    if (rr7::renderer_render_scale() != settings.render_resolution) {
+        if (display.gpu().care > 1) settings_problems.push_back("This graphics device's driver stopped again and again, so the game draws at 1x for now. Settings, Display: a button draws as usual again.");
+        else settings_problems.push_back("This graphics device cannot use the requested render resolution. Using " + std::to_string(rr7::renderer_render_scale()) + "x.");
+    }
     if (requested_width > 1.0f && rr7::renderer_widescreen() == 1.0f)
         settings_problems.push_back("This graphics device cannot use widescreen at this render resolution. Using 16:9.");
     display.set_pipeline_cache(rr7::renderer_pipeline_cache());
@@ -1007,6 +1012,17 @@ int main(int argc, char** argv) {
     std::vector<std::chrono::steady_clock::time_point> losses;  // of the last two minutes
     std::chrono::steady_clock::time_point next_look{}, gone_since{};
     unsigned looks = 0;
+    // How carefully the next starts draw (graphics_care.hpp), kept in the data folder; nothing: as usual.
+    uint64_t calm_from = 0;  // the flip of the last loss
+    const auto draw_as_usual = [&] {
+        care_kept.reset();
+        std::error_code ec;
+        std::filesystem::remove(data_folder / rr7::kGraphicsCareFile, ec);
+        if (ec) qilin::rt::log("%s can't be removed (%s): the next start draws carefully too", rr7::kGraphicsCareFile, ec.message().c_str());
+        else qilin::rt::log("the next start draws as usual with this card and driver");
+        menu.drawn_carefully({});
+    };
+    if (care_kept) menu.drawn_carefully(draw_as_usual);
     const auto let_go_of_graphics = [&] {
         rr7::renderer_let_go();
         {
@@ -1025,7 +1041,7 @@ int main(int argc, char** argv) {
         const auto now = std::chrono::steady_clock::now();
         if (!graphics_gone) {
             std::erase_if(losses, [&](const auto& t) { return now - t > std::chrono::minutes(2); });
-            losses.push_back(now);
+            losses.push_back(now), calm_from = flips;
             rr7::renderer_note_loss();
             // Made again more carefully each time, and from the second in two minutes at every start, until the driver is
             // another (graphics_care.hpp).
@@ -1037,6 +1053,7 @@ int main(int argc, char** argv) {
                     const bool kept = host::cache_file::write(data_folder / rr7::kGraphicsCareFile, rr7::to_text(care));
                     qilin::rt::log(kept ? "this card and driver are drawn with carefully from now on, at the next starts too (%s)" : "%s couldn't be written",
                                    rr7::kGraphicsCareFile);
+                    care_kept = care, menu.drawn_carefully(draw_as_usual);
                 }
             }
             if (losses.size() >= 3)
@@ -1172,6 +1189,16 @@ int main(int argc, char** argv) {
             finish_saves();
             std::fflush(nullptr);
             rr7::exit_process(0);
+        }
+        // (One step a run: the next start is what shows whether that one holds.)
+        if (care_kept && flips - calm_from >= rr7::kCalmFlips) {
+            if (const auto less = rr7::less_careful(*care_kept)) {
+                (void)host::cache_file::write(data_folder / rr7::kGraphicsCareFile, rr7::to_text(*less));
+                qilin::rt::log("half an hour without the graphics driver stopping: the next start draws less carefully, step %u", less->level);
+                care_kept.reset();
+            } else {
+                draw_as_usual();
+            }
         }
         if (menu.take_controls_changed()) controls = control_table(display, settings, data_folder);
         // Full screen as last left (F11, Alt+Enter), kept for the next start.

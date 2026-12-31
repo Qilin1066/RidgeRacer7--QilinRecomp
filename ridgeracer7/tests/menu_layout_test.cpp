@@ -180,6 +180,11 @@ struct MenuLayoutTest {
         asked("the picture");
         s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
         page("Display, a television", {});
+        bool usual = false;
+        menu.drawn_carefully([&] { usual = true; });
+        page("Display, drawn carefully", {});
+        page("Display, drawn as usual again", press_on(1, "Draw as usual from the next start"));
+        if (!usual || menu.draw_as_usual_) std::puts("FAIL the Display page could not leave careful drawing"), ++failures;
         page("Display, the colours", press_on(1, "Colours"));
         page("The controls moved", {}, &Menu::draw_arranging);
         page("Game", tab(2));

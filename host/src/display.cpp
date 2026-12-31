@@ -1100,6 +1100,7 @@ void Display::Impl::make_gpu() {
     Uint32 n = 0;
     const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
     if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
+    g_new_surface.store(false);  // (Android told of the one it is made on)
     d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
 #endif
 }

@@ -118,8 +118,8 @@ struct Gpu {
     // when nothing sets one); without it Vulkan leaves that size undefined.
     bool maintenance5 = false;
     // How carefully it was made (careful_with): 1, reads of a buffer checked against its end (robustBufferAccess, which every
-    // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU); 2, no blend state
-    // set per draw either (dynamic_blend).
+    // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU); 2, without
+    // dynamic_blend's extension either.
     unsigned care = 0;
     bool fault_reports = false;  // VK_EXT_device_fault (device_fault)
     // Anisotropic texture filtering: the most the device allows, or 1 without it.

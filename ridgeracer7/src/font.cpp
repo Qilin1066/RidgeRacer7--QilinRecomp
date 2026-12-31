@@ -289,6 +289,10 @@ void cellFontInitLibraryFreeTypeWithRevision(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// cellFontEndLibrary(library): the drawing library's end. Nothing is kept for it alone: cellFontEnd, which the game calls next,
+// lets go of all there is.
+void cellFontEndLibrary(Cpu& c) { c.r[3] = kOk; }
+
 void cellFontEnd(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     if (!g_initialised) {
@@ -725,6 +729,7 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
 constexpr NativeImport kImports[] = {
     {"cellFont", "cellFontInitializeWithRevision", cellFontInitializeWithRevision},
     {"cellFont", "cellFontEnd", cellFontEnd},
+    {"cellFont", "cellFontEndLibrary", cellFontEndLibrary},
     {"cellFontFT", "cellFontInitLibraryFreeTypeWithRevision", cellFontInitLibraryFreeTypeWithRevision},
     {"cellFont", "cellFontCreateRenderer", cellFontCreateRenderer},
     {"cellFont", "cellFontDestroyRenderer", cellFontDestroyRenderer},

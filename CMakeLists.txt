@@ -641,6 +641,8 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # Every library function the game calls has a handler (one without ends the game when it is called).
+    add_test(NAME ridgeracer7_imports_provided COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/imports_provided_test.py)
     # The headers the downloads carry for the lifted code (tools/player-kit/check-kit-includes.py --copy), without their comments.
     add_test(NAME ridgeracer7_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/kit_headers_test.py)
 endif()

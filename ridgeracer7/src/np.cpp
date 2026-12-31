@@ -11,6 +11,7 @@
 #include <string>
 
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "machine.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -96,11 +97,32 @@ void offline_account_query(Cpu& c) {
 // the file system's error, a stated choice, not the library's own code, which isn't known here.
 void sceNpDrmIsAvailable(Cpu& c) {
     const uint32_t path_at = static_cast<uint32_t>(c.r[4]);
-    if (!path_at) qilin::rt::fatal("sceNpDrmIsAvailable: no path (the library's answer isn't known here)");
+    if (!path_at) {  // (the library's own code isn't known here; the game reads only 0 or not 0)
+        c.r[3] = kEinval;
+        return;
+    }
     const std::string path = guest_string(path_at, 1056);
     const ContentFile content = find_content(path);
     qilin::rt::log("downloadable content %s: %s", path.c_str(), content.error ? "not there" : qilin::utf8_path(content.plain).c_str());
     c.r[3] = content.error;
+}
+
+// Everything that needs to be signed in: rooms, rankings, messages, friends, connections to other players. The game asks only
+// once sceNpManagerGetStatus says it is signed in, which it never is here, so none is expected; each ended the game by name.
+void offline_service(Cpu& c) {
+    note_left_out("a part of PlayStation Network the game asked for (to %08x): it is told there is no connection", static_cast<uint32_t>(c.lr));
+    c.r[3] = kOffline;
+}
+
+// sceNpUtilCmpNpId(id, another): whether two players are one. An SceNpId begins with the online id: 16 characters and an end.
+void sceNpUtilCmpNpId(Cpu& c) {
+    const uint32_t one = static_cast<uint32_t>(c.r[3]), other = static_cast<uint32_t>(c.r[4]);
+    constexpr uint32_t kHandle = 17;
+    if (!one || !other || one > UINT32_MAX - kHandle || other > UINT32_MAX - kHandle) {
+        c.r[3] = kInvalidArgument;
+        return;
+    }
+    c.r[3] = std::memcmp(guest_memory() + one, guest_memory() + other, kHandle) == 0 ? 0 : 1;  // (the game reads only 0 or not 0)
 }
 
 constexpr NativeImport kImports[] = {
@@ -112,6 +134,51 @@ constexpr NativeImport kImports[] = {
     {"sceNp", "sceNpManagerGetPsHandle", offline_account_query},
     {"sceNp", "sceNpInit", sceNpInit},
     {"sceNp", "sceNpTerm", sceNpTerm},
+    {"sceNp", "sceNpBasicAddFriend", offline_service},
+    {"sceNp", "sceNpBasicAddPlayersHistory", offline_service},
+    {"sceNp", "sceNpBasicGetEvent", offline_service},
+    {"sceNp", "sceNpBasicRecvMessageAttachment", offline_service},
+    {"sceNp", "sceNpBasicRecvMessageAttachmentLoad", offline_service},
+    {"sceNp", "sceNpBasicRegisterHandler", offline_service},
+    {"sceNp", "sceNpBasicSendMessageAttachment", offline_service},
+    {"sceNp", "sceNpBasicSetPresence", offline_service},
+    {"sceNp", "sceNpBasicUnregisterHandler", offline_service},
+    {"sceNp", "sceNpManagerGetOnlineName", offline_account_query},
+    {"sceNp", "sceNpMatchingAcceptInvitationGUI", offline_service},
+    {"sceNp", "sceNpMatchingCreateCtx", offline_service},
+    {"sceNp", "sceNpMatchingCreateRoomGUI", offline_service},
+    {"sceNp", "sceNpMatchingDestroyCtx", offline_service},
+    {"sceNp", "sceNpMatchingGetResult", offline_service},
+    {"sceNp", "sceNpMatchingGetResultGUI", offline_service},
+    {"sceNp", "sceNpMatchingKickRoomMemberWithOpt", offline_service},
+    {"sceNp", "sceNpMatchingLeaveRoom", offline_service},
+    {"sceNp", "sceNpMatchingSearchJoinRoomGUI", offline_service},
+    {"sceNp", "sceNpMatchingSendInvitationGUI", offline_service},
+    {"sceNp", "sceNpMatchingSetRoomSearchFlag", offline_service},
+    {"sceNp", "sceNpScoreAbortTransaction", offline_service},
+    {"sceNp", "sceNpScoreCreateTitleCtx", offline_service},
+    {"sceNp", "sceNpScoreCreateTransactionCtx", offline_service},
+    {"sceNp", "sceNpScoreDestroyTitleCtx", offline_service},
+    {"sceNp", "sceNpScoreDestroyTransactionCtx", offline_service},
+    {"sceNp", "sceNpScoreGetGameData", offline_service},
+    {"sceNp", "sceNpScoreGetRankingByNpId", offline_service},
+    {"sceNp", "sceNpScoreGetRankingByRange", offline_service},
+    {"sceNp", "sceNpScoreInit", offline_service},
+    {"sceNp", "sceNpScoreRecordGameData", offline_service},
+    {"sceNp", "sceNpScoreRecordScore", offline_service},
+    {"sceNp", "sceNpScoreTerm", offline_service},
+    {"sceNp", "sceNpSignalingActivateConnection", offline_service},
+    {"sceNp", "sceNpSignalingCreateCtx", offline_service},
+    {"sceNp", "sceNpSignalingDeactivateConnection", offline_service},
+    {"sceNp", "sceNpSignalingDestroyCtx", offline_service},
+    {"sceNp", "sceNpSignalingGetConnectionInfo", offline_service},
+    {"sceNp", "sceNpSignalingGetConnectionStatus", offline_service},
+    {"sceNp", "sceNpUtilCmpNpId", sceNpUtilCmpNpId},
+    {"sceNpMatchingInt", "sceNpMatchingGetRoomInfoNoLimit", offline_service},
+    {"sceNpMatchingInt", "sceNpMatchingGetRoomListGUI", offline_service},
+    {"sceNpMatchingInt", "sceNpMatchingGetRoomListWithoutGUI", offline_service},
+    {"sceNpMatchingInt", "sceNpMatchingJoinRoomGUI", offline_service},
+    {"sceNpMatchingInt", "sceNpMatchingSetRoomInfoNoLimit", offline_service},
 };
 
 }  // namespace

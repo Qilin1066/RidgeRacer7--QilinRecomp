@@ -93,8 +93,28 @@ jobs:
         run: |
           cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests qilin_identify_test --parallel
           ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests|qilin_identify' --output-on-failure
+      # On ARM64, the compiled programs also run under QEMU's Cortex-A53 (no SVE or LSE).
       - name: Smoke test (the unpacked download)
-        run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+        env:
+          QILIN_ARM64_BASELINE_TEST: ${{ matrix.target.arch == 'arm64' && '1' || '0' }}
+        run: |
+          if [ "$QILIN_ARM64_BASELINE_TEST" = 1 ]; then sudo apt-get install -y -qq qemu-user; fi
+          tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+      # The same on Fedora's newest, as Bazzite and Silverblue have it: a much newer glibc than
+      # the one the download was built on, no compiler and no headers of the system's, /home a
+      # link to /var/home, an account of its own, and a frontend's AppImage around it.
+      - name: Smoke test on Fedora (no compiler, /home a link)
+        run: |
+          image=registry.fedoraproject.org/fedora:latest
+          tools/player-kit/try-again.sh docker pull --quiet "$image"
+          docker run --rm -v "$PWD:/src:ro" -e TARBALL="$TARBALL" -e GLIBC_FLOOR="$GLIBC_FLOOR" "$image" sh -euc '
+            dnf -y -q install binutils diffutils findutils gawk gzip shadow-utils tar util-linux > /dev/null
+            if command -v cc || [ -e /usr/include/stdio.h ]; then echo "this image has a compiler: the test needs one without"; exit 1; fi
+            ldd --version | head -1
+            mkdir -p /var/home && rmdir /home && ln -s var/home /home
+            useradd -m -d /home/player player
+            runuser -u player -- env HOME=/home/player TMPDIR=/home/player APPDIR=/tmp/.mount_QuiverX LD_LIBRARY_PATH=/tmp/.mount_QuiverX/usr/lib \
+              /src/tools/player-kit/smoke-linux.sh "/src/$TARBALL" "$GLIBC_FLOOR"'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}

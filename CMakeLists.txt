@@ -1115,11 +1115,28 @@ if(QILIN_PLAYER_KIT)
             if(QILIN_X86_64)
                 string(APPEND lifted_text " -fomit-frame-pointer")
             endif()
-            # For the player's processor: x86-64's -march, ARM's -mcpu.
+            # x86-64: for the player's processor. ARM64: for any.
+            # Portable, as the packaged runtime is: -mcpu=native can turn on SVE on ARM cores (Snapdragon's) whose
+            # firmware or kernel doesn't provide it. zig builds its C++ libraries at link time, so the link gets the
+            # same target (MetropolisStreetRacer--QilinRecomp#4).
             if(QILIN_ARM64)
-                set(kit_native "native = -mcpu=native\n")
+                set(kit_native "native = -mcpu=generic\n")
+                string(APPEND kit_ldflags " -mcpu=generic")
             else()
                 set(kit_native "native = -march=native\n")
+            endif()
+            # The system the game is compiled for, named: the C library this kit was built on, not the player's. Left
+            # out, zig looks at the player's system (/usr/bin/env, its libc, /usr/include) at each call, and the game
+            # asks for that C library's newest parts: it then stops starting where another one is in place (a Flatpak's
+            # or Steam's container, Bazzite and Silverblue gone back to an earlier image).
+            if(CMAKE_CXX_COMPILER MATCHES "zig")
+                execute_process(COMMAND getconf GNU_LIBC_VERSION OUTPUT_VARIABLE kit_glibc ERROR_QUIET)
+                if(NOT kit_glibc MATCHES "^glibc ([0-9]+\\.[0-9]+)")
+                    message(FATAL_ERROR "getconf names no glibc version (${kit_glibc}): the player kit's compiler needs it")
+                endif()
+                string(REPLACE arm64 aarch64 kit_target "-target ${CMAKE_SYSTEM_PROCESSOR}-linux-gnu.${CMAKE_MATCH_1}")
+                string(PREPEND lifted_text "${kit_target} ")
+                string(PREPEND kit_ldflags "${kit_target} ")
             endif()
         else()
             message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME}")

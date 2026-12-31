@@ -149,7 +149,7 @@ struct Settings {
     bool dump_textures = false;       // every texture drawn saved to textures/dump, once
     bool interpolate = false;         // a frame drawn between each two of the game's: twice its frame rate, on a fast display
                                       // (the menu's Frame rate: 60, the original, or 120)
-    bool motion_blur = true;          // the game's own, the trails of the cars' lights at night (false: left out)
+    bool motion_blur = true;          // the game's own: the streaks while the nitrous burns, the trails of the cars' lights at night (false: left out)
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;          // FSR's sharpening, 0-100

@@ -5330,6 +5330,11 @@ static void draw_now(const Draw& d) {
             // (A GPU without shaderClipDistance draws the whole primitive, unclipped, said once: the game went on drawing
             // where it ended here.)
             static bool said = false;
+// ...and the one of its nitrous (its CFilterCompornentNitro), that draws the whole picture again, each of its pixels fetched from nearer the middle by a texture of noise, as
+// streaks: drawn all the same, or the picture would be lost, with a strength of nothing. (The constant after its eighth word of
+// four, whose w is the strength.)
+constexpr std::array<uint64_t, 3> kStreakedPicture{0x50e85d4a7a3c9686ull, 0x6c86ae3884a86eacull, 0x8a4e306607e3e2b9ull};
+constexpr uint32_t kStreakStrengthAt = 128;
             if (!said) qilin::rt::log("renderer: a draw with user clip planes, which this GPU can't (shaderClipDistance): drawn unclipped");
             said = true;
             forms.clip = {};
@@ -6111,10 +6116,12 @@ static void draw_now(const Draw& d) {
             // before it all the same, by the queue.)
             // (Decoded straight into the arena: by a worker when large, before the batch is submitted, like the vertices.)
             // (From its shadow: its rows that changed, copied on this thread, as the shadow may change at its next use.)
+        const bool no_streaks = !g_motion_blur.load(std::memory_order_relaxed) && std::find(kStreakedPicture.begin(), kStreakedPicture.end(), fs.key) != kStreakedPicture.end();
             const TextureLayout& texels = up.from_shadow ? up.part : up.texels;
             const VkDeviceSize at = arena_take(r, texels.bytes);
             arena_wrote(kArenaTexels, texels.bytes);
             // (A pack's picture stays until packs.update, which only begins a batch: after the flush's finish.)
+            if (no_streaks && fs.constant_slots[i] == kStreakStrengthAt) w[3] = 0;
             const auto* const pack_pixels = up.replacement ? reinterpret_cast<const uint8_t*>(up.replacement->pixels.data()) : nullptr;
             if (pack_pixels && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_copy(pack_pixels, arena_at(r, at), up.texels.bytes);
             else if (pack_pixels) std::memcpy(arena_at(r, at), pack_pixels, up.texels.bytes);

@@ -211,7 +211,7 @@ The game writes the RSX's commands itself (that code is the game's, and lifted),
 
 ## The game's motion blur
 
-`motion_blur = false` leaves out, at the draw, the strips the game adds to the scene behind the cars' lights at night (a vertex program that only projects, blended by addition; made by its `LightBlur` SPU tasks) and a blurred picture blended over the scene (`blurTexture`). They are known by their programs' keys, which are of the microcode alone and so the same on every disc.
+`motion_blur = false` draws the streaks of the nitrous with a strength of nothing (`kStreakedPicture`, the program of the game's `CFilterCompornentNitro`, which that draws the whole picture again, each pixel fetched from nearer the middle by a texture of noise; left out, the picture would be lost), and leaves out, at the draw, the strips the game adds to the scene behind the cars' lights at night (a vertex program that only projects, blended by addition; made by its `LightBlur` SPU tasks) and a blurred picture blended over the scene (`blurTexture`). They are known by their programs' keys, which are of the microcode alone and so the same on every disc.
 
 ## Render resolution
 

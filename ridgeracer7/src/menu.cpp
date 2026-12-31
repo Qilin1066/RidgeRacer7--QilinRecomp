@@ -1654,7 +1654,7 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("The game's motion blur", &s_.motion_blur);
     ImGui::SameLine();
-    ImGui::TextDisabled("(the trails of the cars' lights at night)");
+    ImGui::TextDisabled("(the streaks while the nitrous burns, and the trails of the cars' lights at night)");
     ImGui::BeginDisabled(fsr3_ratio(s_) > 0.0f);
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::EndDisabled();

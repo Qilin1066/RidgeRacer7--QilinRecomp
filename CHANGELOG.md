@@ -12,7 +12,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength (30% at first), off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
 - Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
 - Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).
-- Display settings: the game's motion blur can be turned off. At night that takes away the red trails of the cars' lights. It is on, as the game has it, unless you turn it off.
+- Display settings: the game's motion blur can be turned off. That takes away the streaks while the nitrous burns and, at night, the red trails of the cars' lights. It is on, as the game has it, unless you turn it off.
 
 ### Changed
 

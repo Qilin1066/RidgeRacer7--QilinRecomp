@@ -219,6 +219,10 @@ void renderer_set_render_scale(uint32_t scale);
 uint32_t renderer_render_scale();  // as it is drawn now
 // What the graphics card takes of that many times: its images' size, and its memory as far as it tells. The window's thread.
 uint32_t renderer_scale_for(uint32_t scale);
+// The player chose a render resolution, the same as before perhaps: looked at anew at the next flip, where the last one asked for wasn't had.
+void renderer_try_scale_again();
+// How many pictures a second between the game's and with them the settings ask for (0: none), for what they take of the graphics memory.
+void renderer_expect_interpolation(double hz);
 // The render resolution the renderer went down to since this was last asked, as the graphics memory didn't hold more; else 0.
 uint32_t renderer_take_lowered_scale();
 // The one drawn at where what was asked for wasn't begun with, as the graphics memory wouldn't hold it, since this was last asked; else 0.

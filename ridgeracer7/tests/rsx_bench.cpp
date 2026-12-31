@@ -2029,7 +2029,18 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     if (rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "the picture was made smaller at the first sign of too little memory\n"), false;
     for (int i = 0; i < 600 && rr7::renderer_render_scale() == 2; ++i) flip();
     if (rr7::renderer_render_scale() != 1 || rr7::renderer_take_lowered_scale() != 1) return std::fprintf(stderr, "with too little memory for long, %ux is still drawn\n", rr7::renderer_render_scale()), false;
+    // It stays so, whatever else takes and gives back memory by itself, and is said for the setting that asked for more; the
+    // same setting chosen again is looked at anew.
     set_card(100000);
+    for (const double hz : {240.0, 0.0, 240.0, 0.0}) {
+        rr7::renderer_expect_interpolation(hz);
+        for (int i = 0; i < 3; ++i) flip();
+        if (rr7::renderer_render_scale() != 1) return std::fprintf(stderr, "a picture made smaller for want of memory grew again by itself\n"), false;
+    }
+    if (rr7::renderer_scale_for(2) != 1 || rr7::renderer_scale_for(3) != 3) return std::fprintf(stderr, "the menu doesn't say what is drawn for the setting\n"), false;
+    rr7::renderer_try_scale_again();
+    flip();
+    if (rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "a render resolution chosen again isn't looked at again\n"), false;
     if (!turn(1, 1) || !turn(2, 2)) return false;
     // No memory for a larger picture: a step less, told once, and the game goes on.
     static const auto allocate = vkAllocateMemory;

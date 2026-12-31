@@ -65,6 +65,7 @@ void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
 uint32_t renderer_render_scale() { return 1; }
 uint32_t renderer_scale_for(uint32_t) { return 1; }
+void renderer_try_scale_again() {}
 float renderer_widescreen() { return 1.0f; }
 bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}

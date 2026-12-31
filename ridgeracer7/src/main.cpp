@@ -892,6 +892,9 @@ int main(int argc, char** argv) {
     // game's next frame, would otherwise wait a refresh for the window's present each frame, on top of the game's own
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
+    // (What else takes graphics memory by the picture's size, for the render resolution that fits.)
+    rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates());
+    rr7::renderer_expect_interpolation(settings.interpolate ? std::max(120.0, display.refresh_hz()) : 0.0);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
     if (!display.gpu().care) care_kept.reset();  // (another card's, or another driver's)
     if (rr7::renderer_render_scale() != settings.render_resolution) {
@@ -1407,13 +1410,9 @@ int main(int argc, char** argv) {
         rr7::renderer_set_anisotropy(settings.anisotropy);
         if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
         rr7::renderer_set_render_scale(settings.render_resolution);
-        // The graphics memory didn't hold the render resolution asked for: what is drawn now is what is asked for from here on.
-        if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) {
-            settings.render_resolution = lowered;
-            rr7::save_settings_later(data_folder, settings);
-            menu.notify(no_memory_for_it(lowered));
-        }
-        // ...or wouldn't hold it, by what the graphics card says it has: not begun with, and the setting kept.
+        // The graphics memory didn't hold the render resolution asked for, or wouldn't by what the graphics card says it has. The
+        // setting stays the player's: another program may have taken the memory, and is gone at the next start.
+        if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) menu.notify(no_memory_for_it(lowered));
         if (const uint32_t instead = rr7::renderer_take_refused_scale()) menu.notify(no_memory_for_it(instead));
         rr7::renderer_set_in_front(quiet || display.focused());
         // Another shape of the picture, by the setting or as the window goes to another monitor: the renderer's from its next
@@ -1454,6 +1453,7 @@ int main(int argc, char** argv) {
         static auto eased_at = std::chrono::steady_clock::time_point{};
         const double wanted_hz = settings.interpolate && !sparing ? interpolation_hz : 0.0;
         static double eased_from = -1;
+        rr7::renderer_expect_interpolation(wanted_hz);
         if (const auto now = std::chrono::steady_clock::now(); waiting || wanted_hz != eased_from) {
             if (wanted_hz != eased_from) eased_hz = ease.next(wanted_hz, 0), eased_from = wanted_hz;
             eased_flips = flips, eased_films = rr7::renderer_film_pictures(), eased_at = now;

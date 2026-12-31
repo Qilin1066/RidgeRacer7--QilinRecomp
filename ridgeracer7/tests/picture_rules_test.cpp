@@ -89,7 +89,27 @@ void memory() {
         check(fits(4, may, 0, 0, true, 2.0f) <= fits(4, may, 0, 0, true), "a wider picture never fits where a narrower doesn't");
         check(fits(4, may, 0, 0, true, 1.0f, {true, true}) <= fits(4, may, 0, 0, true, 1.0f, {true, false}) &&
                   fits(4, may, 0, 0, true, 1.0f, {true, false}) <= fits(4, may, 0, 0, true), "nor one with FSR 3 where one without doesn't");
+        check(fits(4, may, 0, 0, true, 1.0f, {false, false, 2}) <= fits(4, may, 0, 0, true, 1.0f, {false, false, 1}) &&
+                  fits(4, may, 0, 0, true, 1.0f, {false, false, 1}) <= fits(4, may, 0, 0, true), "nor one with pictures between the game's");
     }
+}
+
+void memory_kinds() {
+    constexpr uint64_t kMb = 1 << 20;
+    using Heaps = std::vector<rr7::MemoryHeap>;
+    // A chip in the processor, whose system calls 512 MB the device's and the rest the computer's: what is drawn there today is.
+    const Heaps chip{{512 * kMb, 460 * kMb, 400 * kMb, true}, {15000 * kMb, 14000 * kMb, 300 * kMb, false}};
+    const rr7::GraphicsMemory shared = rr7::graphics_memory_of(chip, true);
+    check(shared.told && shared.may == 14460 * kMb && shared.used == 700 * kMb, "a chip in the processor has all of the computer's memory");
+    check(rr7::scale_that_fits(4, 1.0f, {}, 0, shared, true) == 4, "and draws what fits in it");
+    // A card's pictures belong in its own memory, however much the computer has.
+    const Heaps card{{32000 * kMb, 31000 * kMb, 0, false}, {2048 * kMb, 1600 * kMb, 100 * kMb, true}, {256 * kMb, 256 * kMb, 0, true}};
+    const rr7::GraphicsMemory own = rr7::graphics_memory_of(card, false);
+    check(own.told && own.may == 1600 * kMb && own.used == 100 * kMb, "a card has its own memory alone");
+    // Not told how much of it: a part is left for the others.
+    const rr7::GraphicsMemory guessed = rr7::graphics_memory_of(Heaps{{8000 * kMb, 0, 0, true}}, true);
+    check(!guessed.told && guessed.may == 6000 * kMb, "a driver that tells nothing is taken to share");
+    check(rr7::graphics_memory_of(Heaps{}, true).may == UINT64_MAX, "without any told, nothing is refused");
 }
 
 void camera_widths() {
@@ -241,7 +261,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

@@ -1746,7 +1746,7 @@ void Menu::display_page() {
             if (!draw_as_usual_ && renderer_scale_for(i + 1) != i + 1) steps[i] += " " + qilin::text::say("(too much for this graphics card)");
             shown_steps[i] = steps[i].c_str();
         }
-        if (ImGui::Combo("Render resolution", &at, shown_steps.data(), 4)) s_.render_resolution = unsigned(at + 1);
+        if (ImGui::Combo("Render resolution", &at, shown_steps.data(), 4)) s_.render_resolution = unsigned(at + 1), renderer_try_scale_again();
         ImGui::TextDisabled("Sharper edges and detail; each step asks a lot more of the graphics card.");
         // (Said for as long as it is so: the notice at the start is gone before a player looks for it here, #53.)
         if (!draw_as_usual_ && renderer_scale_for(s_.render_resolution) != s_.render_resolution)

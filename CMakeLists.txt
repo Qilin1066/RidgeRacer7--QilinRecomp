@@ -187,6 +187,8 @@ add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
 target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
 set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
+add_test(NAME ridgeracer7_report_fatal COMMAND ridgeracer7_report_test fatal)
+set_tests_properties(ridgeracer7_report_fatal PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "stopped: the reason 7\r?\n  what is known")
 # The guest's clock: time the computer slept left out of it.
 add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
 target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
@@ -286,6 +288,11 @@ add_executable(ridgeracer7_rtc_test ridgeracer7/tests/rtc_test.cpp ridgeracer7/s
 target_include_directories(ridgeracer7_rtc_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_rtc_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_rtc_test COMMAND ridgeracer7_rtc_test)
+# What the game asks only on its rarest ways (seldom.cpp), no game.
+add_executable(ridgeracer7_seldom_test ridgeracer7/tests/seldom_test.cpp ridgeracer7/src/seldom.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_seldom_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_seldom_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_seldom_test COMMAND ridgeracer7_seldom_test)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.
@@ -706,6 +713,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/mempool.cpp
     ridgeracer7/src/net.cpp
     ridgeracer7/src/np.cpp
+    ridgeracer7/src/seldom.cpp
     ridgeracer7/src/pad.cpp
     ridgeracer7/src/pause.cpp
     ridgeracer7/src/renderer.cpp
@@ -793,7 +801,7 @@ if(NOT QILIN_REAL_MSVC)
 endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
-add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
+add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp ridgeracer7/src/computer.cpp
     ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
     ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)

@@ -43,6 +43,7 @@
 #include "guest_thread.hpp"
 #include "kernel_sched.hpp"
 #include "last_stop.hpp"
+#include "stop_state.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -434,6 +435,7 @@ int main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
     // A fatal stop waits (briefly) for the settings, a save and a capture being written: they were lost half written.
     qilin::rt::set_before_fatal([] { (void)qilin::host::settle_writes(std::chrono::seconds(3)); });
+    qilin::rt::set_after_fatal(rr7::say_where_and_state);
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
@@ -505,6 +507,9 @@ int main(int argc, char** argv) {
         // (Windows has a message box for it, the iPad and Android their own. Told once: the log is turned over each start.)
         if (!ec) last_stop = rr7::stop_in_log(data_folder / "ridgeracer7.old.log");
 #endif
+        // The last log that ended with a stop is kept as ridgeracer7.crash.log, however many starts come after it: started
+        // twice more, what a crash said was gone before anybody asked for it.
+        if (!ec) rr7::keep_stop_log(data_folder / "ridgeracer7.old.log", data_folder / "ridgeracer7.crash.log");
         const bool append = ec && ec != std::errc::no_such_file_or_directory;
         if (append) {
             std::fprintf(stderr, "ridgeracer7: can't rotate %s (%s), appending this session\n",
@@ -516,6 +521,11 @@ int main(int argc, char** argv) {
             qilin::rt::set_log_file(f, qilin::utf8_path(log).c_str());  // open until the process ends
         } else {
             std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
+        }
+        // (What it said, in this run's log too: a report made now holds only this run's.)
+        if (const auto earlier = rr7::stop_report(data_folder / "ridgeracer7.crash.log"); !earlier.empty()) {
+            qilin::rt::log("an earlier run stopped by itself (%s; its log is ridgeracer7.crash.log):", rr7::log_time(data_folder / "ridgeracer7.crash.log").c_str());
+            for (const std::string& line : earlier) qilin::rt::log("  | %s", line.c_str());
         }
     }
     // The host layer's notes (a wait for the GPU that goes on and on) into the log too.
@@ -590,6 +600,11 @@ int main(int argc, char** argv) {
         std::string changed;
         for (const std::string& line : rr7::settings_changed(settings)) changed += (changed.empty() ? "" : ", ") + line;
         qilin::rt::log("settings not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
+        const qilin::KnownBuild* const known = qilin::known_build(elf->sha256());
+        rr7::stop_state::game.set("the disc: " + info.title_id + ", " + (known ? std::string(known->name) : std::string("a program not known")));
+        rr7::stop_state::computer.set("the computer: " + rr7::system_name() + ", " + rr7::processor_name() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads, " +
+                                      std::to_string(SDL_GetSystemRAM()) + " MB");
+        rr7::stop_state::settings.set("settings not at their defaults: " + (changed.empty() ? std::string("none") : changed));
     }
     // The graphics card's memory not enough: the next start asks for less, where it can.
     qilin::host::set_memory_out_handler([]() -> const char* {
@@ -693,6 +708,7 @@ int main(int argc, char** argv) {
         // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
         const host::Gpu& gpu = display.gpu();
         qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
+        rr7::stop_state::graphics.set("graphics: " + gpu.name + ", " + gpu.driver);
         if (gpu.software)  // (said in the log as the device was chosen: vulkan.cpp)
             settings_problems.push_back(gpu.name + " is a software renderer: the processor draws everything, slowly. Install the graphics card's own\n"
                                         "  driver, one with Vulkan 1.3.");
@@ -840,6 +856,7 @@ int main(int argc, char** argv) {
             }
             between_count = 0;
             const uint64_t n = ++flips;
+            rr7::stop_state::flipped();
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
                 g_start.say();
@@ -1292,6 +1309,7 @@ int main(int argc, char** argv) {
             qilin::rt::log_write_report();
             rr7::trace::write();
             finish_saves();
+            rr7::stop_state::report([](const char* line) { qilin::rt::log("  %s", line); });
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)

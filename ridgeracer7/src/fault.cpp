@@ -37,6 +37,7 @@
 #include "qilin/host/writes_under_way.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "stop_state.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -199,9 +200,15 @@ void begin_report() {
     std::_Exit(70);
 }
 
+// What the program knows of itself (stop_state.hpp), under the report's own lines.
+void say_stop_state() {
+    stop_state::report([](const char* line) { qilin::rt::crash_line("  %s", line); });
+}
+
 // What stopped the game, kept for the box shown at the end (report.hpp's show_stop).
 char g_stop_reason[512] = "";
 [[noreturn]] void end_report() {
+    say_stop_state();
     // (A save, the settings or a capture another thread is writing: two seconds at most, and never for this thread's own.)
     if (!qilin::host::settle_writes()) qilin::rt::crash_line("  (a file was still being written when the game ended)");
     qilin::rt::show_stop(g_stop_reason);
@@ -505,6 +512,16 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions) {
     install();
     g_installed = true;
     start_write_watch();
+}
+
+// A stop the runtime decides on (report.hpp's fatal) said what was asked of it, and never which of the game's functions
+// asked: where the thread is, as for a fault.
+void say_where_and_state() {
+    if (g_installed && current_thread()) {
+        uintptr_t frames[62];
+        print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    }
+    say_stop_state();
 }
 
 bool faults_handled() { return g_installed; }

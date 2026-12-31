@@ -171,5 +171,8 @@ int main() {
     refuse = false;
     check(call("cellFontEnd") == 0 && call("cellFontEnd") == uninitialised && call(init, {0, config}) == 0 &&
           call(ft, {0, config, library_out}) == 0 && rr7::load32(library_out) != library, "font library can end and restart");
+    const auto made = rr7::load32(library_out);
+    check(call("cellFontEndLibrary", {made + 1}) == invalid && call("cellFontEndLibrary", {made}) == 0 && call("cellFontEndLibrary", {made}) == uninitialised,
+          "the rasteriser is given back once, as the game does on its way out");
     check(call("cellFontEnd") == 0, "release the new library");
 }

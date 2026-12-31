@@ -64,6 +64,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "stop_state.hpp"
 
 namespace rr7 {
 
@@ -92,6 +93,7 @@ struct Handle {
     std::vector<std::string> names;  // as the game is shown them (title.hpp's content_listing), one for each entry
     size_t next = 0;
     stdfs::path path;
+    std::string short_name;  // its name alone (stop_state.hpp's reads)
     bool readable = true, writable = false, read_only = true;
     // A file only read from: read by position, straight from the host (read_direct), its place kept here and nothing
     // of the C stream's used but its open file. A seek costs no call of the host's, and a read isn't split at the stream's
@@ -629,6 +631,7 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         h = Handle{};
         h.file = file;
         h.path = content.plain;
+        h.short_name = qilin::utf8_path(h.path.filename());
         h.direct = true;
     }
     store32(out, fd);
@@ -732,6 +735,7 @@ void cellFsOpen(Cpu& c) {
     h.writable = writing;
     h.read_only = where.read_only;
     h.direct = !writing;
+    h.short_name = qilin::utf8_path(h.path.filename());
     h.archive = where.read_only && path.ends_with("/RR7.DAT");
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s -> %u", path.c_str(), fd);
@@ -818,6 +822,7 @@ void cellFsRead(Cpu& c) {
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
     if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
+    if (got && h->direct) stop_state::reads.add(h->short_name, static_cast<uint64_t>(from), got);
     if (h->direct && got && got == bytes) {
         h->last_end = h->at;
         read_on(*h, 0, h->at, bytes, follows);

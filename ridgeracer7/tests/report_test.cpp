@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <system_error>
@@ -20,8 +21,13 @@ void check(bool ok, const char* what) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace qilin::rt;
+    // "fatal": a stop, whose reason is followed by what the program knows of itself (the test's own expression looks for both).
+    if (argc > 1 && std::strcmp(argv[1], "fatal") == 0) {
+        set_after_fatal([] { crash_line("  what is known"); });
+        fatal("the reason %d", 7);
+    }
     using Clock = std::chrono::steady_clock;
     // A thread refused twice is had the third time; one that isn't needed is done without.
     {

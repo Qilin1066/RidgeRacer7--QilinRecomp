@@ -56,7 +56,7 @@ char g_log_name[1024] = "";
 #if defined(QILIN_IOS)
 void (*g_fatal_hook)(const char*) = nullptr;
 #endif
-std::atomic<void (*)()> g_before_fatal{nullptr};
+std::atomic<void (*)()> g_before_fatal{nullptr}, g_after_fatal{nullptr};
 
 void write_lines(const char* prefix, const char* format, std::va_list arguments) {
     for (std::FILE* out : {stderr, g_log}) {
@@ -275,6 +275,7 @@ void crash_line(const char* format, ...) {
 }
 
 void set_before_fatal(void (*wait)()) { g_before_fatal.store(wait, std::memory_order_release); }
+void set_after_fatal(void (*tell)()) { g_after_fatal.store(tell, std::memory_order_release); }
 
 namespace {
 std::atomic<bool> g_stopping{false}, g_box_up{false};
@@ -408,6 +409,7 @@ void fatal(const char* format, ...) {
         write_crash_stderr("stopped: ", format, arguments);
     }
     va_end(arguments);
+    if (void (*const tell)() = g_after_fatal.exchange(nullptr, std::memory_order_acq_rel)) tell();
 #if defined(QILIN_IOS)
     if (g_fatal_hook) g_fatal_hook(text);
 #else

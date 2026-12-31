@@ -69,6 +69,8 @@ std::span<const NativeImport> rtc_imports();  // rtc.cpp
 std::span<const NativeImport> spu_imports();      // spu.cpp
 std::span<const NativeImport> audio_imports();  // audio.cpp
 std::span<const NativeImport> np_imports();  // np.cpp
+std::span<const NativeImport> seldom_imports();  // seldom.cpp
+void (*seldom_offline(std::string_view library))(Cpu&);  // for the rest of a library that is nothing without the network, else null
 std::span<const NativeImport> net_imports();  // net.cpp
 std::span<const NativeImport> fs_imports();  // fs.cpp
 void fs_report();  // the file calls' reads and waits for one another, at a timed run's end (fs.cpp)
@@ -96,6 +98,8 @@ std::span<const NativeSystemCall> memory_system_calls();  // memory.cpp
 std::span<const NativeSystemCall> thread_system_calls();  // threads.cpp
 std::span<const NativeSystemCall> sync_system_calls();    // sync_calls.cpp
 std::span<const NativeSystemCall> tty_system_calls();     // tty.cpp
+void tty_text(uint32_t channel, uint32_t buffer, uint32_t length);  // (what the game prints, into the log a line at a time: tty.cpp)
+std::span<const NativeSystemCall> seldom_system_calls();  // seldom.cpp
 std::span<const NativeSystemCall> event_system_calls();   // events.cpp
 std::span<const NativeSystemCall> timer_system_calls();   // timers.cpp
 std::span<const NativeSystemCall> spu_system_calls();  // spu.cpp
@@ -134,6 +138,9 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions);
 // From now on an exception nothing catches (std::terminate) is reported as a fault is (fault.cpp), to the console and
 // the log, instead of ending the program without a word. For the start of main: before the game's code is known.
 void report_uncaught();
+// After a stop's first line (report.hpp's set_after_fatal), or the game's own end with an error: where this guest thread is
+// in the game, then what stop_state.hpp holds.
+void say_where_and_state();
 // RR7_PROFILE (a development aid, kernel.cpp): every millisecond, where each guest thread is (inside which system call,
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();

@@ -20,6 +20,7 @@
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "stop_state.hpp"
 
 namespace rr7 {
 
@@ -55,6 +56,15 @@ void note_io_overlap(const char* what, uint32_t at, uint64_t size) {
 }
 uint32_t g_used = 0;
 
+// A request the console's own amount doesn't allow is an answer the game may well be written for; one that goes wrong
+// afterwards is found only by knowing of it, so the first few are said. (g_mutex held.)
+void refuse_memory(const char* what, uint64_t size, uint32_t total, uint32_t used) {
+    const uint32_t before = stop_state::memory_refused.fetch_add(1, std::memory_order_relaxed);
+    if (before < 8)
+        qilin::rt::log("(memory) %s of %llu KB refused: %u of %u KB are given out%s", what, static_cast<unsigned long long>(size >> 10), used >> 10, total >> 10,
+                       before == 7 ? " (no more of these are said)" : "");
+}
+
 void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool from_container, uint32_t cid) {
     if (flags != kPage1M && flags != kPage64K && flags != 0) {
         c.r[3] = kEinval;
@@ -82,6 +92,7 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         total = container->second.size;
     }
     if (size > total - *used) {
+        refuse_memory(from_container ? "a request from a container" : "a request", size, total, *used);
         c.r[3] = kEnomem;
         return;
     }
@@ -94,6 +105,7 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         at = std::max(at, (address + block.size + page - 1) & ~(page - 1));
     }
     if (at >= kHeapEnd || size > kHeapEnd - at) {
+        refuse_memory("a request with no gap in the addresses", size, total, *used);
         c.r[3] = kEnomem;
         return;
     }
@@ -102,6 +114,7 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         auto block = g_blocks.emplace(at, Block{bytes, from_container ? cid : 0}).first;
         if (!try_commit(at, bytes)) {
             g_blocks.erase(block);
+            refuse_memory("a request the computer has no memory for,", size, total, *used);
             c.r[3] = kEnomem;
             return;
         }
@@ -116,6 +129,7 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         std::memset(guest_memory() + at, 0, bytes);  // (a block given again was used before)
     }
     *used += bytes;
+    stop_state::memory_now(g_used, kUserMemory);
     const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, at);
     c.r[3] = kOk;
@@ -151,6 +165,7 @@ void sys_memory_free(Cpu& c) {
     note_io_overlap("frees", it->first, size);
     if (container) g_containers.at(container).used -= size;
     else g_used -= size;
+    stop_state::memory_now(g_used, kUserMemory);
     g_blocks.erase(it);
     c.r[3] = kOk;
 }
@@ -183,6 +198,7 @@ void sys_memory_container_create(Cpu& c) {
     }
     const std::lock_guard lock(g_mutex);
     if (size == 0 || size > kUserMemory - g_used) {
+        if (size) refuse_memory("a container", size, kUserMemory, g_used);
         c.r[3] = kEnomem;
         return;
     }
@@ -199,6 +215,7 @@ void sys_memory_container_create(Cpu& c) {
     }
     ++g_next_container;
     g_used += static_cast<uint32_t>(size);
+    stop_state::memory_now(g_used, kUserMemory);
     const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, id);
     c.r[3] = kOk;
@@ -217,6 +234,7 @@ void sys_memory_container_destroy(Cpu& c) {
         return;
     }
     g_used -= it->second.size;
+    stop_state::memory_now(g_used, kUserMemory);
     g_containers.erase(it);
     c.r[3] = kOk;
 }

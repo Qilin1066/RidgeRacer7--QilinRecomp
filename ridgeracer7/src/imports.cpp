@@ -46,7 +46,15 @@ void sys_ppu_thread_get_id(Cpu& c) {
 }
 
 // sys_process_exit(status): the process ends.
-void sys_process_exit(Cpu& c) { exit_process(static_cast<int>(c.r[3])); }
+// (With an error, it is the game stopping itself, as after its own abort(): said as a stop is, which the next start and a
+// player's report look for. The exit code alone was all there was of it.)
+void sys_process_exit(Cpu& c) {
+    if (const int code = static_cast<int>(c.r[3]); code != 0) {
+        qilin::rt::crash_line("stopped: the game ended itself with code %d", code);
+        say_where_and_state();
+    }
+    exit_process(static_cast<int>(c.r[3]));
+}
 
 // sys_prx_exitspawn_with_level(level): the libraries' (PRX modules') end before the process's, which the game's exit() calls
 // first (000103c8, from its exit at 000103f0) and then goes on to end the process. The system's libraries are the
@@ -80,10 +88,10 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 void (*find_native_import(std::string_view library, std::string_view name))(Cpu&) {
-    for (const std::span<const NativeImport> table : {std::span<const NativeImport>(kImports), sync_imports(), sysutil_imports(), pad_imports(), usbd_imports(), mempool_imports(), thread_imports(), gcm_imports(), savedata_imports(), film_imports(), atrac_imports(), rtc_imports(), spu_imports(), audio_imports(), np_imports(), net_imports(), fs_imports(), gamedata_imports(), spurs_imports(), font_imports(), video_imports()})
+    for (const std::span<const NativeImport> table : {std::span<const NativeImport>(kImports), sync_imports(), sysutil_imports(), pad_imports(), usbd_imports(), mempool_imports(), thread_imports(), gcm_imports(), savedata_imports(), film_imports(), atrac_imports(), rtc_imports(), spu_imports(), audio_imports(), np_imports(), net_imports(), fs_imports(), gamedata_imports(), spurs_imports(), font_imports(), video_imports(), seldom_imports()})
         for (const NativeImport& import : table)
             if (library == import.library && name == import.name) return import.handler;
-    return nullptr;
+    return seldom_offline(library);
 }
 
 }  // namespace rr7

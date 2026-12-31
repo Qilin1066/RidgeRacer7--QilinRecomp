@@ -33,6 +33,7 @@
 #include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
 #endif
 
+#include "computer.hpp"
 #include "fault_retry.hpp"
 #include "texture_forms.hpp"
 #include "image_pool.hpp"
@@ -3944,6 +3945,14 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     return kept;
 }
 
+// What is kept from frame to frame, and the whole program's memory: a line every ten minutes, so that the log of a game that
+// ends after hours says whether something had been growing until then.
+static void say_what_is_kept(const Renderer& r) {
+    qilin::rt::log("kept after %llu batches: %zu textures (%zu sets), %zu surfaces, %zu runs of vertices, %zu lists, %zu programs; the program has %llu MB of memory",
+                   static_cast<unsigned long long>(r.flushes), r.textures.size(), r.lasting_sets.size(), r.surfaces.size(), r.kept_runs.size(), r.kept_lists.size(),
+                   r.vertex_programs.size(), static_cast<unsigned long long>(program_memory() >> 20));
+}
+
 static void flush_now(const char* why) {
     if (!g_renderer || !g_renderer->recording) return;
     vertex_jobs().finish();  // (the batch's vertices in the arena before it is submitted)
@@ -4161,6 +4170,8 @@ static void flush_now(const char* why) {
     g_batch.store(r.flushes, std::memory_order_relaxed);
     group_cube(r);
     ++g_stats.flushes;
+    static Clock::time_point kept_said = flush_start;
+    if (flush_start - kept_said >= std::chrono::minutes(10)) kept_said = flush_start, say_what_is_kept(r);
     g_stats.flush_ns += since(flush_start);
 }
 
@@ -4280,6 +4291,9 @@ void renderer_report() {
                    ms(g_stats.gpu_draw_ns), ms(g_stats.gpu_copy_ns));
     qilin::rt::log("renderer: %llu textures copied from surfaces on the GPU, %llu surfaces sampled as they are", static_cast<unsigned long long>(g_stats.surface_textures.load()),
                    static_cast<unsigned long long>(g_stats.surfaces_sampled.load()));
+    on_card([] {
+        if (g_renderer) say_what_is_kept(*g_renderer);
+    });
     const PipelineCache::Counts pipelines = pipeline_counts();
     qilin::rt::log("renderer: %llu pipelines made ahead, %llu when a draw needed them (%.0f ms making them; %llu draws waited for one being made ahead); %llu MB written to the arenas, %llu MB copied on the GPU",
                    static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.drawing),

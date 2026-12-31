@@ -9,10 +9,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// (after windows.h)
+#include <psapi.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #else
 #include <sys/utsname.h>
+#include <unistd.h>
 
 #include <fstream>
 #endif
@@ -46,6 +50,10 @@ std::string processor_name() {
     for (const wchar_t* p = text; *p; ++p) name += *p < 0x80 ? static_cast<char>(*p) : '?';
     return name;
 }
+uint64_t program_memory() {
+    PROCESS_MEMORY_COUNTERS counters{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters) ? counters.PagefileUsage : 0;
+}
 
 #elif defined(__APPLE__)
 
@@ -57,10 +65,22 @@ std::string sysctl_text(const char* name) {
 }
 }  // namespace
 
+uint64_t program_memory() {
+    std::ifstream in("/proc/self/statm");
+    uint64_t all = 0, resident = 0;
+    const long page = sysconf(_SC_PAGESIZE);
+    return in >> all >> resident && page > 0 ? resident * static_cast<uint64_t>(page) : 0;
+}
+
 std::string system_name() { return "Apple's system " + sysctl_text("kern.osproductversion"); }
 std::string processor_name() {
     const std::string name = sysctl_text("machdep.cpu.brand_string");
     return name.empty() ? "unknown processor" : name;
+}
+uint64_t program_memory() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS ? info.phys_footprint : 0;
 }
 
 #else

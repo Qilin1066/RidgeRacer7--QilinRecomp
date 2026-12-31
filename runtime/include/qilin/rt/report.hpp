@@ -69,6 +69,9 @@ void describe_memory(char* text, unsigned room);
 // Called once, first, by fatal (before it takes the log): the host waits there for the files it was asked to write
 // (the settings, an F9 capture), which ended half written or not at all when fatal came while they were queued.
 void set_before_fatal(void (*wait)());
+// Called once by fatal, after its line is written: what the program knows of itself for a report (crash_line's lines). The
+// log is fatal's meanwhile, and stays so.
+void set_after_fatal(void (*tell)());
 
 #if defined(QILIN_IOS)
 // iPadOS and iOS: nobody sees an app's stderr, so `show` is given fatal's message before the process ends (a message box).

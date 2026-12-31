@@ -52,7 +52,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
 - **Your eyes and ears** — brightness, contrast, gamma, saturation and an aid for colour blindness; mute on a key of your choice, mono, balance and a night mode
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
-- **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has
+- **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has; with force feedback, the game's own, where its driver offers it
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
 In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The internal render resolution and widescreen layout are selected at launch.
@@ -97,7 +97,7 @@ You need three things, all from your own disc and console software; the project 
 
 The launcher takes a decrypted PS3 disc image in place of the folder, whole or split in parts (choose the first part), and unpacks it once into its data folder: about 7 GB, or beside the image when that drive is full. The image needs no work by hand, but it holds neither the decrypted program nor the console's fonts, so put your RPCS3 folder, with the PS3's system software installed in it, beside the image and name it `RPCS3`: `EBOOT.elf` is made with it and the fonts are copied from it. An `EBOOT.elf` you put beside the image is used if it is that disc's. If something is missing, it says so before unpacking the rest. From a command line: `qilin extract <disc image> --out <folder>`.
 
-An image as a PC drive reads it off the disc is encrypted, and is recognised and refused: this project has no PS3 keys. On Android, choose the folder.
+An image as a PC drive reads it off the disc is encrypted, and is recognised and refused: this project has no PS3 keys. On Android, choose a folder: the one the launcher made from the image on a PC, copied to the device, has everything in it.
 
 **Every region's disc** is supported and pinned, each one read, lifted whole and played from start-up to a race here (December 2026):
 

@@ -46,6 +46,13 @@ final class LauncherRulesTest {
         check(!GameExit.text(5, 11, 100).isEmpty() && !GameExit.text(1, 1, 100).isEmpty() && !GameExit.text(6, 0, 100).isEmpty(), "it stopped");
         check(!GameExit.text(3, 0, 100).isEmpty() && GameExit.text(3, 0, 400).isEmpty(), "memory: said only when it was on screen");
 
+        List<String> whole = List.of("PS3_GAME", "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF");
+        check(DiscNeeds.problem(whole::contains, false) == null && DiscNeeds.problem(whole::contains, true) == null, "a whole folder, an image beside it or not");
+        String lacks = DiscNeeds.problem(List.of("PS3_GAME", whole.get(2))::contains, false);
+        check(lacks.contains(whole.get(1)) && lacks.contains(whole.get(3)) && !lacks.contains(whole.get(2)) && lacks.endsWith("Nothing was copied."),
+            "only what is missing is named: " + lacks);
+        check(DiscNeeds.problem(path -> false, true).startsWith("A disc image (.iso)") && DiscNeeds.problem(path -> false, false).startsWith("This folder has no PS3_GAME"),
+            "a disc image, and another folder");
         check(!ObjectCache.key(List.of("ab", "c")).equals(ObjectCache.key(List.of("a", "bc"))), "two lists, two keys");
         Path folder = Path.of(args[0]);
         Files.createDirectories(folder);

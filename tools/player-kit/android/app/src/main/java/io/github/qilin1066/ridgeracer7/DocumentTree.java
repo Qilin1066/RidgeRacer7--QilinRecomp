@@ -100,6 +100,24 @@ final class DocumentTree {
         return entries;
     }
 
+    // What the folder lacks to be played (DiscNeeds), or null.
+    static String needs(ContentResolver resolver, Uri tree, String folder) throws IOException {
+        boolean image = false;
+        for (Entry entry : children(resolver, tree, folder)) image |= !entry.folder && entry.name.toLowerCase(java.util.Locale.ROOT).contains(".iso");
+        return DiscNeeds.problem(path -> has(resolver, tree, folder, path), image);
+    }
+
+    private static boolean has(ContentResolver resolver, Uri tree, String folder, String path) throws IOException {
+        int slash = path.indexOf('/');
+        String name = slash < 0 ? path : path.substring(0, slash);
+        for (Entry entry : children(resolver, tree, folder)) {
+            if (!entry.name.equals(name)) continue;
+            if (slash >= 0) return entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1));
+            return entry.folder || entry.size != 0;
+        }
+        return false;
+    }
+
     private static void stopIfAsked() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Stopped.");
     }

@@ -293,6 +293,11 @@ add_executable(ridgeracer7_seldom_test ridgeracer7/tests/seldom_test.cpp ridgera
 target_include_directories(ridgeracer7_seldom_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_seldom_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_seldom_test COMMAND ridgeracer7_seldom_test)
+# A test run's commands (RR7_DRIVER), no game.
+add_executable(ridgeracer7_test_driver_test ridgeracer7/tests/test_driver_test.cpp)
+target_include_directories(ridgeracer7_test_driver_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_test_driver_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_test_driver_test COMMAND ridgeracer7_test_driver_test)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.

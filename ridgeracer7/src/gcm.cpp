@@ -342,7 +342,7 @@ std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
 
-// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 4> makes the vertical
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 8> makes the vertical
 // blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and races
 // that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
 // loads keep their own time. The scale is logged.
@@ -352,7 +352,7 @@ int64_t vblank_cycle_ns() {
         if (!text || !*text || !std::getenv("RR7_SECONDS")) return kVblankCycleNs;
         char* end = nullptr;
         const long scale = std::strtol(text, &end, 10);
-        if (*end || scale < 1 || scale > 4) qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 4", text);
+        if (*end || scale < 1 || scale > 8) qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 8", text);
         qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", scale);
         return static_cast<int64_t>(kVblankCycleNs / scale);
     }();

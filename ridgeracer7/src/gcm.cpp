@@ -10,6 +10,7 @@
 // RSX's memory at 0xC0000000, the game's mapped memory at offset 0, the
 // first 4 KiB of that kept back, and the command buffer cut in 32 KiB
 // pieces of which the context holds one at a time.
+#include "vblank_times.hpp"
 #include "gcm.hpp"
 
 #include <algorithm>
@@ -340,25 +341,6 @@ std::atomic<uint64_t> g_vblanks{0};
 std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
-// Three blanks take exactly 50,050,000 ns. Round each timestamp up so the clock reaches it
-// at the same nanosecond that next_vertical_blank() advances past it.
-constexpr int64_t kVblankCycleNs = 50'050'000;
-constexpr int64_t kBlanksPerCycle = 3;
-constexpr int64_t vblank_offset_ns(int64_t n, int64_t cycle = kVblankCycleNs) {
-    const int64_t cycles = n / kBlanksPerCycle;
-    const int64_t remainder = n % kBlanksPerCycle;
-    return cycles * cycle + (remainder * cycle + kBlanksPerCycle - 1) / kBlanksPerCycle;
-}
-constexpr uint64_t blank_after_ns(int64_t elapsed, int64_t cycle = kVblankCycleNs) {
-    const int64_t cycles = elapsed / cycle;
-    const int64_t remainder = elapsed % cycle;
-    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / cycle + 1);
-}
-static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
-static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
-static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);
-static_assert(blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2) - 1, kVblankCycleNs / 2) == 2 &&
-              blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2), kVblankCycleNs / 2) == 3);
 
 // A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 4> makes the vertical
 // blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and races

@@ -248,6 +248,12 @@ target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
 set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
+# Days of play on a clock of the test's own (long_play_test.cpp).
+add_executable(ridgeracer7_long_play_test ridgeracer7/tests/long_play_test.cpp)
+target_include_directories(ridgeracer7_long_play_test PRIVATE ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_long_play_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_long_play_test COMMAND ridgeracer7_long_play_test)
+set_tests_properties(ridgeracer7_long_play_test PROPERTIES TIMEOUT 60)
 # Its cars in the menus, the next put in before the last is destroyed (car_scene_test.cpp).
 add_executable(ridgeracer7_car_scene_test ridgeracer7/tests/car_scene_test.cpp ridgeracer7/src/car_scene.cpp)
 target_include_directories(ridgeracer7_car_scene_test PRIVATE ridgeracer7/src)

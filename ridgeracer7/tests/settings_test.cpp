@@ -127,6 +127,7 @@ int main() {
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
     changed.stick_deadzone = 10;
+    changed.wheel_force = false, changed.wheel_force_strength = 35, changed.wheel_force_reverse = true;
     changed.touch = TouchMode::always, changed.touch_size = 120, changed.touch_opacity = 45, changed.touch_left_handed = true;
     changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
     changed.language = "japanese";
@@ -155,6 +156,7 @@ int main() {
     check(back.hud == "stretched" && back.hud_placement == "custom" && back.hud_inset_x == 12 && back.hud_inset_y == 25, "the HUD's place");
     check(back.touch == TouchMode::always && back.touch_size == 120 && back.touch_opacity == 45 && back.touch_left_handed, "the controls on the screen");
     check(back.stick_deadzone == 10, "the sticks' dead zone");
+    check(!back.wheel_force && back.wheel_force_strength == 35 && back.wheel_force_reverse, "the steering wheel's forces");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
     const ConsoleSettings console = console_of(back);
@@ -632,6 +634,21 @@ int main() {
         check(compose(table, in) == PadState{}, "a pedal at rest that isn't quite at zero presses nothing");
         in.gas = 0.5f, in.buttons = host::kPadA;
         check(pressure(1, 6) == 255, "the button itself pressed too: all the way");
+        // As the game's own wheel driver reads it: the pedals as pedals, the wheel finer than the pad's 256 steps.
+        in = {};
+        in.game_config = 1, in.left_x = 0.1234f;
+        PadState pad = compose(table, in);
+        in.gas = 0.5f;
+        WheelState wheel = compose_wheel(pad, in);
+        check(wheel.steer == 0.1234f && wheel.gas == 0.5f && wheel.brake == 0 && !wheel.digital2, "a wheel and its pedal");
+        in.buttons = host::kPadA | host::kPadB;
+        pad = compose(table, in);
+        pad.left_x = 0;  // (a key steering all the way)
+        wheel = compose_wheel(pad, in);
+        check(wheel.steer <= -1 && wheel.gas == 1 && wheel.digital2 == pad.digital2, "a button accelerates and a key steers beside it");
+        in.left_x = in.gas = std::nanf("");
+        wheel = compose_wheel(PadState{}, in);
+        check(wheel.steer == 0 && wheel.gas == 0, "an axis that isn't a number");
     }
 
     // Saving: nothing written when the file says it already, another program's change kept beside it, a first start known.

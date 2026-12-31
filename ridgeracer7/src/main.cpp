@@ -78,6 +78,7 @@
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
+#include "usb_wheel.hpp"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
 #endif
@@ -226,9 +227,9 @@ struct StartTimes {
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
 
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
-// buttons a test asks for (RR7_PRESS).
+// buttons a test asks for (RR7_PRESS). `wheel`, if the game reads a steering wheel (usb_wheel.hpp), is given the same as one.
 rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed,
-                       const rr7::TouchState& touch) {
+                       const rr7::TouchState& touch, rr7::WheelState* wheel = nullptr) {
     rr7::HostInput in;
     in.buttons = display.buttons();
     const auto keyboard = display.keyboard_state();
@@ -239,7 +240,14 @@ rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTa
     display.pedals(in.gas, in.brake);
     in.game_config = rr7::game_controller_config();
     rr7::touch_input(in, touch);
+    // (The game reads a steering wheel's pedals as pedals: they press no button then.)
+    const float gas = in.gas, brake = in.brake;
+    if (wheel) in.gas = in.brake = 0;
     rr7::PadState pad = rr7::compose(controls, in);
+    if (wheel) {
+        in.gas = gas, in.brake = brake;
+        *wheel = rr7::compose_wheel(pad, in);
+    }
     if (pressed.digital1 || pressed.digital2) {
         pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
         for (size_t i = 0; i < std::size(pad.pressure); ++i) pad.pressure[i] = std::max(pad.pressure[i], pressed.pressure[i]);
@@ -956,6 +964,8 @@ int main(int argc, char** argv) {
     };
     // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
     const auto hide_window = [&] {
+        display.stop_wheel_force_test();
+        display.use_wheel_forces(false);  // (no push goes on while the last things are written)
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
         if (auto* const window = static_cast<SDL_Window*>(display.sdl_window())) SDL_HideWindow(window);
 #endif
@@ -1297,7 +1307,22 @@ int main(int argc, char** argv) {
             // The menu's input does not reach the game.
             static rr7::LetGo let_go;  // (the press that closes the menu isn't the game's)
             if (menu.is_open()) let_go.ask();
-            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state()), SDL_GetTicks());
+            // A steering wheel that can be given forces is the game's own to read and to push; while the menu is open, or
+            // the game doesn't run, nothing pushes it.
+            const bool forces = display.use_wheel_forces(settings.wheel_force && !quiet);
+            rr7::set_wheel(forces);
+            const bool as_wheel = rr7::wheel_read();
+            rr7::WheelState wheel = rr7::compose_wheel(pressed, {});
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state(), as_wheel ? &wheel : nullptr), SDL_GetTicks());
+            if (as_wheel) {
+                wheel.digital1 = current.digital1, wheel.digital2 = current.digital2;  // (let_go's and RR7_PRESS's)
+                rr7::set_wheel_state(wheel);
+            }
+            static qilin::host::WheelForceGate gate;
+            qilin::host::WheelForces asked = rr7::wheel_forces();
+            const float part = gate.look(asked, !forces || menu.is_open() || rr7::pause_requested() || !display.focused(), flips, SDL_GetTicks());
+            if (forces)
+                display.play_wheel_forces(asked, part * static_cast<float>(settings.wheel_force_strength) / 100.0f, settings.wheel_force_reverse);
             if (current != published_pad) {
                 rr7::set_pad_state(current);
                 published_pad = current;

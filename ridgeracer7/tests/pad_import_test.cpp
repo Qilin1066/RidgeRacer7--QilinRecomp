@@ -6,6 +6,7 @@
 
 #include "kernel.hpp"
 #include "renderer.hpp"
+#include "usb_wheel.hpp"
 
 namespace {
 std::array<uint8_t, 2048> memory{};
@@ -105,6 +106,18 @@ int main() {
     rr7::set_pad_state(state);
     check(call(data, {0, packet}) == 0 && get32(packet) == 24 && (button(2) & 0x0010), "a tap between reads is reported");
     check(call(data, {0, packet}) == 0 && get32(packet) == 24 && !(button(2) & 0x0010), "and let go at the next read");
+    // While the player's controls are a steering wheel's, no controller is listed; then it is back.
+    rr7::hide_pad(true);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 0 && memory[info + 520] == 0, "no controller beside the wheel");
+    check(call(info2, {info}) == 0 && get32(info + 4) == 0 && !(get32(info + 12) & 1), "nor in the new format");
+    check(call(data, {0, packet}) == 0x80121107, "nor read");
+    state.digital1 = 0x0008;
+    rr7::set_pad_state(state);
+    state.digital1 = 0;
+    rr7::set_pad_state(state);
+    rr7::hide_pad(false);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 1 && memory[info + 520] == 1, "the controller back");
+    check(call(data, {0, packet}) == 0 && !(button(2) & 0x0008), "START pressed on the wheel isn't pressed again on it");
     check(call(end) == 0 && call(init, {1}) == 0 && call(data, {0, packet}) == 0 && get32(packet) == 8,
           "reinitialization resets port settings");
     check(call(data, {1, packet}) == 0x80121107, "permitted port range is distinct from configured max");

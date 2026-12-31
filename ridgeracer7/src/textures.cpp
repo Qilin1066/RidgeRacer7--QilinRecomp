@@ -23,14 +23,15 @@ std::string what(const char* format, uint32_t value) {
 // The formats taken (the format word's bits 8 to 12), with their bytes per texel, or per 4 by 4 block when compressed.
 // B8 (1) is NV40's L8: its byte is in source channel B, the only one Mesa's nouveau driver reads (its nv30_format.c), so a
 // remap that takes another channel of it is refused.
-enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8, kX32Float = kTextureX32Float };
+enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8, kX32Float = kTextureX32Float,
+                kG8B8 = 11, kR6G5B5 = 15, kR5G5B5A1 = 23, kD1R5G5B5 = 29, kD8R8G8B8 = 30 };
 constexpr uint32_t kMaxTextureSide = 4096;
 bool compressed(uint32_t f) { return f == kDxt1 || f == kDxt23 || f == kDxt45; }
 uint32_t unit_bytes(uint32_t f) {
     switch (f) {
     case kB8: return 1;
-    case kA1R5G5B5: case kA4R4G4B4: case kR5G6B5: return 2;
-    case kA8R8G8B8: case kX32Float: return 4;
+    case kA1R5G5B5: case kA4R4G4B4: case kR5G6B5: case kG8B8: case kR6G5B5: case kR5G5B5A1: case kD1R5G5B5: return 2;
+    case kA8R8G8B8: case kX32Float: case kD8R8G8B8: return 4;
     case kDxt1: return 8;
     case kDxt23: case kDxt45: return 16;
     default: return 0;
@@ -136,6 +137,36 @@ struct Texels16 {
     simd::Table pick;  // (its first four: sixteen bytes, so that the shuffles after it need no padding)
     Bytes from, fill;
 };
+
+// The 16-bit kinds no texture seen here has, one at a time: G8B8 (its G is input A too, its B input R), R6G5B5 (no alpha)
+// and R5G5B5A1 (alpha the lowest bit).
+template <uint32_t Format>
+struct TexelsRare16 {
+    static constexpr uint32_t kBytes = 2;
+    explicit TexelsRare16(const Pick& p) : pick{p[0], p[1], p[2], p[3]} {}
+    void eight(const uint8_t* p, Bytes& first, Bytes& second) const {
+        uint32_t pixels[8];
+        for (unsigned i = 0; i < 8; ++i) pixels[i] = one(p + 2 * i);
+        uint8_t bytes[sizeof pixels];
+        std::memcpy(bytes, pixels, sizeof pixels);
+        first = simd::load(bytes), second = simd::load(bytes + 16);
+    }
+    uint32_t one(const uint8_t* p) const {
+        const uint32_t h = (uint32_t{p[0]} << 8) | p[1];
+        uint32_t a, r, g, b;
+        if constexpr (Format == kG8B8) a = g = p[0], r = b = p[1];
+        else if constexpr (Format == kR6G5B5) a = 255, r = expand(h >> 10, 6), g = expand(h >> 5, 5), b = expand(h, 5);
+        else a = (h & 1) * 255, r = expand(h >> 11, 5), g = expand(h >> 6, 5), b = expand(h >> 1, 5);
+        return pick_one(pick, {static_cast<uint8_t>(a), static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b)});
+    }
+    simd::Table pick;
+};
+// D1R5G5B5 and D8R8G8B8: A1R5G5B5 and A8R8G8B8 whose alpha is one.
+Pick no_alpha(Pick pick) {
+    for (auto& p : pick)
+        if (p == 0) p = 5;
+    return pick;
+}
 
 // B8: its byte is input B; a remap that reads another was refused (texture_layout_validated).
 struct Texels8 {
@@ -610,6 +641,11 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
     case kA4R4G4B4: return texels(Texels16<kA4R4G4B4>(layout.pick));
     case kR5G6B5: return texels(Texels16<kR5G6B5>(layout.pick));
     case kA8R8G8B8: return texels(Texels32(layout.pick));
+    case kD1R5G5B5: return texels(Texels16<kA1R5G5B5>(no_alpha(layout.pick)));
+    case kD8R8G8B8: return texels(Texels32(no_alpha(layout.pick)));
+    case kG8B8: return texels(TexelsRare16<kG8B8>(layout.pick));
+    case kR6G5B5: return texels(TexelsRare16<kR6G5B5>(layout.pick));
+    case kR5G5B5A1: return texels(TexelsRare16<kR5G5B5A1>(layout.pick));
     case kX32Float: return texels(Texels32(Pick{3, 2, 1, 0}));  // (big-endian words turned round: their fourth byte first)
     case kDxt1: return blocks.template operator()<kDxt1>();
     case kDxt23: return blocks.template operator()<kDxt23>();

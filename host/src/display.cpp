@@ -313,6 +313,18 @@ struct Display::Impl {
     };
     std::vector<Pad> pads;  // every controller, as opened
     WheelForceTest wheel_force_test;
+    WheelForcePlayer wheel_player;
+    std::vector<SDL_JoystickID> forceless_wheels;  // wheels that couldn't be given a game's forces: each asked once
+    unsigned wheel_refusals = 0;                   // the player's, already said
+    void stop_wheel() {
+        wheel_force_test.stop();
+        wheel_player.stop();
+    }
+    void unplug_wheel(SDL_JoystickID id) {
+        wheel_force_test.unplug(id);
+        wheel_player.unplug(id);
+        std::erase(forceless_wheels, id);
+    }
     bool rumbling = false;
     uint64_t rumble_until = 0;  // SDL's ticks: when the rumble asked for is asked for again
     bool log_input = false;    // RIDGERACER7_INPUT_LOG: every change of the buttons
@@ -378,7 +390,7 @@ struct Display::Impl {
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
     void close_pad(SDL_JoystickID id) {
-        wheel_force_test.unplug(id);
+        unplug_wheel(id);
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
@@ -1017,6 +1029,11 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#if !defined(__APPLE__)
+        // Logitech's wheels by the system's driver, not by SDL's own: that one ends a force on a thread of this program's,
+        // so a wheel would go on pushing after a crash (wheel_force.hpp). (Windows' build of SDL has it off by itself.)
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "0");
+#endif
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) use_controller_db(SDL_GetBasePath());  // (the caller's folder first)
@@ -1219,6 +1236,7 @@ bool Display::graphics_back(std::string& why) {
 Display::~Display() {
     Impl& d = *impl_;
     d.wheel_force_test.stop();
+    d.wheel_player.close();
     if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
     d.release_graphics();
 #if defined(QILIN_IOS)
@@ -1265,7 +1283,7 @@ bool Display::poll() {
             d.cursor_activity();
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
-            d.wheel_force_test.stop();
+            d.stop_wheel();
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
@@ -1298,7 +1316,7 @@ bool Display::poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
-        if (e.type == SDL_EVENT_JOYSTICK_REMOVED) d.wheel_force_test.unplug(e.jdevice.which);
+        if (e.type == SDL_EVENT_JOYSTICK_REMOVED) d.unplug_wheel(e.jdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
             e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
@@ -1375,7 +1393,7 @@ bool Display::poll() {
         d.moved = false;
         d.mouse_dx = d.mouse_dy = 0;
         d.rumble_off();
-        d.wheel_force_test.stop();
+        d.stop_wheel();
         return true;
     }
     uint32_t b = 0;
@@ -1500,13 +1518,13 @@ void Display::pedals(float& gas, float& brake) const {
 bool Display::has_wheel() const {
     return std::any_of(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& p) { return p.wheel; });
 }
-std::string Display::test_wheel_force(uint32_t id) {
+std::string Display::test_wheel_force(uint32_t id, bool reverse) {
     if (!impl_->window || !focused()) return "The window must have focus to test the wheel.";
     const auto& pads = impl_->pads;
     const auto pad = std::find_if(pads.begin(), pads.end(), [&](const Impl::Pad& p) { return p.id == id && p.wheel; });
     if (pad == pads.end()) return "The selected wheel is no longer connected.";
     using Result = WheelForceTest::Result;
-    switch (impl_->wheel_force_test.start(SDL_GetGamepadJoystick(pad->pad))) {
+    switch (impl_->wheel_force_test.start(SDL_GetGamepadJoystick(pad->pad), reverse)) {
         case Result::started: return {};
         case Result::busy: return "A wheel force test is already playing.";
         case Result::disconnected: return "The selected wheel is no longer connected.";
@@ -1517,6 +1535,44 @@ std::string Display::test_wheel_force(uint32_t id) {
     return "The wheel force test could not start.";
 }
 void Display::stop_wheel_force_test() { impl_->wheel_force_test.stop(); }
+bool Display::use_wheel_forces(bool wanted) {
+    Impl& d = *impl_;
+    if (!wanted) {
+        d.wheel_player.close();
+        d.forceless_wheels.clear();  // (asked again when they are wanted again)
+        return false;
+    }
+    if (d.wheel_player.is_open()) return true;
+    for (const Impl::Pad& pad : d.pads) {
+        if (!pad.wheel || std::find(d.forceless_wheels.begin(), d.forceless_wheels.end(), pad.id) != d.forceless_wheels.end()) continue;
+        const char* const known = SDL_GetGamepadName(pad.pad);
+        const std::string name = known ? known : "the steering wheel";
+        if (d.wheel_player.open(SDL_GetGamepadJoystick(pad.pad))) {
+            d.wheel_refusals = 0;
+            say("controllers: \"%s\" is given the game's forces%s", name.c_str(),
+                d.wheel_player.has_spring() ? "" : " (its driver has no spring: the wheel doesn't centre itself)");
+            return true;
+        }
+        const std::string why = SDL_GetError();
+        say("controllers: \"%s\" can't be given the game's forces: %s", name.c_str(),
+            why.empty() ? "its driver has no constant force" : why.c_str());
+        d.forceless_wheels.push_back(pad.id);
+    }
+    return false;
+}
+void Display::play_wheel_forces(const WheelForces& forces, float strength, bool reverse) {
+    Impl& d = *impl_;
+    if (!d.wheel_player.is_open()) return;
+    if (!focused()) {
+        d.wheel_player.stop();
+        return;
+    }
+    d.wheel_player.play(forces, strength, reverse, SDL_GetTicks());
+    if (const unsigned refused = d.wheel_player.refused(); refused != d.wheel_refusals) {
+        if (!d.wheel_refusals) say("controllers: the wheel's driver refused a force: %s", SDL_GetError());
+        d.wheel_refusals = refused;
+    }
+}
 unsigned Display::pad_count() const { return static_cast<unsigned>(impl_->pads.size()); }
 const std::vector<std::string>& Display::refused_pads() {
 #if defined(__linux__) && !defined(__ANDROID__)

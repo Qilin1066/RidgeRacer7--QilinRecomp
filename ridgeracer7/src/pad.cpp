@@ -16,6 +16,7 @@
 
 #include "kernel.hpp"
 #include "renderer.hpp"
+#include "usb_wheel.hpp"
 
 namespace rr7 {
 
@@ -37,6 +38,7 @@ std::array<uint32_t, kPorts> g_settings;
 bool g_changed_assignment = false;
 bool g_report_again = false;
 PadState g_state;
+bool g_hidden = false;  // the player's controls are a steering wheel's (usbd.cpp): no controller is listed
 // The buttons pressed since the game last read them (g_mutex): a press and release between two of its reads (the
 // window's loop runs two to four times a read at 120 to 240 Hz) is reported once, where it was never seen.
 uint16_t g_tapped1 = 0, g_tapped2 = 0;
@@ -94,13 +96,14 @@ void cellPadGetInfo(Cpu& c) {
     const RendererGuestWrite write(info, size);
     std::memset(guest_memory() + info, 0, size);
     store32(info, g_max_connect);
+    g_changed_assignment = false;
+    c.r[3] = kOk;
+    if (g_hidden) return;
     store32(info + 4, 1);
     const uint32_t vendors = info + 12, products = vendors + 2 * kMostPads, statuses = products + 2 * kMostPads;
     guest_memory()[vendors] = kVendorSony >> 8, guest_memory()[vendors + 1] = kVendorSony & 0xff;
     guest_memory()[products] = kProductDualShock3 >> 8, guest_memory()[products + 1] = kProductDualShock3 & 0xff;
     guest_memory()[statuses] = 1;
-    g_changed_assignment = false;
-    c.r[3] = kOk;
 }
 
 void cellPadGetInfo2(Cpu& c) {
@@ -116,8 +119,8 @@ void cellPadGetInfo2(Cpu& c) {
     std::memset(guest_memory() + info, 0, size);
     const uint32_t ports = std::min(kPorts, g_max_connect);
     store32(info, ports);
-    store32(info + 4, 1);
-    store32(info + 12, g_changed_assignment ? 3 : 1);
+    store32(info + 4, g_hidden ? 0 : 1);
+    store32(info + 12, (g_changed_assignment ? 2u : 0u) | (g_hidden ? 0u : 1u));
     for (uint32_t port = 0; port < ports; ++port) store32(info + 12 + stride + 4 * port, g_settings[port]);
     store32(info + 12 + 2 * stride, kCapability);
     g_changed_assignment = false;
@@ -139,7 +142,7 @@ bool valid_port(Cpu& c, uint32_t port, bool arguments_valid = true) {
 
 bool connected(Cpu& c, uint32_t port, bool arguments_valid = true) {
     if (!valid_port(c, port, arguments_valid)) return false;
-    if (port != 0) {
+    if (port != 0 || g_hidden) {
         c.r[3] = kNoDevice;
         return false;
     }
@@ -286,6 +289,15 @@ void set_pad_state(const PadState& state) {
     g_tapped1 = static_cast<uint16_t>(g_tapped1 | (state.digital1 & ~g_state.digital1));
     g_tapped2 = static_cast<uint16_t>(g_tapped2 | (state.digital2 & ~g_state.digital2));
     g_state = state;
+}
+
+void hide_pad(bool hidden) {
+    const std::lock_guard lock(g_mutex);
+    if (g_hidden == hidden) return;
+    g_hidden = hidden;
+    g_tapped1 = g_tapped2 = 0;  // (what was pressed on the wheel meanwhile isn't pressed again, all at once, as it goes)
+    g_changed_assignment = true;
+    g_report_again = true;
 }
 
 std::span<const NativeImport> pad_imports() { return kImports; }

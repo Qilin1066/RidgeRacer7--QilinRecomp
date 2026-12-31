@@ -1,0 +1,51 @@
+package io.github.qilin1066.ridgeracer7;
+
+import java.util.ArrayList;
+import java.util.List;
+
+// What a chosen folder must have before its gigabytes are copied: they were copied whole, and only then was a file said to
+// be missing. Plain Java, no Android classes: tools/tests/android/LauncherRulesTest.java.
+final class DiscNeeds {
+    static final String[] FILES = {
+        "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF" };
+
+    interface Folder {
+        // Whether the folder has a file (or a folder) of this name, in any letters; names as they are on a PS3.
+        boolean has(String path) throws java.io.IOException;
+    }
+
+    private DiscNeeds() {}
+
+    // Whether what a folder's app lists is this file or folder, in any letters. (Not by its size: 0 is also what an app that
+    // doesn't know it says, and a whole folder was refused for it. The copy finds an empty file.)
+    static boolean is(String listed, String name) { return listed.equalsIgnoreCase(name); }
+
+    // The name a copy gives an entry of `place` ("" or "PS3_GAME/"): the PS3's own letters for the files above and the folders
+    // they are in, which are looked for by them, whatever a PC or another app made of them.
+    static String name(String place, String listed) {
+        String path = place + listed;
+        for (String file : FILES)
+            if (file.regionMatches(true, 0, path, 0, path.length()) && (file.length() == path.length() || file.charAt(path.length()) == '/'))
+                return file.substring(place.length(), path.length());
+        return listed;
+    }
+
+    // Null if the folder has all of it, else what to tell the player. image: a disc image lies in the folder.
+    static String problem(Folder folder, boolean image) throws java.io.IOException {
+        StringBuilder text = new StringBuilder();
+        boolean disc = folder.has("PS3_GAME");
+        List<String> missing = new ArrayList<>();
+        for (String file : FILES) if ((disc || !file.startsWith("PS3_GAME/")) && !folder.has(file)) missing.add(file);
+        if (disc && missing.isEmpty()) return null;
+        if (!disc) {
+            text.append(image ? "A disc image (.iso) can't be used on this device as it is." : "This folder has no PS3_GAME folder in it.");
+            text.append(" Choose the folder that holds PS3_GAME.");
+        }
+        if (!missing.isEmpty()) {
+            text.append(text.length() == 0 ? "" : "\n").append("Missing from the folder: ").append(String.join(", ", missing));
+            text.append("\nThis device can't make these files.");
+        }
+        return text.append(" On a PC, this project's launcher makes the whole folder from your disc image or disc folder and your RPCS3: "
+            + "copy that folder to this device.").append("\nNothing was copied.").toString();
+    }
+}

@@ -46,6 +46,18 @@ final class LauncherRulesTest {
         check(!GameExit.text(5, 11, 100).isEmpty() && !GameExit.text(1, 1, 100).isEmpty() && !GameExit.text(6, 0, 100).isEmpty(), "it stopped");
         check(!GameExit.text(3, 0, 100).isEmpty() && GameExit.text(3, 0, 400).isEmpty(), "memory: said only when it was on screen");
 
+        List<String> whole = List.of("PS3_GAME", "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF");
+        check(DiscNeeds.problem(whole::contains, false) == null && DiscNeeds.problem(whole::contains, true) == null, "a whole folder, an image beside it or not");
+        String lacks = DiscNeeds.problem(List.of("PS3_GAME", whole.get(2))::contains, false);
+        check(lacks.contains(whole.get(1)) && lacks.contains(whole.get(3)) && !lacks.contains(whole.get(2)) && lacks.endsWith("Nothing was copied."),
+            "only what is missing is named: " + lacks);
+        check(DiscNeeds.problem(path -> false, true).startsWith("A disc image (.iso)") && DiscNeeds.problem(path -> false, false).startsWith("This folder has no PS3_GAME"),
+            "a disc image, and another folder");
+        check(DiscNeeds.is("ps3_game", "PS3_GAME") && !DiscNeeds.is("PS3_GAME2", "PS3_GAME"), "a folder in small letters is the same folder");
+        check(DiscNeeds.name("", "ps3_game").equals("PS3_GAME") && DiscNeeds.name("PS3_GAME/USRDIR/", "eboot.ELF").equals("EBOOT.elf")
+            && DiscNeeds.name("dev_flash/data/font/", "sce-ps3-nr-r-jpn.ttf").equals("SCE-PS3-NR-R-JPN.TTF"), "copied under the names looked for");
+        check(DiscNeeds.name("", "Ps3").equals("Ps3") && DiscNeeds.name("PS3_GAME/USRDIR/", "RR7.dat").equals("RR7.dat")
+            && DiscNeeds.name("other/", "eboot.elf").equals("eboot.elf"), "all else as it is");
         check(!ObjectCache.key(List.of("ab", "c")).equals(ObjectCache.key(List.of("a", "bc"))), "two lists, two keys");
         Path folder = Path.of(args[0]);
         Files.createDirectories(folder);

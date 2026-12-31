@@ -228,6 +228,24 @@ void test_sixteen_bits() {
     }
 }
 
+void test_rarer_formats() {
+    // Each on its own and as eight at once, in rows; and in the swizzled layout, where eight are a tile of 4 by 2.
+    const auto check = [](uint32_t format, std::vector<uint8_t> one, Rgba want) {
+        const uint32_t bytes = static_cast<uint32_t>(one.size());
+        CHECK(texel(decode(unit(format | kLinear, 1, 1, bytes, kIdentity), one), 0, 0) == want);
+        std::vector<uint8_t> many;
+        for (int i = 0; i < 16; ++i) many.insert(many.end(), one.begin(), one.end());
+        const Texels rows = decode(unit(format | kLinear, 16, 1, bytes * 16, kIdentity), many), tile = decode(unit(format, 4, 4, 0, kIdentity), many);
+        for (unsigned i = 0; i < 16; ++i) CHECK(texel(rows, i, 0) == want && texel(tile, i % 4, i / 4) == want);
+    };
+    check(0x8b, {0x12, 0x34}, {0x34, 0x12, 0x34, 0x12});              // G8B8
+    check(0x8f, {0x84, 0x1f}, {0x86, 0x00, 0xff, 0xff});              // R6G5B5: 100001 00000 11111
+    check(0x97, {0xf8, 0x01}, {0xff, 0x00, 0x00, 0xff});              // R5G5B5A1
+    check(0x97, {0x07, 0xfe}, {0x00, 0xff, 0xff, 0x00});
+    check(0x9d, {0x7c, 0x00}, {0xff, 0x00, 0x00, 0xff});              // D1R5G5B5: no alpha, whatever its bit
+    check(0x9e, {0x11, 0x22, 0x33, 0x44}, {0x22, 0x33, 0x44, 0xff});  // D8R8G8B8
+}
+
 void test_packed_16bit_words() {
     // Exercise every source word, including the alpha bit and both widths of the green channel.
     constexpr unsigned side = 256;
@@ -676,7 +694,7 @@ void test_format_word() {
     CHECK(rr7::texture_extent(unit(kA8R8G8B8 | kLinear, 4, 4, 16, kIdentity)) == 64u);
     CHECK(rr7::texture_extent(unit(kA8R8G8B8, 4, 4, 0, kIdentity)) == 64u);
     CHECK(!rr7::texture_extent(unit(kA8R8G8B8 | kLinear | 0x40, 4, 4, 16, kIdentity)));
-    CHECK(!rr7::texture_extent(unit(0x8b /* G8B8 */, 4, 4, 0, kIdentity)));
+    CHECK(!rr7::texture_extent(unit(0x9a /* W16_Z16_Y16_X16_FLOAT */, 4, 4, 0, kIdentity)));
     CHECK(rr7::texture_extent(unit(kDxt1, 8, 8, 0, kIdentity)) == 32u);
     // A sampler's fields: the filters, mip mode and wrap (wrap 1 to 4; filters 1 nearest, 2 linear, and min's mip modes).
     TextureUnit sampled = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
@@ -1346,6 +1364,7 @@ int main() {
     test_a8r8g8b8();
     test_x32_float();
     test_sixteen_bits();
+    test_rarer_formats();
     test_packed_16bit_words();
     test_b8();
     test_dxt();

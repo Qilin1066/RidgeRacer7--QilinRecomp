@@ -6,6 +6,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Linux, Mac, iPhone and iPad: everything under 0.19.2 below is new here too. That version was made for Windows and Android only.
 
+### Added
+
+- Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength, off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
+- Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
+
 ### Changed
 
 - Pictures between the game's own come at even steps on displays of 75, 90, 144 and 165 Hz too. In 0.19.2 the motion was uneven there.
@@ -28,6 +33,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - On Android the game no longer ends when the system refuses its picture's surface once on the way back from another app.
 - On Android the picture comes back after a quick switch to another app and back.
 - On a phone or tablet that runs out of memory, the game gives back textures it hasn't used for a while.
+- Five more of the PS3's texture formats are drawn instead of stopping the game, as another one did in #7.
 - An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since. One whose putting back was cut off halfway is finished at the next start.
 - The button that closes the menu no longer counts in the game as well.
 - Android: turning the phone's bold text on or off no longer ends the game, and Android offers to keep your saves when the app is uninstalled.

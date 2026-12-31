@@ -510,7 +510,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
         // (stick_deadzone and pause_on_disconnect too, the settings of [controls] that aren't controls: set twice, the last one was taken unsaid.)
-        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect" || name.starts_with("touch_"))) {
+        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect" || name.starts_with("touch_") || name.starts_with("wheel_"))) {
             setting = section + "." + name;
             if (scalar_seen.contains(setting)) return fail("'" + name + "' is set twice");
         }
@@ -726,6 +726,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
+        if (name == "wheel_force") return boolean(s.wheel_force);
+        if (name == "wheel_force_strength") {
+            if (!number(s.wheel_force_strength, 0, 100)) return false;
+            return true;
+        }
+        if (name == "wheel_force_reverse") return boolean(s.wheel_force_reverse);
         if (name == "touch_controls") {
             if (v == "auto") s.touch = TouchMode::automatic;
             else if (v == "always") s.touch = TouchMode::always;
@@ -928,6 +934,11 @@ std::string settings_text(const Settings& s) {
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
         "# pause_on_disconnect: the settings menu opens, pausing the game, when a controller is unplugged or its battery ends.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
+        "# wheel_force: a steering wheel is given the game's own forces, wheel_force_strength percent (0 to 100) of its\n"
+        "# most. wheel_force_reverse: they turn it the wrong way (its driver has left and right the other way round).\n"
+        "wheel_force = " + b(s.wheel_force) + "\n"
+        "wheel_force_strength = " + std::to_string(s.wheel_force_strength) + "\n"
+        "wheel_force_reverse = " + b(s.wheel_force_reverse) + "\n"
         "# The controls drawn on the screen for fingers: auto (on a phone or tablet, once it is touched with no\n"
         "# controller connected), always, or off. Their size, 50 to 150 percent, how solid they are, 10 to 100\n"
         "# percent, and whether the car is steered on the right.\n"
@@ -1326,6 +1337,23 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     pad.left_x = axis(lx), pad.left_y = axis(-ly);
     pad.right_x = axis(rx), pad.right_y = axis(-ry);
     return pad;
+}
+
+WheelState compose_wheel(const PadState& pad, const HostInput& in) {
+    WheelState w;
+    w.digital1 = pad.digital1, w.digital2 = pad.digital2;
+    // (The stick in full, where the pad has 256 steps of it; a key or the screen pushes it all the way in the pad only.)
+    const float steer = std::isfinite(in.left_x) ? std::clamp(in.left_x, -1.0f, 1.0f) : 0.0f;
+    const float pads = std::clamp((static_cast<float>(pad.left_x) - 128.0f) / 127.0f, -1.0f, 1.0f);
+    w.steer = std::fabs(steer - pads) > 0.05f ? pads : steer;
+    const GameLayout& layout = layout_of(in.game_config);
+    const auto pedal = [&](float own, Control by) {
+        const Ds3Button& d = kDs3[static_cast<unsigned>(by)];
+        const float pressed = d.pressure >= 0 ? static_cast<float>(pad.pressure[d.pressure]) / 255.0f : 0.0f;
+        return std::clamp(std::isfinite(own) ? std::max(own, pressed) : pressed, 0.0f, 1.0f);
+    };
+    w.gas = pedal(in.gas, layout.accelerate), w.brake = pedal(in.brake, layout.brake);
+    return w;
 }
 
 }  // namespace rr7

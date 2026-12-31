@@ -121,7 +121,8 @@ public final class LauncherActivity extends Activity {
         view.addView(help);
         help.setOnClickListener(v -> message("Playing Ridge Racer 7",
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
-            + "dev_flash fonts. Import that folder here. Play it by touch or with a game controller."));
+            + "dev_flash fonts. On a PC, this project's launcher makes the whole folder from your disc image or disc folder and your RPCS3: "
+            + "copy that folder to this device. Import that folder here. Play it by touch or with a game controller."));
         log = new Button(this); log.setText(Say.it(this, "Save troubleshooting log")); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> chooseLog());
         backUp = new Button(this); backUp.setText(Say.it(this, "Back up saves")); backUp.setAllCaps(false); view.addView(backUp);
@@ -541,6 +542,8 @@ public final class LauncherActivity extends Activity {
                         String folder = DocumentsContract.getTreeDocumentId(uri);
                         progress("Looking through the folder…");
                         GameName.check(context.getContentResolver(), uri, folder, signal);
+                        String needs = DocumentTree.needs(context.getContentResolver(), uri, folder);
+                        if (needs != null) throw new IOException(needs);
                         long size = DocumentTree.size(context.getContentResolver(), uri, folder);
                         // (What an earlier copy left is part of it, or goes.)
                         File beside = disc.getParent().toFile();

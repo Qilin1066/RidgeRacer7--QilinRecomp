@@ -24,6 +24,7 @@
 
 #include "machine.hpp"
 #include "qilin/host/picture.hpp"
+#include "usb_wheel.hpp"
 
 namespace rr7 {
 
@@ -184,6 +185,9 @@ struct Settings {
     // [controls]
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
+    bool wheel_force = true;          // a steering wheel is given the game's forces
+    unsigned wheel_force_strength = 60;  // of the wheel's own most, 0-100
+    bool wheel_force_reverse = false; // its driver has left and right the other way round
     std::array<std::vector<Binding>, kControlCount> controls;
     std::vector<Binding> mute;        // the inputs that turn the sound off and on; none unless the player gives it some
     // The inputs of one row of the menu's table: a control, or (kMuteRow) the mute.
@@ -309,5 +313,8 @@ struct HostInput {
 // way; any other input presses its button all the way. A key bound to a
 // stick's direction pushes that stick all the way.
 PadState compose(const ControlTable& t, const HostInput& in);
+// The same as a steering wheel does it (usb_wheel.hpp), for the game's own wheel driver: `pad` is compose's of `in`
+// without its pedals. The pedals are the wheel's, or how far the configuration's accelerator and brake are pressed.
+WheelState compose_wheel(const PadState& pad, const HostInput& in);
 
 }  // namespace rr7

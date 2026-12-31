@@ -157,9 +157,9 @@ int main() {
     // When they are played, and how much of them.
     qilin::host::WheelForceGate gate;
     uint64_t pictures = 1, now = 100000;
-    const auto look = [&](float push, bool held = false) {
+    const auto look = [&](float wanted, bool held = false) {
         WheelForces asked;
-        asked.push = push, asked.spring.on = true;
+        asked.push = wanted, asked.spring.on = true;
         const float part = gate.look(asked, held, pictures, now);
         return part * asked.push;
     };

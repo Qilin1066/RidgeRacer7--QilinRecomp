@@ -65,6 +65,7 @@ void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
 uint32_t renderer_render_scale() { return 1; }
 uint32_t renderer_scale_for(uint32_t) { return 1; }
+void renderer_try_scale_again() {}
 float renderer_widescreen() { return 1.0f; }
 bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
@@ -179,7 +180,7 @@ struct MenuLayoutTest {
 #endif
         page("Display, back to the defaults", press_on(1, "Back to the default picture settings"));
         asked("the picture");
-        s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
+        s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
         page("Display, a television", {});
         s.render_resolution = 2;  // (only 1x to be had: renderer_scale_for)
         menu.width_refused("This graphics device cannot use widescreen at this render resolution. Using 16:9.");

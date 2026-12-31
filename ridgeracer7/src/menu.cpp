@@ -176,7 +176,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     // pictures between the game's, which are due by the clock, only a millisecond at a time.)
     display.set_idle_wait([this](std::chrono::nanoseconds most) {
         constexpr std::chrono::nanoseconds by_the_clock = std::chrono::milliseconds(1);
-        wait_for_flip(s_.interpolate || s_.fsr3_frame_generation ? std::min(most, by_the_clock) : most);
+        wait_for_flip(s_.interpolate ? std::min(most, by_the_clock) : most);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
@@ -1004,9 +1004,9 @@ const char* Menu::held_back() {
     for (const float ms : recent) sum += ms;
     if (recent.size() < samples.size() || sum <= 0) return held_back_ = nullptr;
     const double fps = 1000.0 * double(recent.size()) / double(sum), hz = display_.refresh_hz();
-    // (As main.cpp asks for them: none between on a hot phone, FSR 3's one between each two, else as many as the display shows.)
-    const bool sparing = phone::sparing(), generated = s_.fsr3_frame_generation && fsr3_ratio(s_) > 0.0f;
-    const double full = sparing ? 60.0 : generated ? 120.0 : s_.interpolate ? std::clamp(hz > 0 ? hz : 120.0, 60.0, 240.0) : 60.0;
+    // (As main.cpp asks for them: none between on a hot phone, else as many as the display shows.)
+    const bool sparing = phone::sparing();
+    const double full = sparing ? 60.0 : s_.interpolate ? std::clamp(hz > 0 ? hz : 120.0, 60.0, 240.0) : 60.0;
     if (fps >= full * 0.97) held_back_ = "full speed";
     else if (s_.vsync && hz > 0 && hz < full * 0.97 && fps >= hz * 0.97) held_back_ = "held by the display";
     else held_back_ = share > 0.25 ? "held by the graphics card" : "held by the processor";
@@ -1626,15 +1626,11 @@ void Menu::display_page() {
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     {
         // The game computes 60 frames a second; 120 is a picture drawn between each two of them (renderer.hpp).
-        // With FSR 3 on, the frame between can be FSR 3's own (frame generation: renderer_set_fsr3).
-        static const char* const kRates[] = {"60 (original)", "The display's, up to 240 (frames drawn between the game's)", "120 (AMD FSR 3 frame generation)"};
-        const bool fsr3 = fsr3_ratio(s_) > 0.0f;
-        int rate = fsr3 && s_.fsr3_frame_generation ? 2 : s_.interpolate ? 1 : 0;
-        if (ImGui::Combo("Frame rate", &rate, kRates, fsr3 ? 3 : 2))
-            s_.interpolate = rate == 1, s_.fsr3_frame_generation = rate == 2;
-        ImGui::TextDisabled(rate == 2 ? "(for a 120 Hz or faster display, with vsync; made from the last two frames, half a frame later)"
-                            : rate == 1 ? "(for a display faster than 60 Hz, with vsync; the graphics work grows with its rate: four times at 240 Hz; up to a frame later)"
-                                        : "(each of the game's frames as it comes)");
+        static const char* const kRates[] = {"60 (original)", "The display's, up to 240 (frames drawn between the game's)"};
+        int rate = s_.interpolate ? 1 : 0;
+        if (ImGui::Combo("Frame rate", &rate, kRates, 2)) s_.interpolate = rate == 1;
+        ImGui::TextDisabled(rate == 1 ? "(for a display faster than 60 Hz, with vsync; the graphics work grows with its rate: four times at 240 Hz; up to a frame later)"
+                                      : "(each of the game's frames as it comes)");
     }
     {
         // AMD FSR 3 on the race's 3D scene, before its HUD (renderer_set_fsr3, set from the settings by the window's loop).
@@ -1750,7 +1746,7 @@ void Menu::display_page() {
             if (!draw_as_usual_ && renderer_scale_for(i + 1) != i + 1) steps[i] += " " + qilin::text::say("(too much for this graphics card)");
             shown_steps[i] = steps[i].c_str();
         }
-        if (ImGui::Combo("Render resolution", &at, shown_steps.data(), 4)) s_.render_resolution = unsigned(at + 1);
+        if (ImGui::Combo("Render resolution", &at, shown_steps.data(), 4)) s_.render_resolution = unsigned(at + 1), renderer_try_scale_again();
         ImGui::TextDisabled("Sharper edges and detail; each step asks a lot more of the graphics card.");
         // (Said for as long as it is so: the notice at the start is gone before a player looks for it here, #53.)
         if (!draw_as_usual_ && renderer_scale_for(s_.render_resolution) != s_.render_resolution)

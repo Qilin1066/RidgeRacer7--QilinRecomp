@@ -3,11 +3,13 @@
 // is reckoned before. Apart from the renderer, so that a test can go through it (picture_rules_test).
 #pragma once
 #include <cstdint>
+#include <span>
 
 namespace rr7 {
 // What takes graphics memory by the picture's size beside the game's own surfaces.
 struct PictureExtras {
     bool fsr3 = false, frame_generation = false;
+    uint8_t between = 0;  // the pictures drawn between the game's: 1 for a display up to 120 Hz, 2 above
     bool operator==(const PictureExtras&) const = default;
 };
 struct GraphicsMemory {
@@ -15,10 +17,33 @@ struct GraphicsMemory {
     bool told = false;                    // by the driver (VK_EXT_memory_budget); else a guess from the card's size
 };
 
+// One of the graphics device's kinds of memory.
+struct MemoryHeap {
+    uint64_t size = 0, budget = 0, used = 0;  // (budget 0: not told)
+    bool device_local = false;
+};
+// What a program may have of them for pictures: a card's own largest. A chip in the processor (`shared`) has no memory of its own:
+// all of its kinds are the computer's, some systems call a small part of it the device's (a few hundred MB, as set in the BIOS), and pictures
+// go into the rest as well (host::image_memory). By that part alone, a render resolution that works there was refused.
+constexpr GraphicsMemory graphics_memory_of(std::span<const MemoryHeap> heaps, bool shared) {
+    GraphicsMemory all{0, 0, true}, largest{0, 0, true};
+    uint64_t size = 0;
+    bool any = false;
+    for (const MemoryHeap& h : heaps) {
+        if (!h.size || (!shared && !h.device_local)) continue;
+        // (Not told: three quarters of it, for this program and all else that is on the screen.)
+        const uint64_t may = h.budget ? h.budget : h.size / 4 * 3;
+        all.may += may, all.used += h.used, all.told = all.told && h.budget != 0;
+        if (h.size > size) size = h.size, largest = {may, h.used, h.budget != 0};
+        any = true;
+    }
+    return !any ? GraphicsMemory{} : shared ? all : largest;
+}
+
 // The surfaces' images, the frames kept for the window and FSR 3's, at `scale` times 1920 by 1080 each way, `wide` times wider.
 constexpr uint64_t picture_bytes(uint32_t scale, float wide, const PictureExtras& extras) {
     const double pixels = 1920.0 * 1080.0 * scale * scale * static_cast<double>(wide);
-    return static_cast<uint64_t>(pixels * (40.0 + (extras.fsr3 ? 60.0 : 0.0) + (extras.frame_generation ? 60.0 : 0.0)));
+    return static_cast<uint64_t>(pixels * (40.0 + (extras.fsr3 ? 60.0 : 0.0) + (extras.frame_generation ? 60.0 : 0.0) + (extras.between ? extras.between == 1 ? 36.0 : 60.0 : 0.0)));
 }
 // The most, up to `asked` and at least 1, that the memory holds. `held`: what the picture there is now has of it, given back for the
 // new one. A part is left for what the game loads: more before it has drawn anything (`first`).

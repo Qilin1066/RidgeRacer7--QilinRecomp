@@ -67,6 +67,7 @@
 #include "extras.hpp"
 #include "files_folder.hpp"
 #include "file_browser.hpp"
+#include "first_press.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -1139,6 +1140,7 @@ private:
     std::string more_notice_;          // what its last button did
     bool more_notice_good_ = true;
     bool confirm_uninstall_ = false;   // the More page's Remove asks to be sure
+    bool focus_keep_ = false;          // either Remove's question just came: the keyboard's focus goes to "Keep it"
     std::string shown_title_;          // the window's title as it is
     int shown_bar_ = -2;               // the taskbar's: percent, -1 moving, -2 none
     std::optional<bool> awake_;        // the computer is kept from sleeping
@@ -2436,7 +2438,7 @@ void App::draw_more() {
     if (ImGui::Button("Open its folder")) show_file(first.top);
     if (!several() && games_.front().screen != Screen::Starting) {
         if (!confirm_uninstall_) {
-            if (ImGui::Button("Remove the game")) confirm_uninstall_ = true;
+            if (ImGui::Button("Remove the game")) confirm_uninstall_ = focus_keep_ = true;
         } else {
             wrapped("Remove the built game, its unpacked disc and its shortcut from this computer? Your saves and settings stay in " + show(first.user) +
                     ". To remove everything, delete that folder and this download's folder too.");
@@ -2446,6 +2448,7 @@ void App::draw_more() {
                 remove(0);
             }
             same_line_if_fits("Keep it");
+            if (std::exchange(focus_keep_, false)) ImGui::SetKeyboardFocusHere();
             if (ImGui::Button("Keep it")) confirm_uninstall_ = false;
         }
     }
@@ -3174,7 +3177,7 @@ void App::draw_row(std::size_t index) {
     const auto remove_button = [&] {
         same_line_if_fits("Remove");
         ImGui::BeginDisabled(!idle || this_building);
-        if (ImGui::Button("Remove")) confirm_remove_ = static_cast<int>(index);
+        if (ImGui::Button("Remove")) confirm_remove_ = static_cast<int>(index), focus_keep_ = true;
         ImGui::EndDisabled();
     };
     switch (g.screen) {
@@ -3306,6 +3309,7 @@ void App::draw_row(std::size_t index) {
         if (ImGui::Button("Remove it")) remove(index);
         ImGui::EndDisabled();
         same_line_if_fits("Keep it");
+        if (std::exchange(focus_keep_, false)) ImGui::SetKeyboardFocusHere();
         if (ImGui::Button("Keep it")) confirm_remove_ = -1;
     }
     ImGui::PopID();
@@ -3434,7 +3438,6 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    if (gamepad_enabled) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     // The system's own interface font reads better than the built-in pixel
     // font: Segoe UI (Windows), the system font (macOS), DejaVu or Noto Sans
     // (Linux, where most desktops have one of them).
@@ -3505,6 +3508,8 @@ int main(int argc, char** argv) {
         return look;
     };
     bool letters_loaded = false;
+    FirstPress first_press;
+    first_press.came(SDL_GetTicks());
     bool running = true;
     while (running) {
         SDL_Event event;
@@ -3514,10 +3519,13 @@ int main(int argc, char** argv) {
         // window in the background drawing sixty times a second.)
         const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
         const bool poll_gamepad = focused && !app.playing() && gamepad_enabled && SDL_HasGamepad();
-        const int wait_ms = poll_gamepad ? 16 : (app.busy() || app.counting_down() || g_reading.on() ? 100 : 500);
+        const int most_ms = poll_gamepad ? 16 : (app.busy() || app.counting_down() || g_reading.on() ? 100 : 500);
+        const int wait_ms = app.playing() ? most_ms : first_press.wait(most_ms);
         if (SDL_WaitEventTimeout(&event, wait_ms)) {
             do {
-                ImGui_ImplSDL3_ProcessEvent(&event);
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) first_press.came(SDL_GetTicks());
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED) first_press.controller_came(SDL_GetTicks());
+                if (first_press.passes(event)) ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT ||
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)))
                     running = false;
@@ -3546,8 +3554,10 @@ int main(int argc, char** argv) {
                 }
             } while (SDL_PollEvent(&event));
         }
+        const bool was_playing = app.playing();
         app.frame();
         if (app.want_quit()) running = false;
+        if (was_playing || app.playing()) first_press.came(SDL_GetTicks());
         if (!running || app.playing()) continue;
         if (const Look look = look_now(); look.scale != shown.scale || look.text_percent != shown.text_percent || look.contrast != shown.contrast) {
             apply_look(look);
@@ -3563,7 +3573,7 @@ int main(int argc, char** argv) {
         }
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
-        io.ConfigNavCursorVisibleAlways = (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+        first_press.frame(SDL_GetTicks(), gamepad_enabled);
         ImGui::NewFrame();
         g_reading.begin();
         app.draw();

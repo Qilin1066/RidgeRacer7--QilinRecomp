@@ -168,6 +168,13 @@ function(qilin_launcher_program)
                  COMMAND qilin_launcher_build_test --front "$<TARGET_FILE:qilin_launcher>" "$<TARGET_FILE:qilin_launcher_stub>"
                          "${CMAKE_CURRENT_BINARY_DIR}/launcher-front/$<CONFIG>")
         set_tests_properties(qilin_launcher_front_test PROPERTIES TIMEOUT 300)
+        # Enter and a controller's A at its buttons. (Built with the build test: projects' CI names that one.)
+        add_executable(qilin_launcher_press_test ${QILIN_LAUNCHER_DIR}/first_press_test.cpp)
+        target_link_libraries(qilin_launcher_press_test PRIVATE ${L_LIBRARIES})
+        qilin_launcher_target(qilin_launcher_press_test)
+        add_dependencies(qilin_launcher_build_test qilin_launcher_press_test)
+        add_test(NAME qilin_launcher_press_test COMMAND qilin_launcher_press_test)
+        set_tests_properties(qilin_launcher_press_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     if(WIN32 AND QILIN_WINDOWS_RESOURCES)
         # Its icon, file details and manifest.

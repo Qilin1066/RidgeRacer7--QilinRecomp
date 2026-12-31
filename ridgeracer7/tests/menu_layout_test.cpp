@@ -193,6 +193,104 @@ struct MenuLayoutTest {
         asked("quit");
         ::ImGui::DestroyContext();
     }
+
+    // The menu, just opened, and its question answer the first press of a key or of a controller's button, the question
+    // with its first answer, whatever opened it and whatever the mouse did before; what was held as the menu came up
+    // presses nothing.
+    void first_press() {
+        Settings s = default_settings();
+        s.touch = TouchMode::always;
+        s.menu_language = 1;
+        qilin::host::Display display({});
+        std::mutex queue;
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Ridge Racer 7", queue);
+        qilin::text::choose_language(1);  // (without a window the menu doesn't)
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        ImGuiStyle& style = ::ImGui::GetStyle();
+#if defined(QILIN_MENU_HANDHELD)
+        menu.finger_menu_ = true;
+        room_for_fingers(style);
+#endif
+        style.FontScaleMain = 1.25f, style.FontScaleDpi = 1.0f;
+        style.ScaleAllSizes(1.25f * 1.0f);
+        menu.open_ = menu.save_copies_read_ = true;
+        menu.save_copies_ = {{"BLUS30001-SYSTEM", 1, "BLUS30001-SYSTEM, replaced 2026-12-24 18:03:22", {}}, {"BLUS30001-SYSTEM", 2, "BLUS30001-SYSTEM, replaced 2026-12-23 21:15:02", {}}};
+        menu.restores_asked_ = {"BLUS30001-SYSTEM"};
+        menu.note_ = "Pad LB moved here from L3 (left stick, pressed).";
+        menu.restore_note_ = "Asked: quit the game and start it again. What you save until then is kept as a copy too.";
+        menu.data_note_ = "Copied: paste it into your report.";
+
+        const ImGuiContext& g = *::ImGui::GetCurrentContext();
+        const auto frames = [&](int count) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                menu.draw_menu();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true), frames(2);
+            io.AddKeyEvent(key, false), frames(2);
+        };
+        const auto click = [&](float x, float y) {
+            io.AddMousePosEvent(x, y), frames(2);
+            io.AddMouseButtonEvent(0, true), frames(2);
+            io.AddMouseButtonEvent(0, false), frames(2);
+        };
+        const auto visit = [&] {  // as tick() and close() begin and end one
+            menu.close_asked_ = menu.quit_ = false;
+            ::ImGui::SetWindowFocus(nullptr);
+            io.ClearInputKeys(), io.ClearInputMouse();
+            menu.focus_next_ = true;
+        };
+        const char* const kWays[] = {"the mouse", "the mouse, then moved", "the mouse, then clicked beside", "a key"};
+        for (const ImGuiKey press : {ImGuiKey_Enter, ImGuiKey_GamepadFaceDown}) {
+            const auto fail = [&](const char* where, const char* what) { std::printf("FAIL %s, %s: %s\n", where, ::ImGui::GetKeyName(press), what), ++failures; };
+            for (int way = 0; way < 4; ++way) {
+                visit(), frames(4);
+                const ImGuiID quit = ::ImGui::FindWindowByName("Settings")->GetID(qilin::widgets::named("Quit the game").c_str());
+                if (way == 3) {
+                    for (int k = 0; k < 6 && g.NavId != quit; ++k) tap(k % 3 == 2 ? ImGuiKey_UpArrow : ImGuiKey_RightArrow);
+                    if (g.NavId == quit) tap(ImGuiKey_Enter);
+                } else {
+                    bool found = false;  // (its place on the page's first lines, from the right)
+                    for (float y = 14; y < 120 && !found; y += 14)
+                        for (float x = 1270; x > 300 && !found; x -= 24) io.AddMousePosEvent(x, y), frames(1), found = g.HoveredId == quit;
+                    click(io.MousePos.x, io.MousePos.y);
+                }
+                frames(3);
+                if (g.OpenPopupStack.Size != 1) {
+                    fail(kWays[way], "the question isn't there");
+                    continue;
+                }
+                if (way == 1) io.AddMousePosEvent(300, 500), frames(2), io.AddMousePosEvent(320, 510), frames(2);
+                if (way == 2) {
+                    const ImGuiWindow& w = *g.OpenPopupStack[0].Window;
+                    click(w.Pos.x + w.Size.x / 2, w.Pos.y + 4), click(5, 795);
+                }
+                if (!g.NavCursorVisible) fail(kWays[way], "no answer is highlighted");
+                tap(press);
+                if (menu.quit_) fail(kWays[way], "the first press quits");
+                if (g.OpenPopupStack.Size) fail(kWays[way], "the first press does nothing"), ::ImGui::ClosePopupToLevel(0, false);
+            }
+            click(640, 790);  // (no highlight, as a mouse leaves it)
+            visit(), io.AddKeyEvent(press, true), frames(30);
+            if (menu.close_asked_ || menu.quit_ || g.OpenPopupStack.Size) fail("held as the menu opens", "it presses something");
+            io.AddKeyEvent(press, false), frames(2);
+            if (!g.NavCursorVisible || !g.NavId) fail("the menu opened", "nothing is highlighted");
+        }
+        ++drawn;
+    }
 };
 
 }  // namespace rr7
@@ -210,6 +308,7 @@ int main() {
     rr7::MenuLayoutTest test;
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
+    test.first_press();
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;
 }

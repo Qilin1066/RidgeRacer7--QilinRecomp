@@ -218,11 +218,14 @@ inline bool TreeNode(const char* name, const char* format, ...) {
     return ::ImGui::TreeNode(name, "%s", words.c_str());
 }
 // A question over the menu: in the middle of what the system leaves free (`at`, `size`), its words no
-// wider than that. After it, end_question.
+// wider than that. After it, end_question. Its first answer, the one that loses nothing, is highlighted
+// whatever opened it and wherever a click fell: while ImGui's highlight is hidden, as after a mouse or a
+// touch, no key and no controller button presses anything.
 inline bool begin_question(const char* name, ImVec2 at, ImVec2 size, ImGuiWindowFlags flags = 0) {
     ::ImGui::SetNextWindowPos(ImVec2(at.x + size.x / 2, at.y + size.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ::ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), size);
     if (!::ImGui::BeginPopupModal(named(name).c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | flags)) return false;
+    ::ImGui::SetNavCursorVisible(true);
     const float edge = size.x - 2 * ::ImGui::GetStyle().WindowPadding.x;
     ::ImGui::PushTextWrapPos(edge > 1.0f ? edge : 1.0f);
     return true;

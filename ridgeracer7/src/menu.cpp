@@ -479,7 +479,10 @@ bool Menu::handle(const void* event) {
     }
     // (A pad plugged in or out while the menu is closed too: ImGui's backend makes its list of pads again only on those
     // events, so a pad turned on after the start couldn't move around the menu.)
-    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
+    // (A key held since before the menu or a question came up only repeats: ImGui would take that for a new press, and
+    // answer. It makes its own repeats of the keys it has seen pressed.)
+    const bool repeated = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
+    if (!repeated && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED)) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -876,6 +879,9 @@ void Menu::tick() {
             touch_.release();
             save_copies_read_ = false;  // (the game may have saved since)
             restore_note_.clear(), data_note_.clear();
+            // (Nothing is chosen until the first picture is made, so a button held since the game presses nothing.)
+            ImGui::SetWindowFocus(nullptr);
+            focus_next_ = true;
             ImGui::GetIO().ClearInputKeys();
         }
     }
@@ -1235,6 +1241,10 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowPos(at);
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
+    if (std::exchange(focus_next_, false)) {
+        ImGui::SetNextWindowFocus();
+        ImGui::SetNavCursorVisible(true);  // (the first press of a controller's A or Enter counts: a hidden highlight takes none)
+    }
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted("Ridge Racer 7 - settings (the game is paused)");
     // Close and Quit, top right on every page.

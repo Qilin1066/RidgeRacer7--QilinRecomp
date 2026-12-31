@@ -210,6 +210,7 @@ private:
 #endif
     bool touch_last_ = false;       // the player's last input was a finger's
     bool finger_menu_ = false;      // the menu was opened by one: laid out for fingers until it closes
+    bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool finger_sized_ = false;     // the style is
     uint64_t touch_try_until_ = 0;  // the controls shown over the menu while their settings change
     std::string note_;           // said under the table (what moved where)

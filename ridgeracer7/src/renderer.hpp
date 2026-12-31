@@ -171,6 +171,7 @@ struct DrawOwn {
     uint64_t constants_before = 0;
     uint32_t constants_runs = 0;
     std::array<uint32_t, 16> attribute_address{};  // each vertex attribute's first vertex's
+    uint32_t vertices_lowest = 0, vertices_highest = UINT32_MAX;  // the lowest and highest of those that have an array
     std::array<ConstantWords, 8> constants_changed{};
     // (To another thread's draw: the runs of the constants past constants_runs aren't copied.)
     void copy_from(const DrawOwn& d) {

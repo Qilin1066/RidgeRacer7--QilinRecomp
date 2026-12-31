@@ -16,6 +16,13 @@
 
 #include "qilin/rt/report.hpp"
 
+// Never part of what calls it: the draws' own code stays small (the bench's race took 2% longer with it in between).
+#ifdef _MSC_VER
+#define RR7_APART __declspec(noinline)
+#else
+#define RR7_APART __attribute__((noinline))
+#endif
+
 namespace rr7 {
 
 struct LeftOut {};  // thrown by leave_out, to whoever does the whole (a draw, a clear)
@@ -23,7 +30,7 @@ struct LeftOut {};  // thrown by leave_out, to whoever does the whole (a draw, a
 inline constexpr size_t kSaidOfAKind = 8;
 
 // Whether it was said (not said again: a line said before, or one of a kind said often enough).
-inline bool say_left_out(const char* format, std::va_list arguments) {
+RR7_APART inline bool say_left_out(const char* format, std::va_list arguments) {
     static std::mutex mutex;
     static std::map<std::string, std::set<std::string>> said;
     char text[1024];
@@ -38,7 +45,7 @@ inline bool say_left_out(const char* format, std::va_list arguments) {
 }
 
 // Left out by itself: the caller goes on without it.
-QILIN_PRINTF(1, 2) inline bool note_left_out(const char* format, ...) {
+QILIN_PRINTF(1, 2) RR7_APART inline bool note_left_out(const char* format, ...) {
     std::va_list arguments;
     va_start(arguments, format);
     const bool said = say_left_out(format, arguments);
@@ -47,7 +54,7 @@ QILIN_PRINTF(1, 2) inline bool note_left_out(const char* format, ...) {
 }
 
 // Left out with all it is part of.
-[[noreturn]] QILIN_PRINTF(1, 2) inline void leave_out(const char* format, ...) {
+[[noreturn]] QILIN_PRINTF(1, 2) RR7_APART inline void leave_out(const char* format, ...) {
     std::va_list arguments;
     va_start(arguments, format);
     say_left_out(format, arguments);

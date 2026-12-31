@@ -93,7 +93,12 @@ std::optional<uint32_t> logic_op(uint32_t gl);
 
 // What of a draw's state the RSX has no such thing for, or the renderer doesn't take (a surface's format, a blend factor or
 // equation, a stencil or logic operation, a face), by name: such a draw is left out before anything of it is done.
-std::optional<std::string> refused_state(const Draw& d);
+// (`taken`: the blending last looked at and taken, not looked at again while it stays: a race changes some state for most draws.)
+struct BlendTaken {
+    bool any = false;
+    uint32_t source = 0, destination = 0, equation = 0;
+};
+std::optional<std::string> refused_state(const Draw& d, BlendTaken& taken);
 
 // The window's place on the surface: the viewport as the translated vertex programs take it (rsx_spirv.hpp: clip_xy,
 // clip_z, for a Vulkan viewport covering the surface) and the scissor, in the surface's pixels, clipped to it. The RSX's

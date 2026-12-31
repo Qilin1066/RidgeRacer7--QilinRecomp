@@ -1976,9 +1976,26 @@ void check_textures(const TextureUnits& textures, uint32_t units) {
 // here it ended the game, or asked the computer for gigabytes.)
 void check_vertices(const Draw& d, uint32_t attributes) {
     constexpr uint64_t kMostBytes = uint64_t{512} << 20;  // (the most of a race's draws take is a few megabytes)
-    if (uint64_t{d.count} * 16 * static_cast<uint32_t>(std::popcount(attributes)) > kMostBytes)
+    if (d.count > kMostBytes / 256 && uint64_t{d.count} * 16 * static_cast<uint32_t>(std::popcount(attributes)) > kMostBytes)
         leave_out("a draw of %u vertices from %u", d.count, d.first);
     if (!d.count) return;
+    // (All at once first, as this runs for every draw: from the lowest array's start to past the highest's last vertex, each as
+    // far apart as the widest. Nearly every draw's are well inside.)
+    static struct {
+        uint64_t version = 0;  // (of the formats looked at last: DrawFormats)
+        uint32_t attributes = 0, stride = 0;
+        bool taken = false;
+    } formats;
+    if (!d.formats_version || formats.version != d.formats_version || formats.attributes != attributes) {
+        formats = {d.formats_version, attributes, 0, true};
+        for (uint32_t left = attributes; left; left &= left - 1) {
+            const uint32_t format = d.attribute_format[static_cast<size_t>(std::countr_zero(left))];
+            formats.taken &= decodable_attribute(format), formats.stride = std::max(formats.stride, (format >> 8) & 0xff);
+        }
+    }
+    if (formats.taken && d.vertices_lowest <= d.vertices_highest && (d.vertices_lowest >= kRsxLocal || d.vertices_highest < kRsxLocal) &&
+        rsx_has(d.vertices_lowest, d.vertices_highest - d.vertices_lowest + (uint64_t{d.first} + d.count) * formats.stride + 16))
+        return;
     for (; attributes; attributes &= attributes - 1) {
         const auto a = static_cast<size_t>(std::countr_zero(attributes));
         const uint32_t format = d.attribute_format[a], stride = (format >> 8) & 0xff;
@@ -5344,7 +5361,8 @@ static void draw_now(const Draw& d) {
     static const bool no_depth_range = std::getenv("RR7_NO_DEPTH_RANGE") != nullptr;
     if (!d.state_version || settled.version != d.state_version || settled.primitive != d.primitive) {
         settled.version = 0, settled.batch = UINT64_MAX;
-        if (const auto refused = refused_state(d)) leave_out("a draw with %s", refused->c_str());
+        static BlendTaken blend_taken;
+        if (const auto refused = refused_state(d, blend_taken)) leave_out("a draw with %s", refused->c_str());
         const auto found = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
         if (!found) leave_out("a draw of %s, which the renderer doesn't take yet", found.error().c_str());
         settled.raster = *found;

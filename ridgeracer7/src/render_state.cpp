@@ -437,7 +437,7 @@ std::optional<uint32_t> logic_op(uint32_t gl) {
     return gl - 0x1500;
 }
 
-std::optional<std::string> refused_state(const Draw& d) {
+std::optional<std::string> refused_state(const Draw& d, BlendTaken& taken) {
     const auto refuse = [](const char* what, uint32_t value) {
         char text[96];
         std::snprintf(text, sizeof text, "%s %#x", what, value);
@@ -445,13 +445,14 @@ std::optional<std::string> refused_state(const Draw& d) {
     };
     // (renderer.cpp's surface_format, renderer_pipelines.cpp's blend_factor, blend_equation_op and stencil_op take these.)
     if (d.color.format != 8 && d.color.format != 13) return refuse("a colour surface of format", d.color.format);
-    if (d.blend && d.color.format != 13) {
+    if (d.blend && d.color.format != 13 && !(taken.any && taken.source == d.blend_src && taken.destination == d.blend_dst && taken.equation == d.blend_equation)) {
         const auto factor = [](uint32_t f) { return f <= 1 || (f >= 0x300 && f <= 0x308) || (f >= 0x8001 && f <= 0x8004); };
         const auto equation = [](uint32_t e) { return (e >= 0x8006 && e <= 0x8008) || e == 0x800a || e == 0x800b || (e >= 0xf005 && e <= 0xf007); };
         for (const uint32_t f : {d.blend_src & 0xffff, d.blend_src >> 16, d.blend_dst & 0xffff, d.blend_dst >> 16})
             if (!factor(f)) return refuse("blend factor", f);
         for (const uint32_t e : {d.blend_equation & 0xffff, d.blend_equation >> 16})
             if (!equation(e)) return refuse("blend equation", e);
+        taken = {true, d.blend_src, d.blend_dst, d.blend_equation};
     }
     if (d.logic && !logic_op(d.logic_op)) return refuse("logic operation", d.logic_op);
     if (d.cull && (d.cull_face != 0x404 && d.cull_face != 0x405 && d.cull_face != 0x408)) return refuse("the culling of face", d.cull_face);

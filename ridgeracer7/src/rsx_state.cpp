@@ -58,7 +58,7 @@ ImageCopy image_copy(const RsxState& state, const GuestView& g, uint32_t place) 
 }
 
 uint32_t surface_rows(uint32_t location, uint32_t offset, uint32_t pitch, uint32_t height) {
-    if (location != 0 || !pitch || offset >= kRsxLocalSize) return height;
+    if (location != 0 || !pitch || offset >= kRsxLocalSize || uint64_t{pitch} * height <= kRsxLocalSize - offset) return height;  // (nearly always: no division)
     return std::min(height, (kRsxLocalSize - offset + pitch - 1) / pitch);
 }
 
@@ -296,14 +296,17 @@ void gather(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, boo
         d.index_source = {array + first * size, count, size, s.primitive, restart, restart ? state(0x1db0) : 0};
     }
     const uint32_t vertex_base = state(0x1738);
+    uint32_t lowest = UINT32_MAX, highest = 0;
     for (uint32_t a = 0; a < d.attribute_format.size(); ++a) {
         if ((d.attribute_format[a] >> 4) & 0xf) {
             const uint32_t offset = state(0x1680 + 4 * a);
             d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + vertex_base, "a vertex array");
+            lowest = std::min(lowest, d.attribute_address[a]), highest = std::max(highest, d.attribute_address[a]);
         } else {
             d.attribute_address[a] = 0;
         }
     }
+    d.vertices_lowest = lowest, d.vertices_highest = highest;
     // The vertex program: from its start to the instruction marked last, as big-endian bytes (made again only when the
     // start or the programs' memory has changed since the last draw).
     {

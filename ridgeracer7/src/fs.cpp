@@ -56,6 +56,7 @@
 #include <unistd.h>
 #endif
 
+#include "disturb.hpp"
 #include "file_time.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
@@ -669,6 +670,7 @@ void cellFsOpen(Cpu& c) {
         return;
     }
     const ScopedBlocking blocking;
+    disturb::at(disturb::Place::open);
     // A file only read from is opened at once, and what else the name may be is looked at after: nearly every open the game
     // makes, and the look before each cost as much as the open.
     const bool only_reads = !writing && !(flags & (kCreate | kExclusive)) && !where.requires_directory;
@@ -765,6 +767,7 @@ void cellFsRead(Cpu& c) {
     const uint64_t bytes = c.r[5];
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host reads: before the lock, so taken back after it)
+    const disturb::After disturbed(disturb::Place::read);
     // Keep the handle alive through the read, as write and seek do (the descriptor's own lock: a close waits for it).
     TimedMutex* const own = file_lock(c.r[3]);
     if (!own) { c.r[3] = kEbadf; return; }
@@ -800,6 +803,7 @@ void cellFsRead(Cpu& c) {
         const int64_t direct = h->direct ? read_direct(*h, staging, wanted) : 0;
         const int direct_error = direct < 0 ? errno : 0;
         const size_t read = h->direct ? static_cast<size_t>(std::max<int64_t>(direct, 0)) : std::fread(staging, 1, wanted, file);
+        if (h->read_only) disturb::disk_read(disk_from, read, got || follows);
         const auto disk_to = std::chrono::steady_clock::now();
         g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
         if (direct_error || (!h->direct && std::ferror(file))) {

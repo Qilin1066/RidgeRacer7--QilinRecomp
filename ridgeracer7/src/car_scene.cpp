@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "disturb.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -123,8 +124,10 @@ void car_scene_create(uint8_t* m, uint64_t scene) {
 }
 
 void car_viewer_create(uint8_t* m, uint64_t scene) {
-    if (off()) return;
     uint8_t* const at = m + static_cast<uint32_t>(scene);
+    if (disturb::g_on)
+        qilin::rt::log("(cars) a viewer puts its car in: %d frames until the last one is destroyed, which has %d parts; %zu aside", load(at), parts(at), car_scenes_aside());
+    if (off()) return;
     if (load(at) > 0 || parts(at) <= 0) return;
     store(at, kCountdown);
     set_aside(m, at, false);

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "computer.hpp"
+#include "disturb.hpp"
 #include "gcm.hpp"
 #include "graphics_care.hpp"
 #include "guest_thread.hpp"
@@ -894,6 +895,7 @@ int main(int argc, char** argv) {
     // where the renderer's time went.
     const char* seconds = std::getenv("RR7_SECONDS");
     const uint64_t duration = number_asked("RR7_SECONDS", 0);
+    rr7::disturb::check();
     const auto run_started = std::chrono::steady_clock::now();
     // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
     std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
@@ -1287,6 +1289,7 @@ int main(int argc, char** argv) {
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
+            rr7::disturb::report();
             rr7::rsx_report();
             rr7::fs_report();
             qilin::rt::log_write_report();

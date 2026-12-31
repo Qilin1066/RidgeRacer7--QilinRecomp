@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "audio_blocks.hpp"
+#include "disturb.hpp"
 #include "events.hpp"
 #include "kernel.hpp"
 #include "pause.hpp"
@@ -248,6 +249,7 @@ void mixer() {
             next_report = resumed + 1'000'000'000;
             continue;
         }
+        disturb::at(disturb::Place::sound);
         const int64_t woke_at = now_ns();
         TakenBlock taken;
         const auto step = [&] {

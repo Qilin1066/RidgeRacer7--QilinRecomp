@@ -10,11 +10,25 @@ final class DiscNeeds {
         "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF" };
 
     interface Folder {
-        // Whether the folder has a file (or a folder) of this name, with something in it; names as they are on a PS3.
+        // Whether the folder has a file (or a folder) of this name, in any letters; names as they are on a PS3.
         boolean has(String path) throws java.io.IOException;
     }
 
     private DiscNeeds() {}
+
+    // Whether what a folder's app lists is this file or folder, in any letters. (Not by its size: 0 is also what an app that
+    // doesn't know it says, and a whole folder was refused for it. The copy finds an empty file.)
+    static boolean is(String listed, String name) { return listed.equalsIgnoreCase(name); }
+
+    // The name a copy gives an entry of `place` ("" or "PS3_GAME/"): the PS3's own letters for the files above and the folders
+    // they are in, which are looked for by them, whatever a PC or another app made of them.
+    static String name(String place, String listed) {
+        String path = place + listed;
+        for (String file : FILES)
+            if (file.regionMatches(true, 0, path, 0, path.length()) && (file.length() == path.length() || file.charAt(path.length()) == '/'))
+                return file.substring(place.length(), path.length());
+        return listed;
+    }
 
     // Null if the folder has all of it, else what to tell the player. image: a disc image lies in the folder.
     static String problem(Folder folder, boolean image) throws java.io.IOException {

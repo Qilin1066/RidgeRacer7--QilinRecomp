@@ -53,6 +53,11 @@ final class LauncherRulesTest {
             "only what is missing is named: " + lacks);
         check(DiscNeeds.problem(path -> false, true).startsWith("A disc image (.iso)") && DiscNeeds.problem(path -> false, false).startsWith("This folder has no PS3_GAME"),
             "a disc image, and another folder");
+        check(DiscNeeds.is("ps3_game", "PS3_GAME") && !DiscNeeds.is("PS3_GAME2", "PS3_GAME"), "a folder in small letters is the same folder");
+        check(DiscNeeds.name("", "ps3_game").equals("PS3_GAME") && DiscNeeds.name("PS3_GAME/USRDIR/", "eboot.ELF").equals("EBOOT.elf")
+            && DiscNeeds.name("dev_flash/data/font/", "sce-ps3-nr-r-jpn.ttf").equals("SCE-PS3-NR-R-JPN.TTF"), "copied under the names looked for");
+        check(DiscNeeds.name("", "Ps3").equals("Ps3") && DiscNeeds.name("PS3_GAME/USRDIR/", "RR7.dat").equals("RR7.dat")
+            && DiscNeeds.name("other/", "eboot.elf").equals("eboot.elf"), "all else as it is");
         check(!ObjectCache.key(List.of("ab", "c")).equals(ObjectCache.key(List.of("a", "bc"))), "two lists, two keys");
         Path folder = Path.of(args[0]);
         Files.createDirectories(folder);

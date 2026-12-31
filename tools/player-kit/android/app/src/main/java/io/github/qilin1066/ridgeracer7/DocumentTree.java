@@ -111,9 +111,8 @@ final class DocumentTree {
         int slash = path.indexOf('/');
         String name = slash < 0 ? path : path.substring(0, slash);
         for (Entry entry : children(resolver, tree, folder)) {
-            if (!entry.name.equals(name)) continue;
-            if (slash >= 0) return entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1));
-            return entry.folder || entry.size != 0;
+            if (!DiscNeeds.is(entry.name, name)) continue;
+            if (slash < 0 || (entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1)))) return true;
         }
         return false;
     }
@@ -155,15 +154,16 @@ final class DocumentTree {
             List<Entry> entries = children(resolver, tree, at.id);
             Set<String> names = new HashSet<>();
             for (Entry entry : entries)
-                if (!names.add(entry.name)) throw new IOException("The chosen folder contains two entries named " + entry.name + ".");
+                if (!names.add(DiscNeeds.name(at.place, entry.name))) throw new IOException("The chosen folder contains two entries named " + entry.name + ".");
             // What an earlier copy brought and the folder no longer has.
             try (DirectoryStream<Path> before = Files.newDirectoryStream(at.path)) {
                 for (Path one : before) if (!names.contains(one.getFileName().toString())) DiscImport.remove(one);
             }
             for (Entry entry : entries) {
                 stopIfAsked();
-                Path target = at.path.resolve(entry.name);
-                String place = at.place + entry.name;
+                String name = DiscNeeds.name(at.place, entry.name);
+                Path target = at.path.resolve(name);
+                String place = at.place + name;
                 if (entry.folder) {
                     Files.createDirectories(target);
                     pending.push(new Folder(entry.id, target, place + "/"));

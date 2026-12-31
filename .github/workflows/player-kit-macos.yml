@@ -56,7 +56,7 @@ jobs:
   # Xcode project (unsigned), and the Simulator's run there in its self test.
   ios-kit:
     timeout-minutes: 90
-    runs-on: macos-15   # Apple silicon, Xcode with the iOS SDK and Simulator
+    runs-on: macos-26   # Apple silicon, Xcode with the iOS SDK and Simulator (macos-15's queue is so long that GitHub gave jobs up)
     steps:
       - uses: actions/checkout@v5
         with:
@@ -94,7 +94,7 @@ jobs:
   package:
     timeout-minutes: 90
     needs: ios-kit
-    runs-on: macos-15   # Apple silicon
+    runs-on: macos-26   # Apple silicon
     steps:
       - uses: actions/checkout@v5
         with:

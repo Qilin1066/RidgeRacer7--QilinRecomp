@@ -11,6 +11,7 @@
 // asks how much there is (system call 352), so it matters, and is to be
 // confirmed against RPCS3.*
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -20,6 +21,7 @@
 
 #include "gcm.hpp"
 #include "kernel.hpp"
+#include "kernel_sched.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "stop_state.hpp"
@@ -47,13 +49,27 @@ std::map<uint32_t, Container> g_containers;
 uint32_t g_next_container = 0x3F000001u;
 
 // The computer refused the memory: a moment may free some (another program's end, a page file that grows), and the game, told
-// there is none, ends itself. So it is asked again for two seconds. (A stop's report says it was this: stop_state.hpp.)
-bool commit_patiently(uint32_t at, uint32_t bytes) {
-    if (try_commit(at, bytes)) return true;
-    for (int i = 0; i < 40; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (try_commit(at, bytes)) return true;
+// there is none, ends itself. So it is asked again for two seconds, or once more where it was refused so within the last ten: a
+// game that goes on asking doesn't stand still for each. (A stop's report says it was this: stop_state.hpp.) The core token is
+// given up meanwhile and no lock is held (`lock` is let go of, and taken again once the token is back): the game's other threads, and
+// the RSX's asking what is given out, go on.
+bool commit_again(uint32_t at, uint32_t bytes, std::unique_lock<std::mutex>& lock) {
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<Clock::rep> refused{0};  // (when, 0: never)
+    const Clock::rep last = refused.load(std::memory_order_relaxed);
+    const bool lately = last && Clock::now() - Clock::time_point(Clock::duration(last)) < std::chrono::seconds(10);
+    lock.unlock();
+    bool given = false;
+    {
+        const ScopedBlocking blocking;
+        for (int i = 0; i < (lately ? 1 : 40) && !given; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            given = try_commit(at, bytes);
+        }
     }
+    lock.lock();
+    if (given) return true;
+    refused.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     stop_state::computer_refused.store(true, std::memory_order_relaxed);
     return false;
 }
@@ -95,7 +111,7 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         c.r[3] = kEfault;
         return;
     }
-    const std::lock_guard lock(g_mutex);
+    std::unique_lock lock(g_mutex);
     uint32_t* used = &g_used;
     uint32_t total = kUserMemory;
     if (from_container) {
@@ -128,8 +144,11 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
     const auto bytes = static_cast<uint32_t>(size);
     try {
         auto block = g_blocks.emplace(at, Block{bytes, from_container ? cid : 0}).first;
-        if (!commit_patiently(at, bytes)) {
+        // (Counted before the wait: a container with something of it given out isn't destroyed, so `used` stays.)
+        *used += bytes;
+        if (!try_commit(at, bytes) && !commit_again(at, bytes, lock)) {
             g_blocks.erase(block);
+            *used -= bytes;
             refuse_memory("a request the computer has no memory for (close other programs, or let the system manage the size of its page file)", size, total, *used);
             c.r[3] = kEnomem;
             return;
@@ -144,7 +163,6 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         const RendererGuestWrite write(at, bytes);
         std::memset(guest_memory() + at, 0, bytes);  // (a block given again was used before)
     }
-    *used += bytes;
     stop_state::memory_now(g_used, kUserMemory);
     const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, at);

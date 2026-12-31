@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "computer.hpp"
 #include "gcm.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/memory.hpp"
@@ -20,7 +22,8 @@
 
 namespace {
 qilin::rt::AddressSpace memory;
-bool refuse_commit = false;
+std::atomic<bool> refuse_commit{false};
+std::atomic<int> commits_asked{0};
 uint32_t zeroed_under_guard = 0;
 
 void check(bool condition, const char* message) {
@@ -56,7 +59,10 @@ const RsxSetup& rsx_setup() {
 }
 uint32_t current_thread() { return 1; }
 uint8_t* guest_memory() { return memory.base(); }
-bool try_commit(uint32_t address, uint32_t size) { return !refuse_commit && memory.commit(address, size); }
+bool try_commit(uint32_t address, uint32_t size) {
+    ++commits_asked;
+    return !refuse_commit && memory.commit(address, size);
+}
 void store32(uint32_t address, uint32_t value) {
     for (uint32_t i = 0; i < 4; ++i) guest_memory()[address + i] = static_cast<uint8_t>(value >> (24 - i * 8));
 }
@@ -116,14 +122,31 @@ int main() {
         }
         check(!memory.populate(at, 0), "populate of nothing");
     }
+    check(rr7::program_memory() > mib, "the system says what memory the program has");
     check(call(352, {out}) == 0, "memory info");
     const uint32_t total = rr7::load32(out);
     check(total && rr7::load32(out + 4) == total, "initial budget");
     check(call(348, {mib, 0x400, 0}) == rr7::kEfault && call(352, {UINT32_MAX}) == rr7::kEfault &&
           call(341, {UINT32_MAX, mib}) == rr7::kEfault, "invalid memory outputs");
-    refuse_commit = true;
-    check(call(348, {page, 0x200, out}) == rr7::kEnomem && rr7::heap_room(heap) == 0, "host commit failure rolls back");
+    // The computer refuses it: it is asked again for a while, with neither the core nor the lock held, so that the game's other
+    // threads and the RSX's (heap_room) go on.
+    rr7::configure_scheduler(1, false);
+    commits_asked = 0, refuse_commit = true;
+    std::atomic<uint64_t> refused{0};
+    std::thread asking([&] {
+        rr7::bind_sched_thread(rr7::new_sched_thread(3, 1000));
+        rr7::take_core();
+        refused = call(348, {page, 0x200, out});
+        rr7::end_sched_thread();
+    });
+    while (!commits_asked) std::this_thread::yield();
+    while (!rr7::free_core_tokens() && !refused) std::this_thread::yield();
+    check(rr7::heap_room(heap) == page && !refused, "the core and the lock are let go of while the computer is asked again");
+    asking.join();
+    check(refused == rr7::kEnomem && rr7::heap_room(heap) == 0, "host commit failure rolls back");
     check(call(352, {out}) == 0 && rr7::load32(out + 4) == total, "commit failure keeps budget");
+    const auto again = std::chrono::steady_clock::now();
+    check(call(348, {page, 0x200, out}) == rr7::kEnomem && std::chrono::steady_clock::now() - again < 1s, "refused again at once, it isn't waited for as long");
     refuse_commit = false;
     check(call(324, {out, mib + 20}) == 0, "create via alternate known syscall");
     const uint32_t container = rr7::load32(out);

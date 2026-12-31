@@ -31,6 +31,7 @@ int main() {
                             .dump = [&](const std::string& file) { said.push_back("dump " + file); },
                             .say = [&](const std::string& text) { said.push_back(text); },
                             .speed = [&](int times) { return (times == 3 || times == -2) && (said.push_back("speed"), true); },
+                            .set = [&](const std::string& setting) { said.push_back("set " + setting); },
                             .end = [&] { ended = true; }},
                            {"cross", "start", "left"});
     check(driver.step(1).empty(), "nothing asked for, nothing held");
@@ -72,5 +73,8 @@ int main() {
     check(pictures == std::vector<uint64_t>{46, 56, 66}, "a picture every ten flips");
     check(said.size() > 2 && said[said.size() - 3] == "speed" && said[said.size() - 2] == "not a command: speed 9", "the speed, or none");
     check(said.back() == "not a command: walk" && ended, "a wrong line is said, the rest goes on");
+    driver.add("drop\nset fsr3=quality\nset fsr3\n");
+    driver.step(80);
+    check(said.size() > 1 && said[said.size() - 2] == "set fsr3=quality" && said.back() == "not a command: set fsr3", "a setting, with its value");
     return 0;
 }

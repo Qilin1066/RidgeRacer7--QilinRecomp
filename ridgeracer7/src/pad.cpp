@@ -2,7 +2,8 @@
 //
 // The player's controller (the window's gamepad, or the keyboard: main.cpp
 // reads them) is the console's first controller, a DualShock 3 (Sony's
-// vendor and product ids: *a stated choice*). Every other port has none.
+// vendor and product ids: *a stated choice*). Every other port has none,
+// but for the second in a test run that plays for two (set_second_pad).
 //
 // The data's layout is the SDK's, and agrees with the game's own reading of
 // it: a length in halfwords (8 for the buttons and sticks, 20 with the
@@ -36,14 +37,18 @@ std::mutex g_mutex;
 uint32_t g_max_connect = 0;
 std::array<uint32_t, kPorts> g_settings;
 bool g_changed_assignment = false;
-bool g_report_again = false;
-PadState g_state;
 bool g_hidden = false;  // the player's controls are a steering wheel's (usbd.cpp): no controller is listed
-// The buttons pressed since the game last read them (g_mutex): a press and release between two of its reads (the
-// window's loop runs two to four times a read at 120 to 240 Hz) is reported once, where it was never seen.
-uint16_t g_tapped1 = 0, g_tapped2 = 0;
-std::array<uint16_t, 24> g_last_report;
-uint64_t g_last_sensor_time = 0;
+uint32_t g_pads = 1;    // the controllers there are: two in a test run that plays for two
+struct Pad {
+    bool report_again = false;
+    PadState state;
+    // The buttons pressed since the game last read them (g_mutex): a press and release between two of its reads (the
+    // window's loop runs two to four times a read at 120 to 240 Hz) is reported once, where it was never seen.
+    uint16_t tapped1 = 0, tapped2 = 0;
+    std::array<uint16_t, 24> last_report{};
+    uint64_t last_sensor_time = 0;
+};
+std::array<Pad, 2> g_pad;
 
 bool output_span(uint32_t address, uint32_t size) {
     return address != 0 && uint64_t{address} + size <= (uint64_t{1} << 32);
@@ -64,7 +69,7 @@ void cellPadInit(Cpu& c) {
     g_max_connect = max_connect;
     g_settings.fill(0);
     g_changed_assignment = true;
-    g_report_again = true;
+    for (Pad& pad : g_pad) pad.report_again = true;
     c.r[3] = kOk;
 }
 
@@ -79,7 +84,7 @@ void cellPadEnd(Cpu& c) {
     c.r[3] = kOk;
 }
 
-// cellPadGetInfo(CellPadInfo* info): how many may connect, how many are (one), the system's flags, then tables of vendor
+// cellPadGetInfo(CellPadInfo* info): how many may connect, how many are, the system's flags, then tables of vendor
 // ids, product ids and statuses (1: connected) for 127 ports.
 void cellPadGetInfo(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[3]);
@@ -99,11 +104,14 @@ void cellPadGetInfo(Cpu& c) {
     g_changed_assignment = false;
     c.r[3] = kOk;
     if (g_hidden) return;
-    store32(info + 4, 1);
+    store32(info + 4, g_pads);
     const uint32_t vendors = info + 12, products = vendors + 2 * kMostPads, statuses = products + 2 * kMostPads;
-    guest_memory()[vendors] = kVendorSony >> 8, guest_memory()[vendors + 1] = kVendorSony & 0xff;
-    guest_memory()[products] = kProductDualShock3 >> 8, guest_memory()[products + 1] = kProductDualShock3 & 0xff;
-    guest_memory()[statuses] = 1;
+    for (uint32_t port = 0; port < g_pads; ++port) {
+        uint8_t *const vendor = guest_memory() + vendors + 2 * port, *const product = guest_memory() + products + 2 * port;
+        vendor[0] = kVendorSony >> 8, vendor[1] = kVendorSony & 0xff;
+        product[0] = kProductDualShock3 >> 8, product[1] = kProductDualShock3 & 0xff;
+        guest_memory()[statuses + port] = 1;
+    }
 }
 
 void cellPadGetInfo2(Cpu& c) {
@@ -119,15 +127,16 @@ void cellPadGetInfo2(Cpu& c) {
     std::memset(guest_memory() + info, 0, size);
     const uint32_t ports = std::min(kPorts, g_max_connect);
     store32(info, ports);
-    store32(info + 4, g_hidden ? 0 : 1);
-    store32(info + 12, (g_changed_assignment ? 2u : 0u) | (g_hidden ? 0u : 1u));
+    const uint32_t pads = g_hidden ? 0 : std::min(g_pads, ports);
+    store32(info + 4, pads);
+    for (uint32_t port = 0; port < std::max(pads, 1u); ++port) store32(info + 12 + 4 * port, (g_changed_assignment ? 2u : 0u) | (port < pads ? 1u : 0u));
     for (uint32_t port = 0; port < ports; ++port) store32(info + 12 + stride + 4 * port, g_settings[port]);
-    store32(info + 12 + 2 * stride, kCapability);
+    for (uint32_t port = 0; port < std::max(pads, 1u); ++port) store32(info + 12 + 2 * stride + 4 * port, kCapability);
     g_changed_assignment = false;
     c.r[3] = kOk;
 }
 
-// Whether a port is the connected one; otherwise its error.
+// Whether a port is a connected one; otherwise its error.
 bool valid_port(Cpu& c, uint32_t port, bool arguments_valid = true) {
     if (!g_max_connect) {
         c.r[3] = kUninitialised;
@@ -142,7 +151,7 @@ bool valid_port(Cpu& c, uint32_t port, bool arguments_valid = true) {
 
 bool connected(Cpu& c, uint32_t port, bool arguments_valid = true) {
     if (!valid_port(c, port, arguments_valid)) return false;
-    if (port != 0 || g_hidden) {
+    if (port >= g_pads || g_hidden) {
         c.r[3] = kNoDevice;
         return false;
     }
@@ -160,20 +169,21 @@ void cellPadGetCapabilityInfo(Cpu& c) {
     c.r[3] = kOk;
 }
 
-void pad_report(uint32_t data) {
-    const uint32_t settings = g_settings[0];
+void pad_report(uint32_t port, uint32_t data) {
+    Pad& pad = g_pad[port];
+    const uint32_t settings = g_settings[port];
     const bool sensor = (settings & kSensor) != 0;
     const uint32_t length = sensor ? 24 : (settings & kPress) ? 20 : 8;
     std::array<uint16_t, 24> button{};
     button[1] = static_cast<uint16_t>(0x70u | (length / 2));
-    button[2] = static_cast<uint16_t>(g_state.digital1 | g_tapped1);
-    button[3] = static_cast<uint16_t>(g_state.digital2 | g_tapped2);
-    g_tapped1 = g_tapped2 = 0;
-    button[4] = g_state.right_x;
-    button[5] = g_state.right_y;
-    button[6] = g_state.left_x;
-    button[7] = g_state.left_y;
-    if (settings & kPress) std::ranges::copy(g_state.pressure, button.begin() + 8);
+    button[2] = static_cast<uint16_t>(pad.state.digital1 | pad.tapped1);
+    button[3] = static_cast<uint16_t>(pad.state.digital2 | pad.tapped2);
+    pad.tapped1 = pad.tapped2 = 0;
+    button[4] = pad.state.right_x;
+    button[5] = pad.state.right_y;
+    button[6] = pad.state.left_x;
+    button[7] = pad.state.left_y;
+    if (settings & kPress) std::ranges::copy(pad.state.pressure, button.begin() + 8);
     if (sensor) {
         button[20] = 512;
         button[21] = 399;
@@ -181,14 +191,14 @@ void pad_report(uint32_t data) {
         button[23] = 512;
     }
     const uint64_t now = sensor ? system_time() : 0;
-    if (!g_report_again && button == g_last_report && (!sensor || now - g_last_sensor_time < 10000)) {
+    if (!pad.report_again && button == pad.last_report && (!sensor || now - pad.last_sensor_time < 10000)) {
         const RendererGuestWrite write(data, 4);
         store32(data, 0);
         return;
     }
-    g_report_again = false;
-    g_last_report = button;
-    g_last_sensor_time = now;
+    pad.report_again = false;
+    pad.last_report = button;
+    pad.last_sensor_time = now;
     const uint32_t fields = sensor ? 24 : 20;
     const RendererGuestWrite write(data, 4 + 2 * fields);
     store32(data, length);
@@ -204,7 +214,7 @@ void cellPadGetData(Cpu& c) {
     const uint32_t port = static_cast<uint32_t>(c.r[3]), data = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
     if (!connected(c, port, output_span(data, kPadDataSize))) return;
-    pad_report(data);
+    pad_report(port, data);
     c.r[3] = kOk;
 }
 
@@ -212,7 +222,7 @@ void cellPadGetDataExtra(Cpu& c) {
     const uint32_t port = static_cast<uint32_t>(c.r[3]), device = static_cast<uint32_t>(c.r[4]), data = static_cast<uint32_t>(c.r[5]);
     const std::lock_guard lock(g_mutex);
     if (!connected(c, port, output_span(data, kPadDataSize) && (!device || output_span(device, 4)))) return;
-    pad_report(data);
+    pad_report(port, data);
     if (device) {
         const RendererGuestWrite write(device, 4);
         store32(device, 0);
@@ -226,14 +236,15 @@ void cellPadGetDataExtra(Cpu& c) {
 // The next successful read reports the current state after a clear.
 void cellPadClearBuf(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!connected(c, static_cast<uint32_t>(c.r[3]))) return;
-    g_report_again = true;
-    g_tapped1 = g_tapped2 = 0;  // (the presses held for the next read go with the buffer)
+    const auto port = static_cast<uint32_t>(c.r[3]);
+    if (!connected(c, port)) return;
+    g_pad[port].report_again = true;
+    g_pad[port].tapped1 = g_pad[port].tapped2 = 0;  // (the presses held for the next read go with the buffer)
     c.r[3] = kOk;
 }
 
 void set_port_setting(uint32_t port, uint32_t mode) {
-    if (port == 0 && g_settings[0] != mode) g_report_again = true;
+    if (port < g_pads && g_settings[port] != mode) g_pad[port].report_again = true;
     g_settings[port] = mode;
 }
 
@@ -249,8 +260,8 @@ void set_mode(Cpu& c, uint32_t flag) {
     const auto port = static_cast<uint32_t>(c.r[3]), mode = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
     if (!valid_port(c, port, mode <= 1)) return;
-    if (port == 0) set_port_setting(port, mode ? g_settings[port] | flag : g_settings[port] & ~flag);
-    c.r[3] = port > 0 && port < kPorts ? kUnsupportedGamepad : kOk;
+    if (port < g_pads) set_port_setting(port, mode ? g_settings[port] | flag : g_settings[port] & ~flag);
+    c.r[3] = port >= g_pads && port < kPorts ? kUnsupportedGamepad : kOk;
 }
 
 // cellPadSetPressMode(port, mode), cellPadSetSensorMode(port, mode): the buttons' pressures, the motion sensors, on or off.
@@ -284,20 +295,34 @@ constexpr NativeImport kImports[] = {
 
 }  // namespace
 
+namespace {
+void set_state(Pad& pad, const PadState& state) {
+    pad.tapped1 = static_cast<uint16_t>(pad.tapped1 | (state.digital1 & ~pad.state.digital1));
+    pad.tapped2 = static_cast<uint16_t>(pad.tapped2 | (state.digital2 & ~pad.state.digital2));
+    pad.state = state;
+}
+}  // namespace
+
 void set_pad_state(const PadState& state) {
     const std::lock_guard lock(g_mutex);
-    g_tapped1 = static_cast<uint16_t>(g_tapped1 | (state.digital1 & ~g_state.digital1));
-    g_tapped2 = static_cast<uint16_t>(g_tapped2 | (state.digital2 & ~g_state.digital2));
-    g_state = state;
+    set_state(g_pad[0], state);
+}
+
+void set_second_pad(const PadState& state) {
+    const std::lock_guard lock(g_mutex);
+    if (g_pads < 2) g_pads = 2, g_changed_assignment = true, g_pad[1].report_again = true;
+    set_state(g_pad[1], state);
 }
 
 void hide_pad(bool hidden) {
     const std::lock_guard lock(g_mutex);
     if (g_hidden == hidden) return;
     g_hidden = hidden;
-    g_tapped1 = g_tapped2 = 0;  // (what was pressed on the wheel meanwhile isn't pressed again, all at once, as it goes)
     g_changed_assignment = true;
-    g_report_again = true;
+    for (Pad& pad : g_pad) {
+        pad.tapped1 = pad.tapped2 = 0;  // (what was pressed on the wheel meanwhile isn't pressed again, all at once, as it goes)
+        pad.report_again = true;
+    }
 }
 
 std::span<const NativeImport> pad_imports() { return kImports; }

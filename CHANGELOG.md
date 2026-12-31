@@ -32,6 +32,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A render resolution too large for the graphics card gives the largest that fits, not 1x.
 - At a larger render resolution or in widescreen the game no longer asks the graphics driver for something Vulkan doesn't allow (a view of a picture that is only copied).
 - After the graphics driver has stopped, the game goes on more carefully each time, and starts that way with a card and driver that stopped twice in a short while. After half an hour of play without a stop the next start is a step less careful, and a button in the display settings goes back at once. The log says what the graphics card was drawing, and what the driver reports of its fault (#42 stays open).
+- After the graphics driver has stopped three times in a short while, the game tries once more, drawn as carefully as it can be, before it ends (#42 stays open).
+- A drawing program of the game's that is given wrong numbers can no longer keep the graphics card busy without end, which made the driver stop.
+- Graphics memory running short while the game prepares its drawing ahead no longer ends it.
+- A window that moves to a screen another graphics card drives, or whose driver is being updated, is drawn again. The game could end there.
+- The display settings say it for as long as the graphics card can't give the render resolution or the wide picture you chose; it was said only at the start (#53).
 - On Android the game no longer stands still for as long as another window (a performance panel, a chat bubble, split screen) keeps the focus: a touch on the picture and it goes on. A line on the screen, in the menu's language, says why it is paused.
 - On Android the game no longer ends when the system refuses its picture's surface once on the way back from another app.
 - On Android the picture comes back after a quick switch to another app and back.

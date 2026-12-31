@@ -42,6 +42,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -237,6 +238,7 @@ std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g
 uint64_t g_pipelines_made = 0;
 uint32_t g_pipeline_cache_loads = 0;
 bool g_scaled = false;  // --scaled: 2x and widescreen on a GPU that blits to no depth format (AMD's drivers)
+std::set<VkImage> g_copied_images;  // made for copies alone
 uint32_t g_marks = 0;   // numbers the renderer had the GPU write (vkCmdFillBuffer)
 
 // What the command buffer has bound and set, for the digest at each draw.
@@ -507,11 +509,13 @@ void stub_vulkan() {
     };
     vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
         *out = fake_handle<VkImage>();
+        if (!(info->usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) g_copied_images.insert(*out);
         if (g_float_textures) g_image_formats[*out] = info->format;
         if (g_float_textures && info->format == VK_FORMAT_R32_SFLOAT && info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ++g_float_images;
         return VK_SUCCESS;
     };
     vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
+        if (g_copied_images.contains(info->image)) qilin::rt::fatal("a view of an image that is only copied to and from");
         if (g_float_textures && info->format == VK_FORMAT_R32_SFLOAT && info->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
             const auto& c = info->components;
             if (c.g != VK_COMPONENT_SWIZZLE_R || c.b != VK_COMPONENT_SWIZZLE_R)

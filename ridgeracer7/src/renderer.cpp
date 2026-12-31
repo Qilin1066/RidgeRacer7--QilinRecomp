@@ -3056,6 +3056,8 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
         r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     else
         r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    // (One only copied to and from, SurfaceEntry::native, has no view: Vulkan allows none.)
+    if (!(usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) return im;
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = format;
     vci.subresourceRange = {host::is_depth(format) ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 1, 0, cube ? 6u : 1u};

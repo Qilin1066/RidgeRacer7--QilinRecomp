@@ -18,9 +18,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Render resolution and widescreen work on graphics cards that can't copy depth pictures to another size (a Radeon RX 9070 XT was reported): the game stayed at 1x and 16:9 there (#53).
 - Widescreen and the draw distance look for the cameras' values in the disc's own program, so they no longer depend on the disc being the USA's, Japan's or Asia's (#53).
 - A render resolution too large for the graphics card gives the largest that fits, not 1x.
+- At a larger render resolution or in widescreen the game no longer asks the graphics driver for something Vulkan doesn't allow (a view of a picture that is only copied).
 - After the graphics driver has stopped, the game goes on more carefully each time, and starts that way with a card and driver that stopped twice. The log says what the graphics card was drawing, and what the driver reports of its fault (#42 stays open).
-- On Android the game no longer stands still for as long as another window (a performance panel, a chat bubble, split screen) keeps the focus: touch the picture or press a button and it goes on. A line on the screen says why it is paused.
+- On Android the game no longer stands still for as long as another window (a performance panel, a chat bubble, split screen) keeps the focus: a touch on the picture and it goes on. A line on the screen, in the menu's language, says why it is paused.
 - On Android the game no longer ends when the system refuses its picture's surface once on the way back from another app.
+- On Android the picture comes back after a quick switch to another app and back.
 - On a phone or tablet that runs out of memory, the game gives back textures it hasn't used for a while.
 - An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since. One whose putting back was cut off halfway is finished at the next start.
 - The button that closes the menu no longer counts in the game as well.

@@ -519,6 +519,7 @@ private:
         if (!branches) {
             for (const VpInsn& in : insns_) instruction(in);
         } else if (blocks_nest()) {
+            if (!loops_.empty()) count_steps();
             region(0, insns_.size(), {}, false);
         } else {
             as_switch();
@@ -531,6 +532,21 @@ private:
     static bool always_branches(const VpInsn& in) { return may_branch(in) && in.cond == 7; }
     // The condition of a branch, once its instruction has run: a bool.
     uint32_t taken(const VpInsn& in) { return test(in.cond, in.cond_swizzle, 8, cc_[in.cond_reg1 ? 1 : 0]).holds[0]; }
+
+    // A loop ends by the program's own test, which turns on numbers the game sends (a bone's index, a constant). The RSX stops
+    // a vertex program after so many instructions, whatever its test says. Vulkan promises no such end: one vertex with a
+    // number that is none there held the GPU until the driver reset it, and the device was lost. So each turn is counted.
+    static constexpr int32_t kMostSteps = 65535;
+    void count_steps() {
+        steps_ = m.local(i32);
+        m.emit(OpStore, {steps_, m.constant_int(0)});
+    }
+    // At a loop's turn, `length` instructions after the last: whether the program may run on (a bool).
+    uint32_t steps_left(size_t length) {
+        const uint32_t steps = m.op(OpIAdd, i32, {m.op(OpLoad, i32, {steps_}), m.constant_int(static_cast<int32_t>(length))});
+        m.emit(OpStore, {steps_, steps});
+        return m.op(OpSLessThan, b, {steps, m.constant_int(kMostSteps)});
+    }
 
     // A program whose branches are ifs and loops, one in another (as a compiler makes them), is written as those: a branch
     // forward skips what lies between, one back closes a loop, one to just past the loop it is in leaves it.
@@ -573,8 +589,8 @@ private:
                     flush();
                     m.emit(OpBranch, {again});
                     m.label(again);
-                    if (repeats) m.emit(OpBranchConditional, {repeats, header, inner.exit});
-                    else m.emit(OpBranch, {header});
+                    const uint32_t may = steps_left(back + 1 - i);
+                    m.emit(OpBranchConditional, {repeats ? m.op(OpLogicalAnd, b, {repeats, may}) : may, header, inner.exit});
                     m.label(inner.exit);
                     m.set_memo(before);
                     forget();
@@ -628,6 +644,7 @@ private:
         flush();
         m.emit(OpStore, {pc, m.constant_int(0)});
         m.emit(OpStore, {done, m.constant_bool(false)});
+        count_steps();
         const Module::Memo before = m.memo();
         const uint32_t header = m.id(), body = m.id(), select_merge = m.id(), continue_block = m.id(), merge = m.id();
         m.emit(OpBranch, {header});
@@ -665,8 +682,8 @@ private:
         m.label(select_merge);
         m.emit(OpBranch, {continue_block});
         m.label(continue_block);
-        const uint32_t finished = m.op(OpLoad, b, {done});
-        m.emit(OpBranchConditional, {finished, merge, header});
+        const uint32_t finished = m.op(OpLoad, b, {done}), may = steps_left(1);
+        m.emit(OpBranchConditional, {m.op(OpLogicalAnd, b, {m.op(OpLogicalNot, b, {finished}), may}), header, merge});
         m.label(merge);
         m.set_memo(before);
         forget();
@@ -831,6 +848,7 @@ private:
     Variant variant_;
     std::vector<VpInsn> insns_;
     std::map<size_t, size_t> loops_;  // each loop's first instruction, and its branch back
+    uint32_t steps_ = 0;              // the instructions its loops have run (kMostSteps)
     uint32_t inputs_ = 0, outputs_ = 0, clip_planes_ = 0;
     unsigned constants_low_ = ~0u, constants_high_ = 0;
     bool constants_indexed_ = false;

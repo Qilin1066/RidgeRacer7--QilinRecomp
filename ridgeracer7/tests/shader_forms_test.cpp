@@ -524,6 +524,21 @@ void test_vertex_results() {
         program.push_back(any_vertex(random));
         check_vertex(random, finish(program), "a vertex program with a loop", n);
     }
+    // Loops nothing ends, written as a loop and (a branch into its middle) as a switch: the program comes to its end all the
+    // same, or the GPU would hang on it.
+    for (const bool crossed : {false, true}) {
+        std::vector<VpInsn> program;
+        if (crossed) program.push_back(branch(2, 1, false));
+        program.push_back(any_vertex(random)), program.push_back(any_vertex(random));
+        program.push_back(branch(crossed ? 1 : 0, 7, false));
+        program.push_back(any_vertex(random));
+        CgProgram vp;
+        vp.vertex = true, vp.microcode = finish(program);
+        vp.header = {static_cast<uint32_t>(program.size()), 0, 10, 0xf, 0, 0};
+        const auto t = translate(vp, variant_of(true, 0));
+        CHECK(t.has_value());
+        if (t) (void)shader_eval::run_spirv(t->spirv, any_inputs(random));  // (it ends the test itself after twenty million steps)
+    }
 }
 
 void test_fragment_results() {
@@ -753,7 +768,7 @@ int main() {
     test_fragment_results();
     // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give
     // different ones have found two calls writing to a module in one call's arguments.)
-    constexpr uint64_t kDigest = 0x7c81f563da50feddull;
+    constexpr uint64_t kDigest = 0x493f6a173246b1e4ull;
     if (digest != kDigest) std::fprintf(stderr, "the modules' digest is %016llx\n", static_cast<unsigned long long>(digest));
     CHECK(digest == kDigest);
     if (failures) {

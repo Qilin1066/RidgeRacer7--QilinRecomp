@@ -140,7 +140,7 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, u
     Outputs out;
     uint64_t steps = 0;
     for (size_t at = entry;;) {
-        if (++steps > 2'000'000) stop("a program without an end, at", static_cast<uint32_t>(at));
+        if (++steps > 20'000'000) stop("a program without an end, at", static_cast<uint32_t>(at));
         const uint32_t* i = &words[at];
         const uint32_t n = i[0] >> 16, op = i[0] & 0xffff;
         size_t next = at + n;
@@ -253,6 +253,7 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, u
             case OpLogicalNot: each([&](uint32_t c) { return a(3, c) ^ 1u; }); break;
             case OpSelect: each([&](uint32_t c) { return a(3, c) ? a(4, c) : a(5, c); }); break;
             case OpIEqual: each([&](uint32_t c) { return uint32_t{a(3, c) == a(4, c)}; }); break;
+            case OpSLessThan: each([&](uint32_t c) { return uint32_t{static_cast<int32_t>(a(3, c)) < static_cast<int32_t>(a(4, c))}; }); break;
             case OpFOrdEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) == fa(4, c)}; }); break;
             case OpFUnordNotEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) != fa(4, c)}; }); break;
             case OpFOrdLessThan: each([&](uint32_t c) { return uint32_t{fa(3, c) < fa(4, c)}; }); break;

@@ -361,15 +361,17 @@ static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vbl
 static_assert(blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2) - 1, kVblankCycleNs / 2) == 2 &&
               blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2), kVblankCycleNs / 2) == 3);
 
-// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 4>[@<seconds>] makes the
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<1 to 4>[@<seconds>[/<1 to 4>]] makes the
 // vertical blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and
 // races that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
 // loads keep their own time. With @<seconds>, only for the run's first so many seconds: what a load does within so many frames
-// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). The scale is logged.
+// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). With /<n> after
+// that, frames last n times as long from then on: to the game, a computer that loads n times as fast. The scale is logged.
 struct BlankScale {
     int64_t cycle = kVblankCycleNs;  // while it lasts
     int64_t last = INT64_MAX;        // the last blank it holds for (a whole cycle's), and
     int64_t ends = INT64_MAX;        // when that is
+    int64_t then = kVblankCycleNs;   // the cycle after it
 };
 const BlankScale& blank_scale() {
     static const BlankScale scale = [] {
@@ -378,15 +380,18 @@ const BlankScale& blank_scale() {
         if (!text || !*text || !std::getenv("RR7_SECONDS")) return s;
         char* end = nullptr;
         const long times = std::strtol(text, &end, 10);
-        long seconds = 0;
-        if (*end == '@') seconds = std::strtol(end + 1, &end, 10);
-        if (*end || times < 1 || times > 4 || seconds < 0 || seconds > 86'400)
-            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 4, with or without @<seconds>", text);
+        long seconds = 0, slower = 1;
+        if (*end == '@') {
+            seconds = std::strtol(end + 1, &end, 10);
+            if (*end == '/') slower = std::strtol(end + 1, &end, 10);
+        }
+        if (*end || times < 1 || times > 4 || seconds < 0 || seconds > 86'400 || slower < 1 || slower > 4)
+            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 4, with or without @<seconds>, or that and /<1 to 4>", text);
         s.cycle = kVblankCycleNs / times;
         if (seconds) {
             const int64_t cycles = int64_t{seconds} * 1'000'000'000 / s.cycle;
-            s.last = cycles * kBlanksPerCycle, s.ends = cycles * s.cycle;
-            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up)", times, seconds);
+            s.last = cycles * kBlanksPerCycle, s.ends = cycles * s.cycle, s.then = kVblankCycleNs * slower;
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up), then %ld times as far apart", times, seconds, slower);
         } else {
             qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", times);
         }
@@ -398,7 +403,7 @@ const BlankScale& blank_scale() {
 std::chrono::steady_clock::time_point vblank_time(uint64_t blank) {
     const BlankScale& s = blank_scale();
     const auto n = static_cast<int64_t>(blank);
-    return g_vblank_origin + std::chrono::nanoseconds(n <= s.last ? vblank_offset_ns(n, s.cycle) : s.ends + vblank_offset_ns(n - s.last));
+    return g_vblank_origin + std::chrono::nanoseconds(n <= s.last ? vblank_offset_ns(n, s.cycle) : s.ends + vblank_offset_ns(n - s.last, s.then));
 }
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
@@ -518,7 +523,7 @@ uint32_t flip_mode() {
 uint64_t next_vertical_blank() {
     const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
     const BlankScale& s = blank_scale();
-    return since < s.ends ? blank_after_ns(since, s.cycle) : static_cast<uint64_t>(s.last) + blank_after_ns(since - s.ends);
+    return since < s.ends ? blank_after_ns(since, s.cycle) : static_cast<uint64_t>(s.last) + blank_after_ns(since - s.ends, s.then);
 }
 
 void wait_for_vertical_blank(uint64_t n) {

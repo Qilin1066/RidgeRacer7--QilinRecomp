@@ -325,6 +325,26 @@ int main(int argc, char** argv) {
             ++failures;
         }
     }
+    // A larger picture brought down: each pixel is the mean, in linear light, of all it covers, each texel by how much of it
+    // is covered. At 2.5 to 1 a white line one texel wide is .4 of one pixel, or .2 of each of two, and as bright either way.
+    for (const int line : {0, 2}) {
+        std::vector<uint8_t> lines(size_t{160} * 90 * 4, 0);
+        for (size_t i = 0; i < size_t{160} * 90; ++i)
+            for (size_t c = 0; c < 4; ++c) lines[i * 4 + c] = c == 3 || static_cast<int>(i % 160 % 5) == line ? 255 : 0;
+        d.present(160, 90, lines.data(), 16.0f / 9.0f, 90);
+        const std::vector<uint8_t> s = d.read_back();
+        const int first = s[(17 * 64 + 30) * 4], second = s[(17 * 64 + 31) * 4];
+        const int want_first = line ? 114 : 161, want_second = line ? 114 : 0;
+        if (std::abs(first - want_first) > 2 || std::abs(second - want_second) > 2) {
+            std::printf("vktest: a thin line in a picture 2.5 times the window's size is %d and %d in two pixels, not %d and %d\n", first, second, want_first, want_second);
+            ++failures;
+        }
+    }
+    // The window made another size, and back: the last picture at it.
+    d.resize_headless(40, 50);
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    if (d.read_back().size() != size_t{40} * 50 * 4 || d.read_back()[(25 * 40 + 20) * 4 + 3] != 255) std::puts("vktest: another window size: no picture at it"), ++failures;
+    d.resize_headless(64, 36);
     // Whole multiples: a 4-line, 2:1 picture is 8x4; 64x36 holds it 8 times (64x32), so it's
     // 64x32 again; with 6 lines (12x6), 5 times: 60x30, from (2,3).
     pic.scaling = qilin::host::Scaling::integer;

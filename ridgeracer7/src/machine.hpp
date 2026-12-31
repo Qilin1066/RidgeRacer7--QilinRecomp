@@ -226,8 +226,10 @@ void set_audio_shape(bool mono, bool night, int balance);
 // Sound kept queued for the device beyond the usual, 0 to 100 ms (the settings' extra_latency): any thread, at any time.
 void set_audio_extra_latency(unsigned ms);
 // Widescreen (renderer_set_widescreen): the game's cameras given an aspect `wide` times its 16:9, so that its projection
-// (and what it culls) sees that much wider, the height kept. Before run.
+// (and what it culls) sees that much wider, the height kept. Before run, or while the
+// game runs once its cameras are seen to follow (lifted code older than that has no word of their updates).
 void set_aspect_patch(float wide);
+bool cameras_follow_the_width();
 void set_draw_distance_patch(unsigned multiplier);
 bool draw_distance_live();
 // Whether this program's cameras' 16:9 is found (camera_constants.hpp). One whose isn't is played at 16:9 rather than stopped.

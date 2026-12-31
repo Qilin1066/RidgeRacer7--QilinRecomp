@@ -12,9 +12,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength (30% at first), off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
 - Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
 - Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).
+- Display settings: the game's motion blur can be turned off. That takes away the streaks while the nitrous burns and, at night, the red trails of the cars' lights. It is on, as the game has it, unless you turn it off.
 
 ### Changed
 
+- The render resolution changes at once, while you play. It needed another start of the game.
+- The aspect ratio changes at once too, and "Original" now shows 16:9 as well. Auto follows the window to another screen.
+- At 2x to 4x, leaves, thin bright lines and lit windows keep their full brightness when the picture is brought down to the window's size. They came out a little too dark.
+- With FSR 3 at quality, balanced or performance, textures are as sharp as the picture's full size asks for.
 - Pictures between the game's own come at even steps on displays of 75, 90, 144 and 165 Hz too. In 0.19.2 the motion was uneven there.
 - Pictures between the game's own are given up one step at a time when drawing them all makes the game itself late, and tried again later.
 - The frame rate setting says what it does on displays other than 120 Hz, and F3 judges the frame rate by the display's.
@@ -23,6 +28,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- A render resolution that needs more than the graphics card's memory no longer makes the game crawl or ends it. The game draws the largest that fits and tells you, and the Display page marks the steps that are too much. Where another program takes the memory later, the game goes a step lower and says so.
+- FSR 3 smeared the race where it wasn't told how the scenery moves. It now follows the camera's own movement everywhere, and no longer works on the cars' shadows instead of the race, as it did in many frames.
+- A higher render resolution reaches the whole picture. The race was drawn at 2x to 4x and then brought back to 1920 by 1080 before it was shown; only the speedometer, the map and the menus were sharper.
+- A picture the game's own program had looked at is still shown at the render resolution and width you chose, not at 1x and 16:9.
+- Widescreen: the course map stays in its place when "WRONG WAY" comes up.
 - Choosing a car no longer ends the game with error code 1 (#49, #54). It happened when the next car was ready before the last one was gone: scrolling through the cars in Arcade mode, or taking the second car in the Grand Prix. The change in 0.19.1 didn't mend it.
 - On a disc whose program differs from the American and the Japanese one, so that the change above can't be made in it, each load begins a moment later instead, and the last car is gone before the next is there. The log says so.
 - A picture's part the renderer can't draw is left out and named in the log. It ended the game, as in #43.

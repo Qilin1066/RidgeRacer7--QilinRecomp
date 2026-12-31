@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "camera_constants.hpp"
+#include "camera_width.hpp"
 #include "guest_clock.hpp"
 #include "import_names.hpp"
 #include "kernel.hpp"
@@ -69,7 +70,9 @@ bool g_log_errors = false;
 // the kernel's 0x8001...), as the 32-bit value the game reads. Only the kernel's (0x8001) were logged, so a library's
 // error (the music's decoder failing, a save's, a game data check's) never was.
 bool library_error(uint64_t r3) { return (static_cast<uint32_t>(r3) >> 24) == 0x80u && ((r3 >> 32) == 0 || (r3 >> 32) == 0xffffffffu); }
-float g_aspect_patch = 1.0f;
+std::atomic<float> g_aspect_patch{1.0f};
+std::array<uint32_t, 2> g_aspect_addresses{};
+std::atomic<bool> g_cameras_followed{false};
 std::atomic<unsigned> g_draw_distance_patch{1};
 std::atomic<bool> g_draw_distance_adjusted{false};
 std::atomic<bool> g_draw_distance_live{false};
@@ -208,7 +211,13 @@ extern "C" int __llvm_profile_write_file(void);
 extern "C" void __gcov_dump(void);
 #endif
 
-void set_aspect_patch(float wide) { g_aspect_patch = wide; }
+void set_aspect_patch(float wide) {
+    g_aspect_patch.store(wide, std::memory_order_relaxed);
+    // (The program is loaded: what its cameras are made with from now on. Those there are follow at their next update.)
+    if (g_aspect_addresses[0])
+        for (const uint32_t at : g_aspect_addresses) store32(at, std::bit_cast<uint32_t>(16.0f / 9.0f * wide));
+}
+bool cameras_follow_the_width() { return g_cameras_followed.load(std::memory_order_relaxed); }
 void set_draw_distance_patch(unsigned multiplier) {
     if (multiplier != 1) g_draw_distance_adjusted.store(true, std::memory_order_relaxed);
     g_draw_distance_patch.store(multiplier, std::memory_order_release);
@@ -242,7 +251,26 @@ uint64_t read_draw_distance(const uint8_t* memory, uint32_t address) {
     return qilin::rt::read32(memory, address);
 }
 
+// A camera of the whole screen, or of a player's part of it, is made as wide as the picture is drawn now (camera_width.hpp): its
+// aspect is at +0x194, its part of the screen at +0x1a4 and +0x1a6.
+static void update_camera_width(uint8_t* memory, uint32_t camera) {
+    if (!g_aspect_addresses[0]) return;
+    if (!g_cameras_followed.load(std::memory_order_relaxed)) g_cameras_followed.store(true, std::memory_order_relaxed);
+    static std::atomic<bool> ever{false};  // (a game always at 16:9 keeps each of its bits)
+    const float wide = g_aspect_patch.load(std::memory_order_relaxed);
+    if (!ever.load(std::memory_order_relaxed)) {
+        if (wide == 1.0f) return;
+        ever.store(true, std::memory_order_relaxed);
+    }
+    const float had = std::bit_cast<float>(static_cast<uint32_t>(qilin::rt::read32(memory, camera + 0x194)));
+    const float wanted = camera_aspect(had, static_cast<uint32_t>(qilin::rt::read16(memory, camera + 0x1A4)), static_cast<uint32_t>(qilin::rt::read16(memory, camera + 0x1A6)), wide);
+    if (wanted == had) return;
+    qilin::rt::write32(memory, camera + 0x194, std::bit_cast<uint32_t>(wanted));
+    qilin::rt::write8(memory, camera + 0x101, 1);
+}
+
 void update_camera_draw_distance(uint8_t* memory, uint32_t camera) {
+    update_camera_width(memory, camera);
     if (!g_draw_distance_addresses[0]) return;
     if (!draw_distance_live()) g_draw_distance_live.store(true, std::memory_order_relaxed);
     const auto multiplier = g_draw_distance_patch.load(std::memory_order_acquire);
@@ -415,7 +443,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
         std::memcpy(memory + s.address, bytes.data(), bytes.size());
     }
     g_draw_distance_live.store(false, std::memory_order_relaxed);
-    g_draw_distance_addresses = {};
+    g_draw_distance_addresses = {}, g_aspect_addresses = {};
     const CameraConstants cameras = camera_constants(elf);
     if (cameras.known) g_draw_distance_addresses = cameras.distances;
     const auto draw_distance = g_draw_distance_patch.load(std::memory_order_acquire);
@@ -432,8 +460,9 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,
     // x as cot(fov / 2) / aspect: a wider aspect sees wider, the height kept. Checked to be the game's own first.
     // (main.cpp keeps a program whose cameras aren't found at 16:9: camera_aspect_known.)
-    if (g_aspect_patch > 1.0f) {
-        const float aspect = 16.0f / 9.0f * g_aspect_patch;
+    if (cameras.known) g_aspect_addresses = cameras.aspects;
+    if (const float wide = g_aspect_patch.load(std::memory_order_relaxed); wide > 1.0f) {
+        const float aspect = 16.0f / 9.0f * wide;
         uint32_t bits = 0;
         std::memcpy(&bits, &aspect, 4);
         if (!cameras.known) fatal("the game's camera aspect isn't where widescreen looks for it: widescreen can't be had");

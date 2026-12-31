@@ -213,21 +213,32 @@ void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation);
 // Whether this GPU can run FSR 3 (storage images without a format); false before renderer_start.
 bool renderer_fsr3_available();
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
-// that many times larger in each direction. Before renderer_start, which takes the most that fits where the GPU's images
-// can't be that large.
+// that many times larger in each direction. Any thread; from the next flip, at the most that fits where the GPU's images or its
+// memory can't be that large.
 void renderer_set_render_scale(uint32_t scale);
-uint32_t renderer_render_scale();
+uint32_t renderer_render_scale();  // as it is drawn now
+// What the graphics card takes of that many times: its images' size, and its memory as far as it tells. The window's thread.
+uint32_t renderer_scale_for(uint32_t scale);
+// The render resolution the renderer went down to since this was last asked, as the graphics memory didn't hold more; else 0.
+uint32_t renderer_take_lowered_scale();
+// The one drawn at where what was asked for wasn't begun with, as the graphics memory wouldn't hold it, since this was last asked; else 0.
+uint32_t renderer_take_refused_scale();
+// Whether the game's window is in front: behind another the system gives a program less graphics memory, for as long.
+void renderer_set_in_front(bool in_front);
 void renderer_set_original_display(bool original);
+// The game's own motion blur (settings' motion_blur): false leaves its passes out. Any thread; from the next draw.
+void renderer_set_motion_blur(bool on);
 // A development aid, to compare pictures: textures that are a surface's picture copied from it rather than sampled from the
 // surface itself. (RR7_COPY_SURFACES=1 at renderer_start.) The RSX's thread, between batches.
 void renderer_set_copy_surfaces(bool copy);
-// Widescreen: pictures `wide` times as wide as the game's (1: none; from the next renderer_start), its display buffers'
+// Widescreen: pictures `wide` times as wide as the game's (1: none; any thread, from the next flip), its display buffers'
 // size (cellGcmSetDisplayBuffer: the surfaces that size are made wider). The game's 3D is widened by its own projection
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
 // over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
 void renderer_set_widescreen(float wide);
-// How much wider than 16:9 the renderer draws after checking GPU image sizes and blit support.
+// How much wider than 16:9 it is drawn now, and would be of `wide` (1 where the GPU's images aren't that large).
 float renderer_widescreen();
+float renderer_widescreen_for(float wide);
 // Where the 2D goes on the display-sized surfaces (any thread, from the next draw). `mode` 0: a group of 2D draws wholly
 // to one side of the picture (outside its middle fifth: the race's HUD, in its corners) is moved out to that edge of a
 // wider picture; 1: all of it in the middle, the game's 16:9; 2: stretched over the whole width, as the game draws it.

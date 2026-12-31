@@ -709,6 +709,7 @@ int main(int argc, char** argv) {
         }
     }
     float requested_width = 1.0f;
+    std::string no_width;  // (why it isn't that wide)
     {
         // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
         // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
@@ -721,7 +722,7 @@ int main(int argc, char** argv) {
             // (Another build than those whose cameras are known: played at 16:9 rather than stopped, as it was.)
             qilin::rt::log("widescreen: this copy's program keeps its cameras' shape where this port doesn't know: the picture stays 16:9 (aspect_ratio %s)",
                            settings.aspect_ratio.c_str());
-            settings_problems.push_back("This game build's cameras are unsupported in widescreen. Using 16:9.");
+            settings_problems.push_back(no_width = "This game build's cameras are unsupported in widescreen. Using 16:9.");
             wide = 1.0f;
         }
         requested_width = wide;
@@ -740,7 +741,7 @@ int main(int argc, char** argv) {
         else settings_problems.push_back("This graphics device cannot use the requested render resolution. Using " + std::to_string(rr7::renderer_render_scale()) + "x.");
     }
     if (requested_width > 1.0f && rr7::renderer_widescreen() == 1.0f)
-        settings_problems.push_back("This graphics device cannot use widescreen at this render resolution. Using 16:9.");
+        settings_problems.push_back(no_width = "This graphics device cannot use widescreen at this render resolution. Using 16:9.");
     display.set_pipeline_cache(rr7::renderer_pipeline_cache());
     const auto configure_texture_packs = [&](bool load, bool dump) {
         rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
@@ -754,6 +755,7 @@ int main(int argc, char** argv) {
     rr7::set_draw_distance_patch(settings.draw_distance);
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
+    menu.width_refused(no_width);
     rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder, &settings_problems);
     if (!settings_problems.empty()) {
         std::string text;
@@ -1066,7 +1068,7 @@ int main(int argc, char** argv) {
                     care_kept = care, menu.drawn_carefully(draw_as_usual);
                 }
             }
-            if (losses.size() >= 3)
+            if (losses.size() >= rr7::kLossesTooMany)
                 qilin::rt::fatal("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the game again. If it keeps "
                                  "happening, update the graphics driver.");
             qilin::rt::log("the graphics device is lost: the game is held while everything on it is made again");

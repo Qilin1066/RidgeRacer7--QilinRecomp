@@ -180,6 +180,10 @@ struct MenuLayoutTest {
         asked("the picture");
         s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
         page("Display, a television", {});
+        s.render_resolution = menu.started_resolution_ = 2;  // (drawn at 1x: renderer_render_scale)
+        menu.width_refused("This graphics device cannot use widescreen at this render resolution. Using 16:9.");
+        page("Display, wishes the device can't meet", {});
+        s.render_resolution = 1, menu.width_refused("");
         bool usual = false;
         menu.drawn_carefully([&] { usual = true; });
         page("Display, drawn carefully", {});

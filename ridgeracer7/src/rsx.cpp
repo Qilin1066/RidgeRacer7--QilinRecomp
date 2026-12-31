@@ -33,6 +33,7 @@
 #include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
+#include "disturb.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "machine.hpp"
@@ -643,6 +644,7 @@ constexpr std::array<const char*, 4> kReports{"a reference", "a semaphore releas
 void report(Report what, uint32_t address, uint32_t value) {
     const bool label = what != Report::reference;
     if (!g_render.on) {
+        disturb::at(disturb::Place::rsx);
         renderer_flush(kReports[static_cast<size_t>(what)]);
         show_get();
         rsx_reported();  // (before the word: the game may act on it at once)
@@ -652,6 +654,7 @@ void report(Report what, uint32_t address, uint32_t value) {
     }
     g_render.push_report(
         [](RsxRenderThread& thread, const RsxRenderThread::Args& a, uint64_t seq) {
+            disturb::at(disturb::Place::rsx);
             renderer_flush(kReports[a[0]]);
             // (Read on past it: no report outstanding, as the Hold has it. Else the commands' thread is asleep at a hold until
             // this is done, and the report is outstanding until it begins that.)

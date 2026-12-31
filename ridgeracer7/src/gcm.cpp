@@ -22,6 +22,7 @@
 #include <mutex>
 #include <thread>
 
+#include "disturb.hpp"
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
@@ -342,25 +343,44 @@ std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
 
-// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 8> makes the vertical
-// blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and races
-// that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
-// loads keep their own time. The scale is logged.
-int64_t vblank_cycle_ns() {
-    static const int64_t cycle = [] {
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 8>[@<seconds>] makes the
+// vertical blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and
+// races that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
+// loads keep their own time. With @<seconds>, only for the run's first so many seconds: what a load does within so many frames
+// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). The scale is logged.
+struct BlankScale {
+    int64_t cycle = kVblankCycleNs;  // while it lasts
+    int64_t last = INT64_MAX;        // the last blank it holds for (a whole cycle's), and
+    int64_t ends = INT64_MAX;        // when that is
+};
+const BlankScale& blank_scale() {
+    static const BlankScale scale = [] {
+        BlankScale s;
         const char* text = std::getenv("RR7_VBLANK_SCALE");
-        if (!text || !*text || !std::getenv("RR7_SECONDS")) return kVblankCycleNs;
+        if (!text || !*text || !std::getenv("RR7_SECONDS")) return s;
         char* end = nullptr;
-        const long scale = std::strtol(text, &end, 10);
-        if (*end || scale < 1 || scale > 8) qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 8", text);
-        qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", scale);
-        return static_cast<int64_t>(kVblankCycleNs / scale);
+        const long times = std::strtol(text, &end, 10);
+        long seconds = 0;
+        if (*end == '@') seconds = std::strtol(end + 1, &end, 10);
+        if (*end || times < 1 || times > 8 || seconds < 0 || seconds > 86'400)
+            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 8, with or without @<seconds>", text);
+        s.cycle = kVblankCycleNs / times;
+        if (seconds) {
+            const int64_t cycles = int64_t{seconds} * 1'000'000'000 / s.cycle;
+            s.last = cycles * kBlanksPerCycle, s.ends = cycles * s.cycle;
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up)", times, seconds);
+        } else {
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", times);
+        }
+        return s;
     }();
-    return cycle;
+    return scale;
 }
 
-std::chrono::steady_clock::time_point vblank_time(uint64_t n) {
-    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n), vblank_cycle_ns()));
+std::chrono::steady_clock::time_point vblank_time(uint64_t blank) {
+    const BlankScale& s = blank_scale();
+    const auto n = static_cast<int64_t>(blank);
+    return g_vblank_origin + std::chrono::nanoseconds(n <= s.last ? vblank_offset_ns(n, s.cycle) : s.ends + vblank_offset_ns(n - s.last));
 }
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
@@ -372,7 +392,7 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 // blank; the game's handler, and the thread it wakes, find that done. Here both threads wake at the same instant, and
 // the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
 // vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
-// (rsx_wait_word, or the next blank's), at most rsx_after_blank(): three eighths of a blank, 6 ms. (It was 1 ms, and a
+// (rsx_wait_word, or the next blank's), at most rsx_after_blank: three eighths of a blank, 6 ms. (It was 1 ms, and a
 // frame lost cost more than itself: the game then showed its next 15 at 30 a second (late_frame.hpp has what became of
 // that). On a busy computer the RSX's thread
 // woke 1.1 to 2.4 ms after one blank in a hundred, and seven of eight such stretches in 1,000 frames of a race began there.
@@ -383,7 +403,7 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 std::atomic<uint64_t> g_rsx_blank{0};       // the last blank the RSX's thread waited for (wait_for_vertical_blank)
 std::atomic<uint64_t> g_rsx_past_blank{0};  // the last such blank after which it has reached a wait again
 Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
-std::chrono::nanoseconds rsx_after_blank() { return std::chrono::nanoseconds(vblank_offset_ns(1, vblank_cycle_ns()) * 3 / 8); }
+std::chrono::nanoseconds rsx_after_blank(uint64_t n) { return (vblank_time(n + 1) - vblank_time(n)) * 3 / 8; }
 
 // The RSX's holds (a semaphore it acquires, a jump to itself) and reports (a label or reference it writes). The game lets
 // it go from a hold by a store, or acts on a report at once, and may then write over the commands after it
@@ -417,13 +437,13 @@ void vblank_thread() {
         const auto blank = vblank_time(n);
         const auto rsx_due = [n] { return g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n; };
         const auto rsx_past = [n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; };
-        Doorbell::Behind rsx = g_blank_bell.sleep_behind(rsx_due, rsx_past, blank, blank + rsx_after_blank());
+        Doorbell::Behind rsx = g_blank_bell.sleep_behind(rsx_due, rsx_past, blank, blank + rsx_after_blank(n));
         rsx_poke();  // (a RSX parked waiting for put, which the game moves by its own stores, looks at least once a blank)
         g_vblanks.store(n, std::memory_order_relaxed);
         // (The RSX's flip at this blank, and what follows it, first: see g_rsx_blank.)
         if (!rsx.followed && rsx_due()) {  // (it began to wait for this blank only just before it)
             rsx.followed = true;
-            rsx.came = g_blank_bell.wait(rsx_past, std::chrono::steady_clock::now(), blank + rsx_after_blank(), kRungEveryTime);
+            rsx.came = g_blank_bell.wait(rsx_past, std::chrono::steady_clock::now(), blank + rsx_after_blank(n), kRungEveryTime);
         }
         if (rsx.followed) {
             if (!rsx.came) g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
@@ -432,6 +452,7 @@ void vblank_thread() {
                                            std::memory_order_relaxed);
         }
         if (const uint32_t handler = g_vblank_handler.load()) {
+            disturb::at(disturb::Place::blank);
             cpu.r[3] = 1;
             call_descriptor(cpu, handler);
         }
@@ -478,7 +499,8 @@ uint32_t flip_mode() {
 
 uint64_t next_vertical_blank() {
     const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    return blank_after_ns(since, vblank_cycle_ns());
+    const BlankScale& s = blank_scale();
+    return since < s.ends ? blank_after_ns(since, s.cycle) : static_cast<uint64_t>(s.last) + blank_after_ns(since - s.ends);
 }
 
 void wait_for_vertical_blank(uint64_t n) {

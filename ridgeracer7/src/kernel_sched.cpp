@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "disturb.hpp"
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
 
@@ -518,6 +519,8 @@ bool Waiter::wait(std::unique_lock<std::mutex>& lock, uint64_t timeout) {
         if (came) lock.unlock();
         break;
     }
+    // (Woken, it holds no lock: with its time run out it holds the object's, and goes on at once.)
+    if (came) disturb::at(disturb::Place::wake);
     if (hook) hook({WaitKind::object, !came, came ? waker : 0u, began, came ? woken_at : 0, wait_clock_ns()});
     return came;
 }

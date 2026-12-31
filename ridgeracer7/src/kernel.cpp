@@ -21,6 +21,7 @@
 
 #include "gcm.hpp"
 #include "kernel_sched.hpp"
+#include "disturb.hpp"
 #include "machine.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
@@ -159,7 +160,10 @@ void thread_leaves() {
     // and giving way to a thread of better priority waiting for one, as the console would have when it became ready. Not
     // inside another native call (the game's function a handler calls back): the handler may hold a lock of its own.
     take_core();
-    if (--t_native_depth == 0) switch_point();
+    if (--t_native_depth == 0) {
+        switch_point();
+        disturb::at(disturb::Place::call);
+    }
     if (t_where) t_where->what.store(nullptr, std::memory_order_relaxed);
 }
 

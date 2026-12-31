@@ -1214,7 +1214,8 @@ int cmd_lift(const Args& a) {
     size_t frame_hooked = 0;
     // The scene of the cars shown in the menus: its next car may be put in before the last one is destroyed, which ends the
     // game (issues 49 and 54; ridgeracer7/src/car_scene.hpp). Before the scene is made (r3 the scene); before a viewer makes
-    // it for its car; before a part's material is noted in the scene's table (r29 the free place, r9 its address); and around
+    // it for its car; before a part's material is noted in the scene's table (r29 the free place, r9 its address); before one of
+    // the models all scenes share is set (r9 their table); and around
     // the frame's countdown and the destruction, which are run on the scenes set aside too.
     struct CarFunction { uint64_t shape; uint32_t words; std::vector<HostBefore> before; const char* around; };
     const std::vector<CarFunction> car_functions = {
@@ -1222,21 +1223,22 @@ int cmd_lift(const Args& a) {
         {0x1D2320182E9474E6ull, 39, {{0x40, "    rr7::car_viewer_create(m, r3);\n"}}, nullptr},
         {0xF5775C2643A20F48ull, 70, {{0xD0, "    r9 = rr7::car_part_place(r29, r9, r1);\n"}}, nullptr},
         {0x45E0AA9A7F26C199ull, 59, {}, "rr7::car_scene_frame"},
+        {0x6BABFB27E94CCF8Bull, 67, {{0x40, "    rr7::car_models_set(m, r9);\n"}}, nullptr},
         {0xC298AD4EFC83CDA7ull, 120, {}, "rr7::car_scene_destroy"},
     };
     constexpr const char* kCarDeclarations =
-        "namespace rr7 {\nvoid car_scene_create(uint8_t*, uint64_t);\nvoid car_viewer_create(uint8_t*, uint64_t);\n"
+        "namespace rr7 {\nvoid car_models_set(uint8_t*, uint64_t);\nvoid car_scene_create(uint8_t*, uint64_t);\nvoid car_viewer_create(uint8_t*, uint64_t);\n"
         "uint64_t car_part_place(uint64_t, uint64_t, uint64_t);\nvoid car_scene_frame(Cpu&, void (*)(Cpu&));\n"
         "void car_scene_destroy(Cpu&, void (*)(Cpu&));\n}\n";
     std::map<uint32_t, const CarFunction*> car_hooks;
     for (const auto& [start, f] : cfg->functions())
         for (const CarFunction& k : car_functions)
             if ((f.landing_pads.empty() || !k.around) && k.words == f.words && f.end - f.start == f.words * 4 && shape_of(f) == k.shape) car_hooks.emplace(start, &k);
-    // (The making and the frame's countdown only together: a scene set aside that no frame counts down would stay for ever.
-    // The others do no harm alone, and the part's place alone keeps the C library's mark whole.)
+    // (Only together: a scene set aside that no frame counts down would stay for ever, and one whose models stay behind would
+    // take the next car's. The part's place alone keeps the C library's mark whole.)
     const auto car_found = [&](size_t which) { return std::ranges::any_of(car_hooks, [&](const auto& hook) { return hook.second == &car_functions[which]; }); };
-    if (!car_found(0) || !car_found(3))
-        std::erase_if(car_hooks, [&](const auto& hook) { return hook.second == &car_functions[0] || hook.second == &car_functions[1] || hook.second == &car_functions[3]; });
+    if (!car_found(0) || !car_found(3) || !car_found(4) || !car_found(5))
+        std::erase_if(car_hooks, [&](const auto& hook) { return hook.second != &car_functions[2]; });
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {

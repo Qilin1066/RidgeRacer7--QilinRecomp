@@ -22,7 +22,7 @@ void check(bool condition, const char* message) {
     std::exit(1);
 }
 
-constexpr uint32_t kScene = 0x100, kStack = 0xF000, kMark = 0x5A5A0013;
+constexpr uint32_t kScene = 0x100, kModels = 0x200, kStack = 0xF000, kMark = 0x5A5A0013;
 bool g_mended = true;
 bool g_spoiled = false;  // a freed block's mark was written over: where the C library calls abort()
 int g_made = 0, g_destroyed = 0, g_ticks = 0;
@@ -85,8 +85,18 @@ void put_in(uint32_t index) {
     store(static_cast<uint32_t>(at), material);
     store(load(kScene + 8) + 0x30 * index + 4, material);
 }
-// 000C7188: the answer isn't looked at.
+// 002BFAC4: a model in the table all scenes share.
+void set_model(uint32_t which) {
+    if (g_mended) rr7::car_models_set(g_memory.data(), kModels);
+    if (!load(kModels + 4 * which)) store(kModels + 4 * which, take(4));
+}
+bool has_wheels() {
+    const uint32_t wheel = load(kModels + 4 * 24);
+    return wheel && g_blocks[wheel];
+}
+// 000B7160 and 000C7188: the wheels, then the scene, whose answer isn't looked at.
 void viewer_puts_in() {
+    set_model(24), set_model(25);
     if (g_mended) rr7::car_viewer_create(g_memory.data(), kScene);
     create(1);
     put_in(0);
@@ -108,6 +118,10 @@ void destroy_body(Cpu& c) {  // 002C2A90
         give(table - 4);
     }
     store(s + 0x28, 0);
+    for (uint32_t i = 0; i < 28; ++i) {
+        if (const uint32_t model = load(kModels + 4 * i)) give(model);
+        store(kModels + 4 * i, 0);
+    }
 }
 void destroy(Cpu& c) {
     if (g_mended) rr7::car_scene_destroy(c, destroy_body);
@@ -150,6 +164,9 @@ int main() {
         for (int i = 0; i < 8; ++i) frame(c);
         check(g_spoiled, "without the mend the C library's mark is written over (or this test shows nothing)");
     }
+    // The game has run frames before the first car: the scene's place is known.
+    start(true);
+    frame(c);
     // Mended, however soon, for many cars one after another.
     for (int wait = 0; wait < 7; ++wait) {
         start(true);
@@ -161,6 +178,7 @@ int main() {
             for (int i = 0; i < wait; ++i) frame(c);
             check(!wait || g_destroyed >= car - 4, "the last ones are destroyed in their time");
             check(g_destroyed <= car + (wait >= 4), "and not before it");
+            check(wait >= 4 || has_wheels(), "the car keeps its wheels when the last one is destroyed");
         }
         for (int i = 0; i < 4; ++i) frame(c);
         check(!g_spoiled, "no mark is written over");
@@ -173,12 +191,12 @@ int main() {
     frame(c), frame(c);
     check(g_destroyed == 0, "three frames after it was let go of it is still there");
     frame(c);
-    check(g_destroyed == 1 && parts() == 1, "and gone after the fourth, the new one kept");
+    check(g_destroyed == 1 && parts() == 1 && has_wheels(), "and gone after the fourth, the new one kept with its wheels");
     // A car put in where one stands that nobody let go of.
     start(true);
     viewer_puts_in(), viewer_puts_in();
     for (int i = 0; i < 5; ++i) frame(c);
-    check(!g_spoiled && g_made == 2 && g_destroyed == 1 && parts() == 1, "it takes its place");
+    check(!g_spoiled && g_made == 2 && g_destroyed == 1 && parts() == 1 && has_wheels(), "it takes its place");
     // The menus left (000C7964 destroys at once): those set aside go too, and a countdown left over refuses nobody.
     start(true);
     viewer_puts_in(), viewer_lets_go(), viewer_puts_in(), viewer_lets_go();

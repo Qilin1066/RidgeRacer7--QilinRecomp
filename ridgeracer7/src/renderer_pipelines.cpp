@@ -583,8 +583,16 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     info.pDepthStencilState = &depth;
     info.layout = layout_;
     VkPipeline p = VK_NULL_HANDLE;
-    const VkResult made = vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p);
+    const auto create = [&] { return vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p); };
+    const VkResult made = recorded ? create() : host::when_memory_is_short(create);
     if (made == VK_SUCCESS) return p;
+    // (One made ahead for which there is no memory just now is left: the game ended for it, though no draw may ever ask for
+    // it. The draw that does makes it then, waiting for memory a while as other allocations do.)
+    if (recorded && host::out_of_memory(made)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) qilin::rt::log("memory is short: some pipelines aren't made ahead, but when a draw needs them (%s)", host::result_name(made));
+        return VK_NULL_HANDLE;
+    }
     // Memory run out or the device lost is the end, as anywhere (host::check says which). Anything else is the driver
     // refusing this one pipeline (its compiler turning down a program the translator wrote: Wind Waker HD's recomp met
     // one on NVIDIA's): said, the two programs saved for a report, and the game goes on without the draws that need it.

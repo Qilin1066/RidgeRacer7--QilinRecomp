@@ -551,6 +551,13 @@ if(QILIN_HOST)
     target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32 OR (UNIX AND NOT APPLE AND NOT ANDROID))
+        # A window's surface lost, its device lost, and its screen gone to another device: made again each time. The window is
+        # never shown. (Skipped where there is none to be had, or no device that draws to one.)
+        add_test(NAME qilin_vktest_window COMMAND qilin_vktest --window)
+        set_tests_properties(qilin_vktest_window PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+            ENVIRONMENT "QILIN_TEST_HIDDEN_WINDOW=1;QILIN_TEST_SURFACE_LOST=3,4")
+    endif()
 
     # The memory of the renderer's surfaces, on the GPU: what is drawn into them stays (ridgeracer7/src/image_pool.hpp).
     add_executable(ridgeracer7_image_pool_test ridgeracer7/tests/image_pool_test.cpp)
@@ -898,6 +905,9 @@ set(rsx_bench_pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_pipelines")
 add_test(NAME ridgeracer7_rsx_bench_pipelines_clean COMMAND ${CMAKE_COMMAND} -E rm -rf "${rsx_bench_pipelines}")
 add_test(NAME ridgeracer7_rsx_bench_pipelines_record COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}")
 add_test(NAME ridgeracer7_rsx_bench_pipelines_ahead COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --expect-ahead)
+# The graphics memory full while they are made ahead: the game goes on, each made when a draw needs it.
+add_test(NAME ridgeracer7_rsx_bench_pipelines_no_memory COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --no-memory-ahead)
+set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_clean PROPERTIES FIXTURES_SETUP rsx_bench_pipelines_clean)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_record PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_clean FIXTURES_SETUP rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)

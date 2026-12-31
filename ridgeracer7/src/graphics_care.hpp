@@ -27,6 +27,9 @@ constexpr unsigned next_care(unsigned now, size_t losses) {
     return now > asked ? now : asked;
 }
 
+// Losses within two minutes that end the game: the third may be the first with all of the care above, so it gets one more go.
+inline constexpr size_t kLossesTooMany = 4;
+
 // The game's pictures shown in one run without a loss, 60 a second and none while it is paused, that make the next start a step
 // less careful; and that step: nothing once it is as usual.
 inline constexpr uint64_t kCalmFlips = 30 * 60 * 60;

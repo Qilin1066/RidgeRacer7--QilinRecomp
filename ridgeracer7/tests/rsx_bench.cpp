@@ -5,7 +5,7 @@
 // indices, constants and push constants, the texels uploaded, the pipelines' state, the surfaces written back), so that a
 // change meant to be faster can be shown to give the GPU exactly the same.
 //
-//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead]]
+//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead|--no-memory-ahead]]
 //     --lazy       surfaces are written back when touched (as when faults are handled), not at every flush
 //     --touch      ...and touched after every frame, as the game reading a surface would (implies --lazy)
 //     --pipelines  the pipelines made are recorded in FOLDER (as the game records them in its data folder), and those an
@@ -43,6 +43,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -238,6 +239,8 @@ std::unordered_map<VkShaderModule, uint64_t> g_modules;  // each module's code, 
 std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g_module_constants;  // a vertex program's constants read: runs, [first, end)
 uint64_t g_pipelines_made = 0;
 uint32_t g_pipeline_cache_loads = 0;
+std::optional<std::thread::id> g_no_pipeline_memory;  // --no-memory-ahead: the graphics memory is full while pipelines are made ahead, not on this thread
+std::atomic<uint32_t> g_pipelines_refused{0};
 bool g_scaled = false;  // --scaled: 2x and widescreen on a GPU that blits to no depth format (AMD's drivers)
 VkDeviceSize g_image_bytes = 256;  // what each image takes
 std::set<VkImage> g_copied_images;  // made for copies alone
@@ -574,6 +577,7 @@ void stub_vulkan() {
         return VK_SUCCESS;
     };
     vkCreateGraphicsPipelines = [](VkDevice, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks*, VkPipeline* out) {
+        if (g_no_pipeline_memory && std::this_thread::get_id() != g_no_pipeline_memory) return ++g_pipelines_refused, VK_ERROR_OUT_OF_DEVICE_MEMORY;
         const std::lock_guard lock(g_pipelines_mutex);
         for (uint32_t i = 0; i < count; ++i) {
             const VkGraphicsPipelineCreateInfo& info = infos[i];
@@ -2879,6 +2883,7 @@ int main(int argc, char** argv) {
         else if (a == "--left-out") left_out = true;
         else if (a == "--groups") g_groups = true;
         else if (a == "--expect-ahead") expect_ahead = true;
+        else if (a == "--no-memory-ahead") g_no_pipeline_memory = std::this_thread::get_id();
         else if (a == "--native-write") native_write = true;
         else if (a == "--race") g_lazy = race = true;
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
@@ -2897,7 +2902,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session|--low-memory] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead|--no-memory-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session|--low-memory] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -3165,6 +3170,8 @@ int main(int argc, char** argv) {
         std::printf("float textures: %u images, %u replicated views, %u remapped views, %u uploads checked\n",
                     g_float_images, g_float_views, g_float_remapped_views, g_float_uploads);
     }
+    if (g_no_pipeline_memory && (!g_pipelines_refused || counted.pipelines_ahead != 0 || counted.pipelines_drawing == 0))
+        return std::fprintf(stderr, "expected no pipeline made ahead without memory for it, and each made for its draw\n"), 1;
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
     if (!check_index_lists(s, bytes)) return std::fprintf(stderr, "index lists kept between draws are wrong, or none are kept\n"), 1;

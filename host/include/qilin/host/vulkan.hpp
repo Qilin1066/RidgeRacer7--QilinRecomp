@@ -21,6 +21,15 @@ namespace qilin::host {
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name (a lost device: below)
 
+// The memory types nothing may be allocated in without a feature of their own turned on (AMD's coherent and uncached ones,
+// for finding faults; protected ones), marked so that no search by a type's properties finds them.
+inline void leave_out_memory(VkPhysicalDeviceMemoryProperties& memory) {
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+        if (memory.memoryTypes[i].propertyFlags &
+            (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD | VK_MEMORY_PROPERTY_PROTECTED_BIT))
+            memory.memoryTypes[i].propertyFlags = VK_MEMORY_PROPERTY_PROTECTED_BIT;
+}
+
 constexpr bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
 // An allocation asked for again while the card's memory is short (another program's window opening, a game starting beside
 // this one): `tries`, 50 ms apart. The last answer.
@@ -118,8 +127,8 @@ struct Gpu {
     // when nothing sets one); without it Vulkan leaves that size undefined.
     bool maintenance5 = false;
     // How carefully it was made (careful_with): 1, reads of a buffer checked against its end (robustBufferAccess, which every
-    // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU); 2, without
-    // dynamic_blend's extension either.
+    // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU) and without
+    // dynamic_blend's extension; 2, what the renderer leaves out besides.
     unsigned care = 0;
     bool fault_reports = false;  // VK_EXT_device_fault (device_fault)
     // Anisotropic texture filtering: the most the device allows, or 1 without it.

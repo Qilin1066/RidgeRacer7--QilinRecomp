@@ -4,10 +4,15 @@
 // QILIN_REQUIRE_GRAPHICS set (CI under Xvfb and Mesa) that is a failure.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -174,9 +179,73 @@ bool vulkan_13_device() {
     vkDestroyInstance(inst, nullptr);
     return ok;
 }
+
+// A window (hidden) whose surface and device are lost, as a driver's update, a screen's change or a remote session's start
+// takes them: pictures reach it again after each. QILIN_TEST_SURFACE_LOST names the images the surface is lost at.
+int window_test() {
+    namespace host = qilin::host;
+    if (!std::getenv("QILIN_TEST_HIDDEN_WINDOW")) return std::puts("vktest: --window is for a hidden one (QILIN_TEST_HIDDEN_WINDOW=1)"), 1;
+    host::Display::Options o;
+    o.width = 320, o.height = 180;
+    std::unique_ptr<host::Display> display;
+    try {
+        const host::Attempt attempt;
+        display = std::make_unique<host::Display>(o);
+    } catch (const host::NoDevice& none) {
+        std::printf("vktest: no window to draw to here (%s): skipped\n", none.why.c_str());
+        return 77;
+    }
+    const std::vector<uint8_t> frame(8 * 4 * 4, 200);
+    // Pictures given until `most` have reached the window (at most 200 tries, some 3 s).
+    const auto reach = [&](size_t most) {
+        (void)display->take_present_stats();
+        size_t shown = 0;
+        for (int i = 0; i < 200 && shown < most; ++i) {
+            (void)display->poll();
+            display->present(8, 4, frame.data(), 2.0f, 4);
+            shown += static_cast<size_t>(display->take_present_stats().presents);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return shown >= most;
+    };
+    if (!reach(6)) return std::puts("vktest: no picture reaches the window after its surface was lost"), 1;
+    host::recover_lost_devices(true);
+    const auto lose_and_make_again = [&](const char* how) {
+        bool lost = false;
+        try {
+            (void)reach(20);
+        } catch (const host::DeviceLost&) {
+            lost = true;
+        }
+        if (!lost) return std::printf("vktest: %s isn't told as a lost device\n", how), false;
+        display->graphics_gone();
+        std::string why;
+        if (!display->graphics_back(why)) return std::printf("vktest: no device after %s: %s\n", how, why.c_str()), false;
+        host::device_made_again();
+        return reach(6) || (std::printf("vktest: no picture reaches the window after %s\n", how), false);
+    };
+    host::lose_device();
+    if (!lose_and_make_again("a lost device")) return 1;
+    // The window on a screen this device can't draw to, as its surface is made again.
+    static PFN_vkGetPhysicalDeviceSurfaceSupportKHR support;
+    static PFN_vkAcquireNextImageKHR acquire;
+    support = vkGetPhysicalDeviceSurfaceSupportKHR, acquire = vkAcquireNextImageKHR;
+    vkAcquireNextImageKHR = [](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*) {
+        vkAcquireNextImageKHR = acquire;
+        return VK_ERROR_SURFACE_LOST_KHR;
+    };
+    vkGetPhysicalDeviceSurfaceSupportKHR = [](VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32* can) {
+        vkGetPhysicalDeviceSurfaceSupportKHR = support;
+        *can = VK_FALSE;
+        return VK_SUCCESS;
+    };
+    if (!lose_and_make_again("a window moved to another device's screen")) return 1;
+    std::puts("vktest: the window's surface and device lost and made again: passed");
+    return 0;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!swapchain_capabilities()) {
         std::fputs("vktest: swapchain capability selection failed\n", stderr);
         return 1;
@@ -185,6 +254,7 @@ int main() {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;  // CI under Xvfb and Mesa: a skip is a failure
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--window") return window_test();
     qilin::host::Display::Options o;
     o.headless = true;
     o.width = 64;

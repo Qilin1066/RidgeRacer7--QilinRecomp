@@ -2369,8 +2369,8 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     r->queue = &queue;
     // After a lost device, and from the first picture with a card and driver that lost it again and again (graphics_care.hpp):
     // surfaces are copied before they are sampled, reflections' faces kept apart, and where the GPU is, is marked; the
-    // device checks each read of a buffer against its end (host::Gpu::care). A step further: a batch at a time too, all it
-    // draws stored, at the game's own resolution.
+    // device checks each read of a buffer against its end (host::Gpu::care), and all that is drawn is stored. A step further:
+    // a batch at a time too, at the game's own resolution.
     r->care = std::max(gpu.care, recovering ? 1u : 0u);
     if (r->care) {
         r->marks = host::Buffer::host_visible(gpu, 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -3419,7 +3419,7 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         return;
     }
     uint32_t unstored = 0;
-    if (key && r.care < 2)  // (drawn as carefully as can be, all is stored)
+    if (key && !r.care)  // (drawn carefully, all is stored)
         if (const Renderer::PassSeen& seen = r.passes_seen[key >> 56]; seen.key == key)
             for (uint32_t i = 0; i < 2; ++i)
                 if (!(writes & (1u << i)) && seen.unwritten[i] == kPassesUnwritten && (i == 0 ? target : depth)) unstored |= 1u << i;

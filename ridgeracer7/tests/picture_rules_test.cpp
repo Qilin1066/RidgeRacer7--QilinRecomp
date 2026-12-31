@@ -92,6 +92,9 @@ void care() {
     for (const char* bad : {"", "# only a comment", "1 2 3", "1 2 3 0\n", "1 2 3 9\n", "a b c d\n", "99999999999 1 1 1\n"})
         check(!rr7::care_from_text(bad), "a damaged file is nothing");
     check(rr7::next_care(0, 1) == 1 && rr7::next_care(1, 2) == 2 && rr7::next_care(2, 1) == 2 && rr7::next_care(0, 0) == 0, "a step more careful with each loss, never less");
+    unsigned tried = 0, level = 0;
+    for (size_t losses = 1; losses < rr7::kLossesTooMany; ++losses) level = rr7::next_care(level, losses), tried += level == 2;
+    check(tried == 2, "the most careful way is tried twice before the game gives up");
     const auto less = rr7::less_careful(c);
     check(less && less->level == 1 && less->device == c.device && !rr7::less_careful(*less), "held for long enough, a step less careful a start, then as usual: never for good");
 }

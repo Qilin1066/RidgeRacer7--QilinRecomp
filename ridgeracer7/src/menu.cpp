@@ -1742,6 +1742,9 @@ void Menu::display_page() {
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
         if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
         ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
+        // (Said for as long as it is so: the notice at the start is gone before a player looks for it here, #53.)
+        if (!draw_as_usual_ && s_.render_resolution == started_resolution_ && renderer_render_scale() != started_resolution_)
+            ImGui::TextWrapped("This graphics device cannot use the requested render resolution. Using %ux.", renderer_render_scale());
         if (draw_as_usual_) {
             ImGui::TextWrapped("The graphics driver stopped again and again, so the game draws more carefully for now.");
             if (ImGui::Button("Draw as usual from the next start")) std::exchange(draw_as_usual_, nullptr)();
@@ -1755,6 +1758,7 @@ void Menu::display_page() {
             if (s_.aspect_ratio == kAspectNames[i]) aspect = i;
         if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 4)) s_.aspect_ratio = kAspectNames[aspect];
         ImGui::TextDisabled("From the next start. Wider: the race seen wider, not stretched; 4:3 and 16:10 screens show 16:9.");
+        if (!width_refused_.empty() && s_.aspect_ratio == started_aspect_) ImGui::TextWrapped("%s", width_refused_.c_str());
         static const char* const kDistances[] = {"1x (original)", "2x", "4x", "8x", "16x"};
         int distance = std::countr_zero(s_.draw_distance);
         if (ImGui::Combo("Draw distance", &distance, kDistances, 5)) {

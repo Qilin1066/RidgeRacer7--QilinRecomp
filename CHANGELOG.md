@@ -8,7 +8,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Added
 
-- Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength, off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
+- Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength (30% at first), off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
 - Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
 
 ### Changed

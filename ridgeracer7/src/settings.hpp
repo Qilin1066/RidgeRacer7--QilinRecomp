@@ -186,7 +186,7 @@ struct Settings {
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     bool wheel_force = true;          // a steering wheel is given the game's forces
-    unsigned wheel_force_strength = 60;  // of the wheel's own most, 0-100
+    unsigned wheel_force_strength = 30;  // of the wheel's own most, 0-100
     bool wheel_force_reverse = false; // its driver has left and right the other way round
     std::array<std::vector<Binding>, kControlCount> controls;
     std::vector<Binding> mute;        // the inputs that turn the sound off and on; none unless the player gives it some

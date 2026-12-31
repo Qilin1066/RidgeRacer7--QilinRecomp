@@ -6803,7 +6803,7 @@ void renderer_clear(const Clear& c) {
     on_card([&] {
         try {
             clear_now(c);
-        } catch (const DrawLeftOut&) {  // (no memory for the surface at this render resolution)
+        } catch (const LeftOut&) {  // (no memory for the surface at this render resolution)
         }
     });
 }

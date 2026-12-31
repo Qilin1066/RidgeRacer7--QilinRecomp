@@ -121,4 +121,12 @@ int main() {
     check(call(end) == 0 && call(init, {1}) == 0 && call(data, {0, packet}) == 0 && get32(packet) == 8,
           "reinitialization resets port settings");
     check(call(data, {1, packet}) == 0x80121107, "permitted port range is distinct from configured max");
+    // A test run that plays for two: the second controller is there from its first state on, with buttons of its own.
+    check(call(end) == 0 && call(init, {7}) == 0, "seven allowed");
+    rr7::PadState second;
+    second.digital2 = 0x20;
+    rr7::set_second_pad(second);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 2 && memory[info + 520] == 1 && memory[info + 521] == 1, "two controllers");
+    check(call(info2, {info}) == 0 && get32(info + 4) == 2 && (get32(info + 12) & 1) && (get32(info + 16) & 1) && !(get32(info + 20) & 1), "and in the new format");
+    check(call(data, {1, packet}) == 0 && get32(packet) == 8 && button(3) == 0x20 && call(data, {0, packet}) == 0 && button(3) == 0x40, "each its own buttons");
 }

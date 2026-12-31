@@ -44,6 +44,7 @@
 #include "gcm.hpp"
 #include "graphics_care.hpp"
 #include "guest_thread.hpp"
+#include "heap_guard.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "last_stop.hpp"
@@ -288,8 +289,8 @@ std::string no_memory_for_it(uint32_t drawn) {
 
 // A development aid: RR7_SET=<setting>=<value>@<flip>[,...] changes a setting from that flip on as the menu does while the game
 // runs, so that one run can go through several (docs/runtime.md). Nothing is saved.
-bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
-    bool changed = false;
+// RR7_DRIVER's run asks for its own as it goes (asked_settings).
+std::vector<std::pair<uint64_t, std::string>>& asked_settings() {
     static std::vector<std::pair<uint64_t, std::string>> asked = [] {
         std::vector<std::pair<uint64_t, std::string>> out;
         const char* const list = std::getenv("RR7_SET");
@@ -303,6 +304,11 @@ bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
         }
         return out;
     }();
+    return asked;
+}
+bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
+    bool changed = false;
+    auto& asked = asked_settings();
     for (auto at = asked.begin(); at != asked.end();) {
         if (flips < at->first) {
             ++at;
@@ -313,7 +319,13 @@ bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
         std::istringstream lines(rr7::settings_text(settings));
         std::string text, error;
         for (std::string line; std::getline(lines, line);) text += (line.starts_with(name) ? at->second : line) + "\n";
-        if (!rr7::parse_settings(text, settings, error)) qilin::rt::fatal("RR7_SET: %s", error.c_str());
+        if (!rr7::parse_settings(text, settings, error)) {
+            if (at->first) qilin::rt::fatal("RR7_SET: %s", error.c_str());
+            // (RR7_DRIVER's, typed as the run goes: that goes on.)
+            qilin::rt::log("RR7_SET: %s", error.c_str());
+            at = asked.erase(at);
+            continue;
+        }
         qilin::rt::log("RR7_SET: %s at flip %llu", at->second.c_str(), static_cast<unsigned long long>(flips));
         at = asked.erase(at), changed = true;
     }
@@ -408,12 +420,18 @@ public:
                 std::fclose(f);
             }
         }
-        for (const std::string& held : driver_.step(flip))
+        rr7::PadState second;
+        for (std::string_view held : driver_.step(flip)) {
+            const bool other = held.starts_with("2.");
+            if (other) held.remove_prefix(2), two_ = true;
+            rr7::PadState& its = other ? second : pad;
             for (const ButtonName& n : kButtonNames)
                 if (held == n.name) {
-                    (n.second ? pad.digital2 : pad.digital1) |= n.bit;
-                    if (n.pressure >= 0) pad.pressure[n.pressure] = 255;
+                    (n.second ? its.digital2 : its.digital1) |= n.bit;
+                    if (n.pressure >= 0) its.pressure[n.pressure] = 255;
                 }
+        }
+        if (two_) rr7::set_second_pad(second);
     }
 
 private:
@@ -425,11 +443,12 @@ private:
                                            .dump = dump,
                                            .say = [](const std::string& text) { qilin::rt::log("driver: %s", text.c_str()); },
                                            .speed = rr7::set_vblank_scale,
+                                           .set = [](const std::string& setting) { asked_settings().emplace_back(0, setting); },
                                            .end = [] { qilin::host::request_quit(); }},
                                           names()) {}
     static std::vector<std::string> names() {
         std::vector<std::string> out;
-        for (const ButtonName& n : kButtonNames) out.emplace_back(n.name);
+        for (const ButtonName& n : kButtonNames) out.emplace_back(n.name), out.push_back(std::string("2.") + n.name);  // (2.: the second controller's)
         return out;
     }
     // How many of the game's `bytes` from `at` can be read (known on Windows only; elsewhere nothing is).
@@ -463,6 +482,7 @@ private:
     }
     std::filesystem::path file_;
     long read_ = 0;
+    bool two_ = false;  // a second controller is there, from its first button on
     std::chrono::steady_clock::time_point next_look_{};
     rr7::TestDriver driver_;
 };
@@ -1513,6 +1533,7 @@ int main(int argc, char** argv) {
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
             if (driver) driver->step(now, pressed);
+            rr7::heap_marks_look(now);
             // The menu's input does not reach the game.
             static rr7::LetGo let_go;  // (the press that closes the menu isn't the game's)
             if (menu.is_open()) let_go.ask();

@@ -33,6 +33,7 @@ struct DriverHost {
     std::function<void(const std::string& file)> dump;
     std::function<void(const std::string& text)> say;
     std::function<bool(int times)> speed;  // the game's frames so many times as often, or if negative as seldom
+    std::function<void(const std::string& setting)> set;  // <name>=<value>, as the settings' menu would
     std::function<void()> end;  // ends the run as closing the window does
 };
 
@@ -196,6 +197,9 @@ private:
         } else if (what == "speed" || what == "slow") {  // <times as often, or as seldom>
             const auto times = count(1, 0);
             return times && *times && *times < 100 && host_.speed(what == "slow" ? -static_cast<int>(*times) : static_cast<int>(*times));
+        } else if (what == "set") {  // <setting>=<value>
+            if (c.size() != 2 || c[1].find('=') == std::string::npos) return false;
+            host_.set(c[1]);
         } else if (what == "end") {
             host_.end();
         } else {

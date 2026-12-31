@@ -4853,7 +4853,7 @@ void fsr3_turn(Renderer& r) {
         f.off_flips = off ? std::min(f.off_flips + 1, kFsr3OffFlips + 1) : 0;
         f.fg_off_flips = off || !f.fg ? std::min(f.fg_off_flips + 1, kFsr3OffFlips + 1) : 0;
         if (f.off_flips == kFsr3OffFlips) fsr3_release(r, true);
-        else if (f.fg_off_flips == kFsr3OffFlips) fsr3_release(r, false);
+        else if (f.fg_off_flips == kFsr3OffFlips && (f.hudless.image || f.fg_ready == 1 || f.fg_no_memory)) fsr3_release(r, false);
     }
     if (f.ratio <= 0.0f || !f.known || r.replaying || !fsr3_ready(r)) {
         f.reset = true;

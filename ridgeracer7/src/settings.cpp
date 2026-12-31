@@ -331,7 +331,7 @@ void default_picture(Settings& s) {
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
     s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.interpolate = d.interpolate;
     s.motion_blur = d.motion_blur;
-    s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness, s.fsr3 = d.fsr3;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
     s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation, s.colour_aid = d.colour_aid;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
@@ -344,12 +344,12 @@ void picture_level(Settings& s, Level level) {
     s.anisotropy = best ? 16 : light ? 1 : 8;
     s.smaa = !light;
     s.fsr = !light;
-    s.fsr3 = "off", s.fsr3_frame_generation = false, s.interpolate = false;
+    s.fsr3 = "off", s.interpolate = false;
 }
 
 void least_delay(Settings& s) {
-    // (A picture between each two holds the game's own back half a frame, whichever way it is made.)
-    s.interpolate = s.fsr3_frame_generation = false;
+    // (A picture between each two holds the game's own back half a frame.)
+    s.interpolate = false;
     s.vsync = false, s.low_latency = true;
     s.sound_extra_ms = 0;
 }
@@ -366,7 +366,6 @@ void set_original_display(Settings& s, bool original) {
         s.look = qilin::host::Look::plain;
         s.render_resolution = 1;
         s.fsr3 = "off";
-        s.fsr3_frame_generation = false;
         s.interpolate = false;
         s.texture_packs = false;
         s.aspect_ratio = "16:9";
@@ -385,7 +384,6 @@ void set_original_display(Settings& s, bool original) {
     s.look = enhanced->look;
     s.render_resolution = enhanced->render_resolution;
     s.fsr3 = enhanced->fsr3;
-    s.fsr3_frame_generation = enhanced->fsr3_frame_generation;
     s.interpolate = enhanced->interpolate;
     s.texture_packs = enhanced->texture_packs;
     s.aspect_ratio = enhanced->aspect_ratio;
@@ -398,9 +396,9 @@ void set_original_display(Settings& s, bool original) {
 // Expand preset keys from older settings files.
 static bool read_legacy_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {
-        s.render_resolution = 1, s.anisotropy = 1, s.smaa = false, s.fsr = false, s.fsr3 = "off", s.fsr3_frame_generation = false;
+        s.render_resolution = 1, s.anisotropy = 1, s.smaa = false, s.fsr = false, s.fsr3 = "off";
     } else if (name == "desktop") {
-        s.render_resolution = 2, s.anisotropy = 16, s.smaa = false, s.fsr = false, s.fsr3 = "off", s.fsr3_frame_generation = false;
+        s.render_resolution = 2, s.anisotropy = 16, s.smaa = false, s.fsr = false, s.fsr3 = "off";
     } else {
         return false;
     }
@@ -616,7 +614,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     return fail("fsr3 is off, native, quality, balanced or performance");
                 s.fsr3 = v;
             } else if (name == "fsr3_frame_generation") {
-                if (!boolean(s.fsr3_frame_generation)) return false;
+                // (To 0.19.2: FSR 3's own frame between each two. It showed the car's bumper twice at speed, so whoever had it
+                // gets the frames drawn between the game's. A settings file has `interpolate` and `fsr3` before it.)
+                bool generated = false;
+                if (!boolean(generated)) return false;
+                if (generated && s.fsr3 != "off") s.interpolate = true;
             } else if (name == "sharpness") {
                 if (!number(s.sharpness, 0, 100)) return false;
             } else if (name == "look") {
@@ -663,7 +665,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate motion_blur smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate motion_blur smaa fsr fsr3 sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu menu_scale menu_language "
                             "performance_overlay)");
             }
@@ -899,10 +901,8 @@ std::string settings_text(const Settings& s) {
         "fsr = " + b(s.fsr) + "\n"
         "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"
         "# quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and upscaled), with the sharpness\n"
-        "# below; in place of smaa. fsr3_frame_generation: with fsr3, FSR 3's frame between each two of the game's (120\n"
-        "# frames a second on a fast display, in place of interpolate).\n"
+        "# below; in place of smaa.\n"
         "fsr3 = " + s.fsr3 + "\n"
-        "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
         "sharpness = " + std::to_string(s.sharpness) + "\n"
         "# Its look: plain, or crt (a CRT television: raster lines and phosphor stripes). For crt, how dark the\n"
         "# gaps between lines are and how strong the stripes, 0 to 100.\n"

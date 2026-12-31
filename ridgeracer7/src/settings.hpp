@@ -155,10 +155,8 @@ struct Settings {
     unsigned sharpness = 80;          // FSR's sharpening, 0-100
     // AMD FSR 3 on the race's 3D scene, before its 2D: off, native (anti-aliasing at the render resolution), quality,
     // balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller each way and upscaled), sharpened by
-    // `sharpness`; not with smaa. With it, fsr3_frame_generation: FSR 3's frame between each two of the game's (in place
-    // of interpolate's).
+    // `sharpness`; not with smaa.
     std::string fsr3 = "off";
-    bool fsr3_frame_generation = false;
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100

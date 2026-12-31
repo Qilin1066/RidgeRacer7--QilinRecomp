@@ -16,6 +16,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- "120 (AMD FSR 3 frame generation)" is gone from the frame rates. At speed it showed the bumper twice beside your car, with dark blurs on the road. If you had it on, you now get the frames drawn between the game's own, which are exact and go up to 240 a second. FSR 3's anti-aliasing and upscaling stay.
 - The render resolution changes at once, while you play. It needed another start of the game.
 - The aspect ratio changes at once too, and "Original" now shows 16:9 as well. Auto follows the window to another screen.
 - At 2x to 4x, leaves, thin bright lines and lit windows keep their full brightness when the picture is brought down to the window's size. They came out a little too dark.

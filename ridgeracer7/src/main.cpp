@@ -383,6 +383,13 @@ std::vector<Press> presses_asked() {
     return out;
 }
 
+// A development aid: FSR 3's own frame between each two of the game's. At speed it shows the car's bumper twice and dark blurs behind
+// it (docs/runtime.md, "FSR 3"), so no setting turns it on.
+static bool fsr3_generates() {
+    static const bool on = std::getenv("RR7_FSR3_FRAME_GENERATION") != nullptr;
+    return on;
+}
+
 // RR7_DRIVER's run (test_driver.hpp): null without the variable, or outside a timed run (RR7_SECONDS). `picture` writes the last flip's.
 class DriverRun {
 public:
@@ -1460,8 +1467,8 @@ int main(int argc, char** argv) {
             eased_flips = made, eased_films = films, eased_at = now;
         }
         rr7::renderer_set_interpolation(eased_hz > 0, eased_hz);
-        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation && !sparing);
-        const bool generated = settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f;
+        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
+        const bool generated = fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
         qilin::host::ask_picture_rate(static_cast<int>(std::lround(asked_hz)));
         {

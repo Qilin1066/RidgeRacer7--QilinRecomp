@@ -21,6 +21,9 @@
 
 namespace rr7 {
 
+// The commands' file, or null: only a timed run (RR7_SECONDS) has a driver, so that a variable left set never plays a player's game.
+inline const char* driver_file(const char* file, const char* seconds) { return file && *file && seconds && *seconds ? file : nullptr; }
+
 // What a run gives the driver.
 struct DriverHost {
     std::function<bool(uint32_t address)> readable;  // four bytes of the game's memory are there

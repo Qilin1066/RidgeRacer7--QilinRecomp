@@ -17,6 +17,9 @@ using Names = std::vector<std::string>;
 }  // namespace
 
 int main() {
+    check(!rr7::driver_file(nullptr, "60") && !rr7::driver_file("", "60") && !rr7::driver_file("run.txt", nullptr) && !rr7::driver_file("run.txt", "") &&
+              std::string(rr7::driver_file("run.txt", "60")) == "run.txt",
+          "a driver only in a timed run");
     std::map<uint32_t, uint32_t> memory{{0x100, 0x200}, {0x204, 5}, {0x110, 0}};
     std::vector<uint64_t> pictures;
     Names said;

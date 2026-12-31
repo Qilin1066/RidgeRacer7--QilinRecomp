@@ -343,12 +343,12 @@ std::vector<Press> presses_asked() {
     return out;
 }
 
-// RR7_DRIVER's run (test_driver.hpp): null without the variable. `picture` writes the last flip's.
+// RR7_DRIVER's run (test_driver.hpp): null without the variable, or outside a timed run (RR7_SECONDS). `picture` writes the last flip's.
 class DriverRun {
 public:
     static std::unique_ptr<DriverRun> asked(std::function<void(uint64_t)> picture) {
-        const char* const file = std::getenv("RR7_DRIVER");
-        return file && *file ? std::unique_ptr<DriverRun>(new DriverRun(qilin::native_path(file), std::move(picture))) : nullptr;
+        const char* const file = rr7::driver_file(std::getenv("RR7_DRIVER"), std::getenv("RR7_SECONDS"));
+        return file ? std::unique_ptr<DriverRun>(new DriverRun(qilin::native_path(file), std::move(picture))) : nullptr;
     }
     // The buttons its commands hold now, added to `pad`.
     void step(uint64_t flip, rr7::PadState& pad) {

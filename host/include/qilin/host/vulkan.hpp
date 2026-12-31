@@ -74,6 +74,9 @@ void wait_fence(VkDevice device, VkFence fence, const char* what);
 void queue_submit(const Gpu& gpu, const VkSubmitInfo& work, VkFence fence, const std::function<void()>& give_back = {});
 void queue_submit(const Gpu& gpu, const VkSubmitInfo2& work, VkFence fence, const std::function<void()>& give_back = {});
 
+// After a lost device: what the driver says went wrong, a line; empty where it doesn't say.
+std::string device_fault(const Gpu& gpu);
+
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -114,6 +117,11 @@ struct Gpu {
     // VK_KHR_maintenance5: a point drawn by a vertex program that writes no point size is 1 pixel (the RSX's own size
     // when nothing sets one); without it Vulkan leaves that size undefined.
     bool maintenance5 = false;
+    // How carefully it was made (careful_with): 1, reads of a buffer checked against its end (robustBufferAccess, which every
+    // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU); 2, without
+    // dynamic_blend's extension either.
+    unsigned care = 0;
+    bool fault_reports = false;  // VK_EXT_device_fault (device_fault)
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // BC1-7 compressed images sampled by the device (textureCompressionBC: every desktop GPU, few phones'). QILIN_NO_BC=1: off.
@@ -146,6 +154,8 @@ struct Gpu {
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+    // How carefully the next devices are made (Gpu::care): for one card and version of its driver, or (all three 0) any.
+    static void careful_with(uint32_t vendor, uint32_t device, uint32_t driver, unsigned level);
     // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
     // ReShade, Epic's overlay, MangoHud) left out of the game, through the loader's own switches, for when one stops
     // the game starting. Set before create (it sets the loader's environment variables for this process).

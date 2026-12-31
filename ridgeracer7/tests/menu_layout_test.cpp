@@ -157,7 +157,8 @@ struct MenuLayoutTest {
             ::ImGui::ClosePopupToLevel(0, false);
         };
         page("the hint", {}, &Menu::draw_hint);
-        menu.banner_ = "ridgeracer7.ini: 2 lines didn't read and went back to the default (the old file is ridgeracer7.ini.bad):\n  line 3: vsync is true or false\n  Settings changes won't be saved this run.";
+        menu.banner_.pause("Paused: another app is in front. Touch the picture to go on.");
+        menu.banner_.say("ridgeracer7.ini: 2 lines didn't read and went back to the default (the old file is ridgeracer7.ini.bad):\n  line 3: vsync is true or false\n  Settings changes won't be saved this run.", SDL_GetTicks(), 600000);
         page("a notice", {}, &Menu::draw_banner);
         page("Controls", {});
         page("Controls, back to the defaults", press_on(0, "Back to the defaults"));
@@ -179,6 +180,11 @@ struct MenuLayoutTest {
         asked("the picture");
         s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
         page("Display, a television", {});
+        bool usual = false;
+        menu.drawn_carefully([&] { usual = true; });
+        page("Display, drawn carefully", {});
+        page("Display, drawn as usual again", press_on(1, "Draw as usual from the next start"));
+        if (!usual || menu.draw_as_usual_) std::puts("FAIL the Display page could not leave careful drawing"), ++failures;
         page("Display, the colours", press_on(1, "Colours"));
         page("The controls moved", {}, &Menu::draw_arranging);
         page("Game", tab(2));

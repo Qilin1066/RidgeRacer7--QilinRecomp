@@ -1,0 +1,126 @@
+// Rules behind the picture, without a GPU or the game: where a program keeps its cameras' 16:9 and depth limit
+// (camera_constants.hpp), the render resolution and width a GPU takes, the pixels a depth surface is made larger and smaller
+// by, and what is remembered of a graphics driver that stopped (graphics_care.hpp). With a program's file (an ELF of the
+// player's own) as the argument: where its cameras' constants are.
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "banner.hpp"
+#include "camera_constants.hpp"
+#include "elf.hpp"
+#include "graphics_care.hpp"
+#include "render_formats.hpp"
+#include "renderer_pipelines.hpp"
+
+namespace {
+int g_failures = 0;
+void check(bool right, const char* what) {
+    if (!right) std::printf("FAIL: %s\n", what), ++g_failures;
+}
+
+// A table of constants of eight bytes each, as the compiler lays them out: the number, then zeros.
+std::vector<uint8_t> table(std::initializer_list<float> numbers) {
+    std::vector<uint8_t> bytes;
+    for (const float f : numbers) {
+        const auto w = std::bit_cast<uint32_t>(f);
+        for (const int shift : {24, 16, 8, 0}) bytes.push_back(static_cast<uint8_t>(w >> shift));
+        bytes.resize(bytes.size() + 4);
+    }
+    return bytes;
+}
+std::vector<uint8_t> joined(std::initializer_list<std::vector<uint8_t>> parts) {
+    std::vector<uint8_t> all;
+    for (const auto& p : parts) all.insert(all.end(), p.begin(), p.end()), all.resize(all.size() + 256);
+    return all;
+}
+
+void cameras() {
+    constexpr float k16By9 = 16.0f / 9.0f, k32By9 = 32.0f / 9.0f;
+    // The race's, a view's defaults, and two others that hold 16:9 (one of them beside 10,000 too).
+    const auto race = table({1000.0f, 10000.0f, 1000.0f / 216.0f, 2.7222223f, k16By9, k32By9, 96.0f});
+    const auto defaults = table({1.0f, std::bit_cast<float>(0x3F567744u), k16By9, 0.3f, 10000.0f, -1.0f});
+    const auto mirror = table({1000.0f, 10000.0f, 1000.0f / 216.0f, 2.7222223f, k16By9, 180.0f, 45.0f, 0.3f});
+    const auto other = table({4.0f / 3.0f, k16By9, 0.5f, -0.5f});
+    const auto look = [](uint32_t at, const std::vector<uint8_t>& bytes) {
+        const std::array<rr7::ProgramPart, 1> parts{rr7::ProgramPart{at, bytes}};
+        return rr7::find_camera_constants(parts);
+    };
+    const auto found = look(0x4a0000, joined({other, race, defaults, mirror}));
+    const auto race_at = static_cast<uint32_t>(0x4a0000 + other.size() + 256), defaults_at = static_cast<uint32_t>(race_at + race.size() + 256);
+    check(found.known && found.aspects[0] == race_at + 4 * 8 && found.aspects[1] == defaults_at + 2 * 8, "the cameras' 16:9 is found wherever a build has it");
+    check(found.distances[0] == race_at + 8 && found.distances[1] == defaults_at + 4 * 8, "and the depth limits beside them");
+    check(found.candidates.size() == 4, "each place that holds 16:9 is named");
+    check(!look(0x4a0000, joined({race, mirror, other})).known, "a program without a view's defaults isn't known");
+    check(!look(0x4a0000, joined({race, defaults, race})).known, "nor one with two that could be the race's");
+    check(!look(0x4a0000, {}).known && !look(0, {0x3f}).known, "nor one with nothing in it");
+}
+
+void sizes() {
+    const auto is = [](rr7::PictureSize p, uint32_t scale, float wide) { return p.scale == scale && p.wide == wide; };
+    check(is(rr7::fitting_picture(2, 4.0f / 3.0f, 16384), 2, 4.0f / 3.0f), "2x at 21:9 is as asked");
+    check(is(rr7::fitting_picture(4, 2.0f, 16384), 4, 2.0f), "4x at 32:9 just fits images of 16,384");
+    check(is(rr7::fitting_picture(4, 2.0f, 8192), 2, 2.0f), "what doesn't fit is made as large as does, the width kept");
+    check(is(rr7::fitting_picture(4, 1.0f, 4096), 2, 1.0f), "at 16:9 too");
+    check(is(rr7::fitting_picture(2, 4.0f, 4096), 2, 1.0f), "a width no image takes is given up");
+    check(is(rr7::fitting_picture(1, 1.0f, 4096), 1, 1.0f), "nothing asked, nothing changed");
+}
+
+void depth_rows() {
+    // Made larger and smaller again, each pixel is itself: by 2 to 4, and by those and a third or twice wider.
+    for (const uint32_t width : {2u, 640u, 1920u})
+        for (const uint32_t large : {width * 2, width * 3, width * 4, width * 4 / 3, width * 8 / 3, width * 16 / 3, width * 8, width * 39 / 32}) {
+            if (large < width) continue;
+            std::vector<uint32_t> row(width), up(large), down(width);
+            for (uint32_t x = 0; x < width; ++x) row[x] = x * 0x9e3779b1u;
+            rr7::resample_row(row.data(), width, up.data(), large), rr7::resample_row(up.data(), large, down.data(), width);
+            check(row == down, "a row of depths made larger, then smaller, is the same");
+        }
+    check(rr7::nearest_texel(0, 4, 2) == 0 && rr7::nearest_texel(1, 4, 2) == 0 && rr7::nearest_texel(3, 4, 2) == 1 && rr7::nearest_texel(1, 2, 8) == 6,
+          "the texel a centre falls in");
+    std::array<uint8_t, 4> part{9, 9, 9, 9};
+    const std::array<uint8_t, 8> from{0, 1, 2, 3, 4, 5, 6, 7};
+    rr7::resample_row(from.data(), 8, part.data(), 4, 1, 3);
+    check(part == std::array<uint8_t, 4>{9, 3, 5, 9}, "only the pixels asked for");
+}
+
+void care() {
+    const rr7::GraphicsCare c{0x5143, 0x44050001u, 0x8032002du, 2};
+    check(rr7::care_from_text(rr7::to_text(c)) == c, "a card and its driver, written and read");
+    for (const char* bad : {"", "# only a comment", "1 2 3", "1 2 3 0\n", "1 2 3 9\n", "a b c d\n", "99999999999 1 1 1\n"})
+        check(!rr7::care_from_text(bad), "a damaged file is nothing");
+    check(rr7::next_care(0, 1) == 1 && rr7::next_care(1, 2) == 2 && rr7::next_care(2, 1) == 2 && rr7::next_care(0, 0) == 0, "a step more careful with each loss, never less");
+    const auto less = rr7::less_careful(c);
+    check(less && less->level == 1 && less->device == c.device && !rr7::less_careful(*less), "held for long enough, a step less careful a start, then as usual: never for good");
+}
+
+void banner() {
+    rr7::Banner b;
+    check(!b.any(0), "nothing said, nothing shown");
+    b.say("the save wasn't written", 1000, 20'000), b.pause("paused");
+    check(std::string(b.note(5000)) == "the save wasn't written" && std::string(b.paused()) == "paused", "a pause beside another word, which stays");
+    b.pause("");
+    check(std::string(b.note(5000)) == "the save wasn't written" && !*b.paused() && b.any(5000) && !b.any(21'000), "the game goes on: the word is there for its time");
+    b.pause("paused");
+    check(b.any(uint64_t{1} << 50), "a pause is said for as long as it lasts");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        const auto elf = qilin::Elf::load(argv[1]);
+        if (!elf) return std::printf("%s\n", elf.error().c_str()), 1;
+        std::vector<rr7::ProgramPart> parts;
+        for (const qilin::ElfSegment& s : elf->segments())
+            if (s.type == qilin::kPtLoad && s.file_size) parts.push_back({static_cast<uint32_t>(s.address), elf->bytes_at(s.address, s.file_size)});
+        const auto found = rr7::find_camera_constants(parts);
+        std::printf("known %d: 16:9 at %08x and %08x, depth limits at %08x and %08x; %zu places hold 16:9\n", found.known, found.aspects[0], found.aspects[1], found.distances[0],
+                    found.distances[1], found.candidates.size());
+        return found.known ? 0 : 1;
+    }
+    cameras(), sizes(), depth_rows(), care(), banner();
+    if (!g_failures) std::printf("the picture's rules hold\n");
+    return g_failures ? 1 : 0;
+}

@@ -244,7 +244,8 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // The notices the main loop says through the menu.
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
-            if ((each.before.ends_with("notify(") || each.before.ends_with("pause_for(")) && !covered(each.text) && !in_a_phrase(with_places(each.text))) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
+            if ((each.before.ends_with("notify(") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
+                 (each.before.ends_with("settings_problems.push_back(") && each.text.starts_with("This "))) && !covered(each.text) && !in_a_phrase(with_places(each.text))) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
     for (const text::Phrase& phrase : kOwn) {
@@ -285,6 +286,8 @@ void test_messages() {
        "Hochschalten: R1 (W; Pad RB), herunter: L1 (Q; Pad LB). Menüs: Kreuz (Z; Pad A) bestätigt, Kreis (X; Pad B) geht zurück.");
     is("ridgeracer7.ini: 2 lines didn't read and went back to the default:\n  line 3: vsync is true or false\n  ... (the log has the rest)",
        "ridgeracer7.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
+    is("This graphics device cannot use the requested render resolution. Using 2x.",
+       "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
     is("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).",
        "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen (Esc).");
 }

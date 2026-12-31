@@ -111,6 +111,8 @@ VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
     return m;
 }
 
+std::atomic<bool> g_new_surface{false};  // (window_has_new_surface)
+
 // What the console says about controllers, so a player can see what SDL found.
 // (Into the log too, through note: on standard error only, it never reached ridgeracer7.log, which F9's capture and bug
 // reports carry, and a game started from the launcher has no console to see it in.)
@@ -284,6 +286,7 @@ struct Display::Impl {
     // The system's word on the app itself (app_event_watch), and what is done as it goes (set_background_step).
     std::thread::id loop_thread;  // the one that made the window: SDL's events come on it, inside poll
     bool app_watched = false;
+    std::atomic<bool> low_memory{false};  // (take_low_memory)
     bool surface_stale = false;  // (Android: the app was away, and the system took its native window: made again before the next picture)
     std::function<void()> on_background;
     static bool SDLCALL app_event_watch(void* user, SDL_Event* event);
@@ -645,10 +648,17 @@ struct Display::Impl {
         };
         if (!has_window()) return false;
         VkSurfaceKHR next = VK_NULL_HANDLE;
+        g_new_surface.store(false);  // (this is made on it; one that comes from here on is told anew)
         if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &next)) {
             if (!has_window()) return false;
-            die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+            // (Refused while there is a window: its last user, the surface before it or the system's own transition, may still
+            // have it. Asked again as long as a surface lost again and again is.)
+            const auto time = surface_refused.failed(std::chrono::steady_clock::now());
+            if (time > std::chrono::seconds(30)) die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+            if (time == time.zero()) say("the window's surface can't be made yet (%s): trying for half a minute", SDL_GetError());
+            return false;
         }
+        surface_refused.worked();
         surface = next;
 #else
         surface = make_sdl_surface(gpu.instance, window);
@@ -693,7 +703,7 @@ struct Display::Impl {
 
     // The window's images refused for the moment: tried again a frame later, and the game stops only once they have been
     // refused for ten seconds (one refusal ended it).
-    detail::FailingFor images_refused;
+    detail::FailingFor images_refused, surface_refused;
     static constexpr auto kRefusedFor = std::chrono::seconds(10);
     bool swapchain_refused(VkResult result, const char* what) {
         if (!detail::swapchain_refused_for_now(result)) return false;
@@ -1090,6 +1100,7 @@ void Display::Impl::make_gpu() {
     Uint32 n = 0;
     const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
     if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
+    g_new_surface.store(false);  // (Android told of the one it is made on)
     d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
 #endif
 }
@@ -1597,6 +1608,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     if (d.window) {
         if (d.background) return false;  // iPadOS and Android: nothing drawn in the background
         // (Not every driver answers a surface whose native window is gone with VK_ERROR_SURFACE_LOST_KHR.)
+        if (g_new_surface.exchange(false)) d.surface_stale = true, d.surfaces_lost = 0;
         if (d.surface_stale && d.surface) d.recreate_surface();
         const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync ||
                              (!d.picture.vsync && d.variable_refresh_built != d.picture.variable_refresh) || !d.swapchain;
@@ -1917,6 +1929,8 @@ bool Display::fullscreen() const { return impl_->window != nullptr; }  // the wh
 #else
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
 #endif
+void Display::window_has_new_surface() { g_new_surface.store(true); }
+bool Display::take_low_memory() { return impl_->low_memory.exchange(false); }
 bool Display::in_background() const { return impl_->background; }
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of 60 Hz (or of 59.94) within 0.5%, or with
@@ -2060,8 +2074,8 @@ bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
             say("the app is in front again: the game goes on");
         }
         break;
-    case SDL_EVENT_WILL_ENTER_FOREGROUND:
-    case SDL_EVENT_LOW_MEMORY: break;
+    case SDL_EVENT_LOW_MEMORY: d.low_memory.store(true); break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND: break;
     default: return true;
     }
     // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)

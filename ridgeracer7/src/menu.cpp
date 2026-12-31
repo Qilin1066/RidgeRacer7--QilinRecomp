@@ -288,8 +288,13 @@ void Menu::follow_scale() {
 
 void Menu::notify(const std::string& text, uint64_t ms) {
     if (!ok_) return;
-    banner_ = text;
-    banner_until_ = SDL_GetTicks() + ms;
+    banner_.say(text, SDL_GetTicks(), ms);
+    banner_changed_ = true;
+}
+
+void Menu::pause_note(const std::string& why) {
+    if (!ok_) return;
+    banner_.pause(why);
     banner_changed_ = true;
 }
 
@@ -913,7 +918,7 @@ void Menu::tick() {
         finish_capture();
         capture_stuck_ = false;
     }
-    const bool banner = !banner_.empty() && SDL_GetTicks() < banner_until_;
+    const bool banner = banner_.any(SDL_GetTicks());
     if (!open_ && !hint_ && !banner && !s_.performance_overlay && !touch) {
         drawn_ = false;
         touch_drawn_ = {};
@@ -1202,7 +1207,8 @@ void Menu::draw_banner() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 10.0f, size.x - 4 * pad));
-    ImGui::TextUnformatted(banner_.c_str());
+    if (const char* const note = banner_.note(SDL_GetTicks()); *note) ImGui::TextUnformatted(note);
+    if (*banner_.paused()) ImGui::TextUnformatted(banner_.paused());
     ImGui::PopTextWrapPos();
     ImGui::End();
 }
@@ -1715,6 +1721,10 @@ void Menu::display_page() {
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
         if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
         ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
+        if (draw_as_usual_) {
+            ImGui::TextWrapped("The graphics driver stopped again and again, so the game draws more carefully for now.");
+            if (ImGui::Button("Draw as usual from the next start")) std::exchange(draw_as_usual_, nullptr)();
+        }
         // The picture's shape (settings.hpp): the game's cameras widened to it, not stretched. Narrower screens than
         // 16:9 (4:3, 16:10) show the game's own 16:9 letterboxed: it has no narrower picture to give.
         static const char* const kAspectNames[] = {"auto", "16:9", "21:9", "32:9"};

@@ -55,6 +55,19 @@ constexpr VkFormat choose_depth_surface(VkFormatFeatureFlags d32, VkFormatFeatur
     return VK_FORMAT_UNDEFINED;
 }
 
+// The render resolution and width a GPU's largest image takes: as asked, or the most that fits, the width first (at 32:9
+// and 4x the picture is 15,360 across).
+struct PictureSize {
+    uint32_t scale = 1;
+    float wide = 1.0f;
+};
+constexpr PictureSize fitting_picture(uint32_t scale, float wide, uint32_t most) {
+    PictureSize p{scale ? scale : 1, wide};
+    if (p.wide > 1.0f && 1920.0f * p.wide > static_cast<float>(most)) p.wide = 1.0f;
+    while (p.scale > 1 && 1920.0f * p.wide * static_cast<float>(p.scale) > static_cast<float>(most)) --p.scale;
+    return p;
+}
+
 // A hash of a key made of words, for the renderer's hash tables.
 struct WordsHash {
     template <size_t N>
@@ -182,8 +195,9 @@ void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const Dyna
 class PipelineCache {
 public:
     // `folder`: where the pipeline cache and the keys are kept (empty: nowhere, nothing made ahead). The keys found there
-    // are made on a worker thread from now.
-    void start(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder);
+    // are made on a worker thread from now. `anew`: without the driver's own cache of an earlier run (a driver that has just
+    // lost the device is given nothing of its own back), which is then written over.
+    void start(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder, bool anew = false);
     // The key of a draw's pipeline: its programs in their forms and every piece of its state that goes into one; what Vulkan
     // or the GPU can't do stops the game by name.
     PipelineKey key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,

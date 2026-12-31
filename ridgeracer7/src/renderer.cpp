@@ -85,6 +85,11 @@ struct SurfaceEntry {
     // Its image's pixels across to the game's (Renderer::scale; more when made wide: renderer_set_widescreen).
     float xk = 1.0f;
     bool wide = false;
+    // A larger or wider depth surface where the GPU can't blit its format (AMD's drivers write none): no `native`, its staging
+    // buffer the size of its image instead, and the pixels between the two sizes chosen on the CPU, the nearest as a blit does.
+    bool by_buffer = false;
+    uint32_t staged_width() const { return by_buffer ? image.width : desc.width; }
+    uint32_t staged_rows() const { return by_buffer ? image.height / desc.height : 1; }  // of the buffer, to each of the game's
     uint32_t hx(uint32_t x) const { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); }
     VkImageView attachment_view = VK_NULL_HANDLE;  // a depth surface's view of both its aspects, to attach for depth and stencil
     // A surface of a frame drawn between two of the game's (renderer_set_interpolation): never from or to guest memory, but
@@ -159,6 +164,7 @@ struct SurfaceEntry {
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
 // (Chosen kEvictedPerLook at a time, kLookFlushes flushes apart, as choosing goes through every texture and set kept.)
 inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 4, kEvictedPerLook = 32;
+inline constexpr size_t kFewestTextures = 128;  // (kept at the least, however often the system runs out of memory)
 inline constexpr uint64_t kLookFlushes = 8;
 static_assert(kEvictedPerLook <= kEvictedPerFlush * kLookFlushes);  // (one look's are destroyed by the next)
 // The runs of vertices known (kept or not) past which those long unused are forgotten, at most kForgottenPerFlush at a flush.
@@ -920,6 +926,19 @@ struct Renderer {
     std::mutex* queue = nullptr;
     bool copy_sampled_surfaces = false;
     bool copy_reflection_cubes = false;
+    // How carefully it draws (host::Gpu::care): 1 after a lost device, 2 after another soon after.
+    unsigned care = 0;
+    // With care, which rendering instance the GPU is in: before each begins and after it ends the GPU writes its number into
+    // `marks`, read once the device is lost (renderer_note_loss), with what the last few hundred drew.
+    struct Pass {
+        uint64_t batch = 0;
+        uint32_t colour = 0, depth = 0, width = 0, height = 0, draws = 0;
+        uint64_t vertex_first = 0, fragment_first = 0, vertex_last = 0, fragment_last = 0;
+    };
+    host::Buffer marks;
+    std::array<Pass, 512> passes{};
+    uint32_t passes_begun = 0;
+    bool pass_marked = false;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     // For the copies a write-back when touched makes (write_back_pages), on whichever thread touched: used only with
@@ -1204,6 +1223,8 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<Freed> kept_freed;
+    size_t most_textures = kMostTextures;         // less once the system has run out of memory (renderer_low_memory)
+    unsigned giving_back = 0;                     // and until they are that few, and a look more, the memory they leave goes back to the system
     uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
     size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
     bool kept_full = false;  // a run found no room in the batch being recorded
@@ -1224,6 +1245,7 @@ struct Renderer {
     std::array<PassSeen, 256> passes_seen;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     bool depth_sampled = false;                   // and the GPU samples it (FSR 3 reads the scene's depth)
+    bool depth_blits = false;                     // and blits it both ways (else SurfaceEntry::by_buffer)
     bool reported_missing_depth_bounds = false;
     uint32_t bounds_logged = 0;  // the depth bounds the game asks for, the first few said in the log
     std::array<float, 2> logged_bounds{-1.0f, -1.0f};
@@ -1740,6 +1762,7 @@ bool lazy_writeback() {
 // nobody inside) and made another (renderer_start). The call that found the loss is given up, and so is what was drawn
 // and not yet in guest memory. Threads that only touch guest memory wait for nothing: write_back_pages.
 std::atomic<int> g_inside{0};
+std::atomic<bool> g_low_memory{false};  // (renderer_low_memory)
 thread_local bool t_inside = false;
 std::atomic<uint32_t> g_let_go{0};  // Renderers let go of
 uint32_t g_kept_of = 0;             // ...when renderer_kept_indices last gave a draw a list, which is one's own
@@ -1756,6 +1779,19 @@ void go_in() {
         while (host::device_lost()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     t_inside = true;
+}
+// Log which work discovered the lost device. Earlier submissions may still be the cause.
+void renderer_submit(Renderer& r, const VkSubmitInfo& submit, VkFence fence, const char* work,
+                     const std::function<void()>& give_back = {}) {
+    try {
+        host::queue_submit(*r.gpu, submit, fence, give_back);
+    } catch (const host::DeviceLost&) {
+        qilin::rt::log("renderer: device loss reported submitting %s (batch %llu, command buffers %u, "
+                       "copied render targets %s, copied reflection faces %s)",
+                       work, static_cast<unsigned long long>(g_stats.flushes.load(std::memory_order_relaxed)), submit.commandBufferCount,
+                       r.copy_sampled_surfaces ? "on" : "off", r.copy_reflection_cubes ? "on" : "off");
+        throw;
+    }
 }
 void go_out() {
     t_inside = false;
@@ -2326,13 +2362,23 @@ VkDescriptorPool batch_sets_pool(Renderer& r) {
 
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder, bool recovering) {
     if (parts_timed()) count_vulkan_calls();
-    auto* r = new Renderer;  // (for the process's life, which ends without unwinding, or until the device is lost: renderer_let_go)
+    auto r = std::make_unique<Renderer>();
     r->flushes = g_carried.flushes, r->reads = g_carried.reads, r->textures_written = g_carried.textures_written;
     r->gpu = &gpu;
     r->queue = &queue;
+    // After a lost device, and from the first picture with a card and driver that lost it again and again (graphics_care.hpp):
+    // surfaces are copied before they are sampled, reflections' faces kept apart, and where the GPU is, is marked; the
+    // device checks each read of a buffer against its end (host::Gpu::care). A step further: a batch at a time too, all it
+    // draws stored, at the game's own resolution.
+    r->care = std::max(gpu.care, recovering ? 1u : 0u);
+    if (r->care) {
+        r->marks = host::Buffer::host_visible(gpu, 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::memset(r->marks.mapped, 0, 8);
+        qilin::rt::log("renderer: drawing carefully, step %u of 2, as this graphics driver stopped before", r->care);
+    }
     const char* copy_surfaces = std::getenv("RR7_COPY_SURFACES");
-    r->copy_sampled_surfaces = recovering || (copy_surfaces && *copy_surfaces && *copy_surfaces != '0');
-    if (recovering)
+    r->copy_sampled_surfaces = r->care || (copy_surfaces && *copy_surfaces && *copy_surfaces != '0');
+    if (r->care)
         qilin::rt::log("renderer: sampling copied render targets after Vulkan device loss");
     else if (r->copy_sampled_surfaces)
         qilin::rt::log("renderer: sampling copied render targets (RR7_COPY_SURFACES)");
@@ -2341,6 +2387,8 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     // Qualcomm's driver and use the existing GPU copy path for reflections.
     if (const char* copy = std::getenv("RR7_COPY_REFLECTION_CUBES"); copy && (*copy == '0' || *copy == '1') && !copy[1]) {
         r->copy_reflection_cubes = *copy == '1';
+    } else if (r->care) {
+        r->copy_reflection_cubes = true;
     }
 #if defined(__ANDROID__)
     else if (std::string_view(gpu.properties.deviceName).starts_with("Adreno (TM) 830")) {
@@ -2419,51 +2467,41 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         host::check(vkAllocateDescriptorSets(gpu.device, &ds, &b.constants), "vkAllocateDescriptorSets");
         give_arena(*r, b, kArenaBytes);
     }
-    const uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
+    uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
     const float wide = g_widescreen.load(std::memory_order_relaxed);
-    const uint32_t max_image_side = gpu.properties.limits.maxImageDimension2D;
+    const uint32_t max_image_side = std::min(gpu.properties.limits.maxImageDimension2D, gpu.properties.limits.maxFramebufferWidth);
     const auto features = [&](VkFormat format) {
         VkFormatProperties p{};
         vkGetPhysicalDeviceFormatProperties(gpu.physical, format, &p);
         return p.optimalTilingFeatures;
     };
-    const bool colour_blits = (features(VK_FORMAT_R8G8B8A8_UNORM) & kSurfaceBlitFeatures) == kSurfaceBlitFeatures &&
-                              (features(VK_FORMAT_R32_SFLOAT) & kSurfaceBlitFeatures) == kSurfaceBlitFeatures;
-    const bool wants_resize = (asked > 1 && 1920 * asked <= max_image_side) ||
-                              (wide > 1.0f && 1920.0f * wide <= static_cast<float>(max_image_side));
+    // (Every Vulkan device blits the two colour formats, R8G8B8A8_UNORM and R32_SFLOAT, and filters the first. A depth format
+    // needn't be blitted: AMD's drivers don't blit to one, and the render resolution and widescreen were refused there, #53.)
+    // (A card that lost the device twice within two minutes draws the game's own size: the least work at a time.)
+    if (gpu.care > 1 && asked > 1) qilin::rt::log("the render resolution is 1x for now, as this graphics driver stopped again and again"), asked = 1;
+    const PictureSize fits = asked > 1 || wide > 1.0f ? fitting_picture(asked, wide, max_image_side) : PictureSize{};
+    const bool wants_resize = fits.scale > 1 || fits.wide > 1.0f;
     // Native transfers prefer D32S8. With larger images, try the other format if only it supports blitting.
     const auto d32 = features(VK_FORMAT_D32_SFLOAT_S8_UINT);
     const auto d24 = features(VK_FORMAT_D24_UNORM_S8_UINT);
-    r->depth_format = choose_depth_surface(d32, d24, wants_resize && colour_blits);
+    r->depth_format = choose_depth_surface(d32, d24, wants_resize);
     if (r->depth_format == VK_FORMAT_UNDEFINED) fatal("the GPU has no depth-stencil format the renderer can use (D24S8 or D32S8)");
     const auto depth_features = r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? d32 : d24;
     r->depth_sampled = (depth_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    // Both settings need transfers between the native and resized images.
-    const bool resize_blits = colour_blits && (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures;
-    if (asked > 1) {
-        if (resize_blits && 1920 * asked <= max_image_side) {
-            r->scale = asked;
-            qilin::rt::log("the renderer draws at %ux the game's resolution", asked);
-        } else {
-            qilin::rt::log("render resolution: %ux requested, using 1x (%s)", asked,
-                           resize_blits ? "GPU image size limit" : "the GPU cannot blit a required surface format");
-        }
-    }
-    if (wide > 1.0f) {
-        if (resize_blits && 1920.0f * static_cast<float>(r->scale) * wide <= static_cast<float>(max_image_side)) {
-            r->wide = wide;
-            qilin::rt::log("the renderer draws %.3f times as wide as the game", static_cast<double>(wide));
-        } else {
-            qilin::rt::log("widescreen: using 16:9 (%s)",
-                           resize_blits ? "GPU image size limit at this render resolution" : "the GPU cannot blit a required surface format");
-        }
-    }
+    // RR7_DEPTH_BY_BUFFER=1: as where the GPU doesn't blit it (a development aid, to compare).
+    const char* by_buffer = std::getenv("RR7_DEPTH_BY_BUFFER");
+    r->depth_blits = (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures && !(by_buffer && *by_buffer && *by_buffer != '0');
+    r->scale = fits.scale, r->wide = fits.wide;
+    if (asked > 1 || wide > 1.0f)
+        qilin::rt::log("the renderer draws at %ux the game's resolution and %.3f times as wide (asked: %ux, %.3f; the GPU's images go to %u across; depth %s, blits 0x%x)",
+                       r->scale, static_cast<double>(r->wide), asked, static_cast<double>(wide), max_image_side,
+                       r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? "D32S8" : "D24S8", static_cast<unsigned>(depth_features & kSurfaceBlitFeatures));
     // (The batches' times on the GPU, only where a report will give them.)
     VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     query.queryType = VK_QUERY_TYPE_TIMESTAMP, query.queryCount = 3;
     if (draws_timed()) for (Renderer::Batch& b : r->batches) host::check(vkCreateQueryPool(gpu.device, &query, nullptr, &b.timestamps), "vkCreateQueryPool");
     r->align = std::max<VkDeviceSize>({256, gpu.properties.limits.minUniformBufferOffsetAlignment, gpu.properties.limits.optimalBufferCopyOffsetAlignment});
-    r->cache.start(gpu, r->layout, r->depth_format, r->scale, pipeline_folder);
+    r->kept_runs.reserve(kMostKnownRuns + kMostKnownRuns / 8), r->kept_lists.reserve(kMostKnownRuns / 4);
     r->packs.set_most_side(gpu.properties.limits.maxImageDimension2D);
     // Textures uploaded as the guest holds them where the GPU samples that: B8 as R8 (a film's planes: a quarter of the
     // bytes RGBA8 took), DXT1/3/5 as BC1/2/3, each where it has that one (an eighth or a quarter, and no decode): with
@@ -2479,16 +2517,40 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
                        : blocks ? "B8 as R8, linear A8R8G8B8 as stored, those of DXT1/3/5 the GPU samples as BC1/2/3 blocks, the rest decoded to RGBA8"
                                 : "B8 as R8, linear A8R8G8B8 as stored, the rest decoded to RGBA8 (no BC textures: the GPU lacks them, or QILIN_NO_BC)");
     }
-    r->kept_runs.reserve(kMostKnownRuns + kMostKnownRuns / 8), r->kept_lists.reserve(kMostKnownRuns / 4);  // (not grown, and gone through whole, in a scene's first frame)
-    g_renderer = r, g_ever_started = true;
+    // (Last: its worker thread runs from here. After a lost device the driver's own cache isn't given back to it; the pipelines
+    // are made ahead and recorded all the same, or each would hold up the draw that first needs it, for the rest of the run.)
+    r->cache.start(gpu, r->layout, r->depth_format, r->scale, pipeline_folder, recovering);
+    g_renderer = r.release(), g_ever_started = true;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
-    if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
+    if (g_renderer->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
         qilin::rt::log("renderer: this GPU has no VK_EXT_depth_bias_control, so polygon offset on the float depth buffer is smaller than the console's for near geometry");
     if (!gpu.depth_clamp)
         qilin::rt::log("renderer: this GPU has no depth clamp, so draws the game asks not to be clipped at the near and far planes are clipped there");
 }
 
 bool renderer_started() { return g_renderer != nullptr; }
+void renderer_low_memory() { g_low_memory.store(true); }
+
+void renderer_note_loss() {
+    for (unsigned waited = 0; g_inside.load() != 0 && waited < 1000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!g_renderer || g_inside.load() != 0) return;
+    const Renderer& r = *g_renderer;
+    if (const std::string fault = host::device_fault(*r.gpu); !fault.empty()) qilin::rt::log("the graphics driver's own report of its fault: %s", fault.c_str());
+    if (!r.marks.mapped) return;
+    uint32_t begun = 0, ended = 0;
+    std::memcpy(&begun, r.marks.mapped, 4), std::memcpy(&ended, static_cast<const uint8_t*>(r.marks.mapped) + 4, 4);
+    const auto tell = [&](uint32_t number, const char* what) {
+        if (!number || number > r.passes_begun || r.passes_begun - number >= r.passes.size()) return;
+        const Renderer::Pass& p = r.passes[number % r.passes.size()];
+        qilin::rt::log("%s: pass %u of batch %llu, on colour %08x and depth %08x, %ux%u, %u draws, the first with programs %016llx and %016llx, the last with %016llx and %016llx",
+                       what, number, static_cast<unsigned long long>(p.batch), p.colour, p.depth, p.width, p.height, p.draws,
+                       static_cast<unsigned long long>(p.vertex_first), static_cast<unsigned long long>(p.fragment_first),
+                       static_cast<unsigned long long>(p.vertex_last), static_cast<unsigned long long>(p.fragment_last));
+    };
+    if (begun != ended) tell(begun, "the GPU stopped inside");
+    else tell(ended, "the GPU stopped outside any pass, after");
+    qilin::rt::log("(%u passes were recorded in all; the GPU began %u and ended %u)", r.passes_begun, begun, ended);
+}
 
 void renderer_let_go() {
     // (Nobody comes in while the device is lost; who is inside finds it lost, or is done.)
@@ -2582,9 +2644,24 @@ void note_pass(Renderer& r) {
         else seen.unwritten[i] = std::min(seen.unwritten[i] + 1, kPassesUnwritten);
     }
 }
+// A number written by the GPU once all recorded before it is done, and before anything recorded after begins.
+void mark(Renderer& r, uint32_t word, uint32_t number) {
+    const auto wait = [&](VkPipelineStageFlags2 from, VkPipelineStageFlags2 to) {
+        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        b.srcStageMask = from, b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.dstStageMask = to, b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        d.memoryBarrierCount = 1, d.pMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(r.cmd, &d);
+    };
+    wait(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+    vkCmdFillBuffer(r.cmd, r.marks.buffer, VkDeviceSize{word} * 4, 4, number);
+    wait(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT);
+}
 void end_rendering(Renderer& r) {
     if (!r.rendering && !r.rendering_depth) return;
     vkCmdEndRendering(r.cmd), r.rendering = nullptr, r.rendering_depth = nullptr;
+    if (std::exchange(r.pass_marked, false)) mark(r, 1, r.passes_begun);
     if (r.pass_key) note_pass(r);
     r.pass_key = 0, r.pass_unstored = r.pass_written = 0;
 }
@@ -2724,16 +2801,18 @@ void ensure_staging(SurfaceEntry& s) {
 // (Rows [y0, y1) of it, at their places in the buffer: y0 a multiple of four, so that the stencil's offset is.)
 uint32_t surface_copies(const SurfaceEntry& s, VkBufferImageCopy (&copies)[2], uint32_t y0, uint32_t y1) {
     copies[0] = {}, copies[1] = {};
-    copies[0].imageExtent = copies[1].imageExtent = {s.desc.width, y1 - y0, 1};
+    const uint32_t width = s.staged_width(), rows = s.staged_rows();
+    y0 *= rows, y1 *= rows;
+    copies[0].imageExtent = copies[1].imageExtent = {width, y1 - y0, 1};
     copies[0].imageOffset = copies[1].imageOffset = {0, static_cast<int32_t>(y0), 0};
-    copies[0].bufferOffset = VkDeviceSize{s.desc.width} * y0 * 4;
+    copies[0].bufferOffset = VkDeviceSize{width} * y0 * 4;
     if (!s.depth) {
         copies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, s.layer, 1};  // (never a cube's where it goes through `native`)
         return 1;
     }
     copies[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     copies[1].imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
-    copies[1].bufferOffset = VkDeviceSize{s.desc.width} * s.desc.height * 4 + VkDeviceSize{s.desc.width} * y0;
+    copies[1].bufferOffset = VkDeviceSize{width} * s.desc.height * rows * 4 + VkDeviceSize{width} * y0;
     return 2;
 }
 
@@ -2741,10 +2820,26 @@ uint32_t surface_copies(const SurfaceEntry& s, VkBufferImageCopy (&copies)[2], u
 // (Returns the surface's surface_hash, each row hashed as it is read.)
 uint64_t depth_from_guest(const SurfaceEntry& s) {
     const bool unorm = g_renderer->depth_format == VK_FORMAT_D24_UNORM_S8_UINT;
-    const size_t texels = size_t{s.desc.width} * s.desc.height;
+    const uint32_t width = s.staged_width(), rows = s.staged_rows();
+    const size_t texels = size_t{width} * s.desc.height * rows;
     uint32_t* depth = static_cast<uint32_t*>(s.staging.mapped);
     uint8_t* stencil = static_cast<uint8_t*>(s.staging.mapped) + texels * 4;
     uint64_t h = kSurfaceHashStart;
+    if (s.by_buffer) {
+        std::vector<uint32_t> words(s.desc.width);
+        std::vector<uint8_t> bytes(s.desc.width);
+        for (uint32_t y = 0; y < s.desc.height; ++y) {
+            const uint8_t* row = guest_memory() + s.desc.address + size_t{y} * s.desc.pitch;
+            h = add_row(h, row, s.desc.width);
+            depth_row_to_host(row, words.data(), bytes.data(), s.desc.width, unorm);
+            uint32_t* const large = depth + size_t{y} * rows * width;
+            uint8_t* const large_stencil = stencil + size_t{y} * rows * width;
+            resample_row(words.data(), s.desc.width, large, width), resample_row(bytes.data(), s.desc.width, large_stencil, width);
+            for (uint32_t k = 1; k < rows; ++k)
+                std::memcpy(large + size_t{k} * width, large, size_t{width} * 4), std::memcpy(large_stencil + size_t{k} * width, large_stencil, width);
+        }
+        return h;
+    }
     for (uint32_t y = 0; y < s.desc.height; ++y) {
         const uint8_t* row = guest_memory() + s.desc.address + size_t{y} * s.desc.pitch;
         h = add_row(h, row, s.desc.width);
@@ -2760,7 +2855,10 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
     const uint32_t x0 = s.dirty_x0, x1 = s.dirty_x1, y0 = s.dirty_y0, y1 = s.dirty_y1;
     s.clean();
     const bool unorm = g_renderer->depth_format == VK_FORMAT_D24_UNORM_S8_UINT;
-    const size_t texels = size_t{s.desc.width} * s.desc.height;
+    const uint32_t width = s.staged_width(), rows = s.staged_rows();
+    const size_t texels = size_t{width} * s.desc.height * rows;
+    std::vector<uint32_t> words(s.by_buffer ? s.desc.width : 0);
+    std::vector<uint8_t> bytes(s.by_buffer ? s.desc.width : 0);
     const uint8_t* staging = static_cast<const uint8_t*>(s.staging.mapped);
     const uint32_t* depth = static_cast<const uint32_t*>(s.staging.mapped);
     const uint8_t* stencil = staging + texels * 4;
@@ -2770,6 +2868,10 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
         if (y >= y0 && y < y1) {
             if (!s.depth) {
                 pixels_to_guest(s.desc.format, staging + (size_t{y} * s.desc.width + x0) * 4, row + size_t{x0} * 4, x1 - x0);
+            } else if (s.by_buffer) {
+                const size_t from = (size_t{y} * rows + rows / 2) * width;
+                resample_row(depth + from, width, words.data(), s.desc.width, x0, x1), resample_row(stencil + from, width, bytes.data(), s.desc.width, x0, x1);
+                depth_row_to_guest(words.data() + x0, bytes.data() + x0, row + size_t{x0} * 4, x1 - x0, unorm);
             } else {
                 const size_t i = size_t{y} * s.desc.width + x0;
                 depth_row_to_guest(depth + i, stencil + i, row + size_t{x0} * 4, x1 - x0, unorm);
@@ -2839,7 +2941,7 @@ void copy_back(const std::vector<SurfaceEntry*>& due) {
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.demand_cmd;
     {
         const std::lock_guard lock(*r.queue);
-        host::queue_submit(gpu, submit, r.demand_fence);  // (any thread: the pools aren't this one's to touch)
+        renderer_submit(r, submit, r.demand_fence, "surface readback");  // (any thread: the pools aren't this one's to touch)
     }
     host::wait_fence(gpu.device, r.demand_fence, "the renderer's work a read of a surface waits for");
     host::check(vkResetFences(gpu.device, 1, &r.demand_fence), "vkResetFences");
@@ -3013,6 +3115,8 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
         r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     else
         r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    // (One only copied to and from, SurfaceEntry::native, has no view: Vulkan allows none.)
+    if (!(usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) return im;
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = format;
     vci.subresourceRange = {host::is_depth(format) ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 1, 0, cube ? 6u : 1u};
@@ -3116,7 +3220,7 @@ void group_cube(Renderer& r) {
         submit.commandBufferCount = 1, submit.pCommandBuffers = &r.demand_cmd;
         {
             const std::lock_guard lock(*r.queue);
-            host::queue_submit(gpu, submit, VK_NULL_HANDLE);
+            renderer_submit(r, submit, VK_NULL_HANDLE, "new render-surface initialization");
             host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");  // (the images they had may be in use by a batch)
         }
         for (uint32_t k = 0; k < 6; ++k) {
@@ -3245,8 +3349,10 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
         e.image = surface_image(r, e.hx(width), height * r.scale, r.depth_format,
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                     (sampled ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : VkImageUsageFlags{0}));
-        if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        e.staging_bytes = VkDeviceSize{width} * height * 5, e.fresh = true;
+        e.by_buffer = (r.scale > 1 || e.wide) && !r.depth_blits;
+        if ((r.scale > 1 || e.wide) && r.depth_blits)
+            e.native = surface_image(r, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        e.staging_bytes = VkDeviceSize{e.staged_width()} * height * e.staged_rows() * 5, e.fresh = true;
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = e.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = r.depth_format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
@@ -3312,7 +3418,7 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         return;
     }
     uint32_t unstored = 0;
-    if (key)
+    if (key && r.care < 2)  // (drawn as carefully as can be, all is stored)
         if (const Renderer::PassSeen& seen = r.passes_seen[key >> 56]; seen.key == key)
             for (uint32_t i = 0; i < 2; ++i)
                 if (!(writes & (1u << i)) && seen.unwritten[i] == kPassesUnwritten && (i == 0 ? target : depth)) unstored |= 1u << i;
@@ -3355,6 +3461,13 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         depth_attachment.clearValue = stencil_attachment.clearValue = clear->depth_value;
     }
     if (depth) rendering.pDepthAttachment = &depth_attachment, rendering.pStencilAttachment = &stencil_attachment;
+    if (r.marks.buffer) {
+        Renderer::Pass& pass = r.passes[++r.passes_begun % r.passes.size()];
+        pass = {};
+        pass.batch = r.flushes, pass.width = host_width, pass.height = area_height * r.scale;
+        pass.colour = target ? target->desc.address : 0, pass.depth = depth ? depth->desc.address : 0;
+        mark(r, 0, r.passes_begun), r.pass_marked = true;
+    }
     vkCmdBeginRendering(cmd, &rendering);
     r.rendering = target;
     r.rendering_depth = depth;
@@ -3899,13 +4012,13 @@ static void flush_now(const char* why) {
     t_holding_pending = true;
     {
         const std::lock_guard lock(*r.queue);
-        host::queue_submit(gpu, submit, r.fence, [&r] { let_go_of_spares(r); });
+        renderer_submit(r, submit, r.fence, uploading ? "draw batch with texture uploads" : "draw batch", [&r] { let_go_of_spares(r); });
     }
     batch.submitted = true, batch.number = r.flushes;
     for (SurfaceEntry* s : r.relaid) s->submitted = s->layout, s->relaid = false;
     r.relaid.clear();
     if (batch.arena.size > kArenaBytes) batch.small_batches = r.arena_used <= kArenaBytes ? batch.small_batches + 1 : 0;
-    if (!lazy) finish_batch(r, batch);
+    if (!lazy || r.care > 1) finish_batch(r, batch);  // (drawn as carefully as can be: a batch at a time)
     const Clock::time_point writeback_start = Clock::now();
     // The surfaces drawn: back to guest memory, as the game expects to find them; or pending, their pages unreadable until
     // something touches them.
@@ -3972,14 +4085,18 @@ static void flush_now(const char* why) {
         destroy_evicted(r, kEvictedPerFlush);
         g_stats.evict_ns += since(evict_start);
     }
-    if (r.textures.size() > kMostTextures && r.flushes >= r.next_evict) {
+    if (g_low_memory.exchange(false)) {
+        r.most_textures = std::max(kFewestTextures, std::min(r.most_textures, r.textures.size()) / 2), r.next_evict = 0, r.giving_back = 2;
+        qilin::rt::log("the system runs out of memory: %zu textures are kept, at most %zu from now on", r.textures.size(), r.most_textures);
+    }
+    if (r.textures.size() > r.most_textures && r.flushes >= r.next_evict) {
         const Clock::time_point evict_start = Clock::now();
         using Entry = std::pair<uint64_t, decltype(r.textures)::iterator>;  // (batches unused, the texture)
         static std::vector<Entry> unused;  // (kept between flushes: the RSX's thread)
         unused.clear();
         for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
             if (r.flushes - it->second.used > kLongUnused) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
-        const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerLook});
+        const size_t n = std::min({unused.size(), r.textures.size() - r.most_textures, kEvictedPerLook});
         std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
         static std::vector<VkImageView> gone;
         gone.clear();
@@ -4005,6 +4122,12 @@ static void flush_now(const char* why) {
                 return false;
             });
         g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
+    }
+    // (The textures let go leave room in the pools' blocks, which are kept: the system has none of it back until a block nothing
+    // is in is let go too.)
+    if (r.giving_back && r.flushes % 32 == 0) {
+        let_go_of_spares(r);
+        if (r.textures.size() <= r.most_textures) --r.giving_back;  // (twice: the last ones go once no batch in flight uses them)
     }
     // And when the kept texture sets near the pool's size, those unbound for 300 batches, a few at a flush.
     if (r.lasting_sets.size() > kLastingSets - kLastingSets / 8 && r.flushes >= r.next_set_scan) {
@@ -6235,6 +6358,11 @@ static void draw_now(const Draw& d) {
     } else {
         vkCmdDraw(cmd, d.count, 1, 0, 0);
     }
+    if (r.pass_marked) {
+        Renderer::Pass& pass = r.passes[r.passes_begun % r.passes.size()];
+        if (!pass.draws++) pass.vertex_first = vs.key, pass.fragment_first = fs.key;
+        pass.vertex_last = vs.key, pass.fragment_last = fs.key;
+    }
     if (scene && three_d)
         fsr3_keep(r, d, vs, fs,
                   Fsr3State::Moved{&vs, vertex_formats, bound.dynamic, first_binding, bindings, buffers, at, indexed && index_count, index_buffer, index_type,
@@ -6343,7 +6471,7 @@ void submit_flip_commands(Renderer& r) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.flip_cmd;
     const std::lock_guard lock(*r.queue);
-    host::queue_submit(*r.gpu, submit, r.flip_fence);
+    renderer_submit(r, submit, r.flip_fence, "frame copy and post-processing");
     r.flip_submitted = true;
 }
 

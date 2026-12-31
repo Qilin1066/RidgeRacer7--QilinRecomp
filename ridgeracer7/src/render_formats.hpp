@@ -105,6 +105,16 @@ inline bool can_shuffle_guest_words() {
 
 #endif
 
+// The texel of a row (or column) of `from` that texel `at` of one of `to` is nearest to, as vkCmdBlitImage's nearest filter
+// takes it: the one its centre falls in.
+constexpr uint32_t nearest_texel(uint32_t at, uint32_t to, uint32_t from) {
+    return static_cast<uint32_t>((uint64_t{2} * at + 1) * from / (uint64_t{2} * to));
+}
+template <typename T>
+void resample_row(const T* source, uint32_t from, T* target, uint32_t to, uint32_t begin = 0, uint32_t end = UINT32_MAX) {
+    for (uint32_t x = begin; x < to && x < end; ++x) target[x] = source[nearest_texel(x, to, from)];
+}
+
 inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, uint8_t* to, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm, [[maybe_unused]] auto shuffle) {
         size_t i = 0;

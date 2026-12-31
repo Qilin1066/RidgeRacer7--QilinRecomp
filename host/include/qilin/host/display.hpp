@@ -58,6 +58,13 @@ public:
     // foreground", as of the last poll). Nothing is presented meanwhile (the system allows no GPU work there): the
     // caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // iPadOS and Android said since the last call that memory runs out: what can be made again is to be given back, or the
+    // system ends the app.
+    bool take_low_memory();
+    // Android: the window has another surface to draw on (GameActivity's surfaceCreated; any thread). The app coming back in
+    // front doesn't always say so: SDL drops a pause and a resume that both wait when the game next looks (a quick switch to
+    // another app and back), and the game went on with the surface that was gone.
+    static void window_has_new_surface();
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
     // word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);

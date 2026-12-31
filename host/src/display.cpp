@@ -1970,6 +1970,16 @@ std::vector<uint8_t> Display::read_back() {
     return std::vector<uint8_t>(p, p + bytes);
 }
 
+void Display::resize_headless(uint32_t width, uint32_t height) {
+    Impl& d = *impl_;
+    if (d.window || !d.valid_frame_size(width, height) || (width == d.target.width && height == d.target.height)) return;
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
+    d.readback.destroy(d.gpu), d.target.destroy(d.gpu);
+    d.readback_current = false;
+    d.options.width = width, d.options.height = height;
+    d.target = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+}
+
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) {

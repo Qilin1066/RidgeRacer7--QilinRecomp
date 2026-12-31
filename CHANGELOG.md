@@ -17,6 +17,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - The render resolution changes at once, while you play. It needed another start of the game.
+- The aspect ratio changes at once too, and "Original" now shows 16:9 as well. Auto follows the window to another screen.
+- At 2x to 4x, leaves, thin bright lines and lit windows keep their full brightness when the picture is brought down to the window's size. They came out a little too dark.
 - With FSR 3 at quality, balanced or performance, textures are as sharp as the picture's full size asks for.
 - Pictures between the game's own come at even steps on displays of 75, 90, 144 and 165 Hz too. In 0.19.2 the motion was uneven there.
 - Pictures between the game's own are given up one step at a time when drawing them all makes the game itself late, and tried again later.

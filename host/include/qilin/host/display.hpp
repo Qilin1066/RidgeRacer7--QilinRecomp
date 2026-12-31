@@ -222,6 +222,9 @@ public:
     Gpu& gpu();
     // Headless: the last frame presented, as RGBA8 at the target's size. Opaque black before the first frame.
     std::vector<uint8_t> read_back();
+    // Headless: another size from here on, as a window dragged to it (nothing is on it until the next picture is shown:
+    // the last one's image may be gone by now).
+    void resize_headless(uint32_t width, uint32_t height);
     const std::string& device_name() const;
 
     // The picture's settings, from the next present.

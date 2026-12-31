@@ -156,6 +156,23 @@ std::string generic_name(const fs::path& path) {
     return out;
 }
 
+namespace {
+// FAT, FAT32, exFAT: no change time, and a file number that can be another at the next look.
+bool on_fat(HANDLE file) {
+    wchar_t system[MAX_PATH + 1]{};
+    if (!GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, system, MAX_PATH + 1)) return false;
+    return std::wstring_view(system).starts_with(L"FAT") || std::wstring_view(system) == L"exFAT";
+}
+}  // namespace
+
+bool read_refused(const fs::path& path) {
+    const HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_ACCESS_DENIED;
+    CloseHandle(file);
+    return false;
+}
+
 std::optional<FileStamp> file_stamp(const fs::path& path) {
     const HANDLE file = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -163,17 +180,26 @@ std::optional<FileStamp> file_stamp(const fs::path& path) {
     FILE_BASIC_INFO basic{};
     BY_HANDLE_FILE_INFORMATION info{};
     const bool read = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic) && GetFileInformationByHandle(file, &info);
+    const bool no_change_time = read && (basic.ChangeTime.QuadPart == 0 || on_fat(file) || environment("QILIN_NO_CHANGE_TIME") == "1");
     CloseHandle(file);
-    if (!read || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || basic.ChangeTime.QuadPart == 0)
+    if (!read || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || basic.LastWriteTime.QuadPart == 0)
         return std::nullopt;
     const auto number = [](DWORD high, DWORD low) { return std::to_string((static_cast<unsigned long long>(high) << 32) | low); };
     FileStamp out;
+    // FILETIME counts 100 ns from 1601.
+    const auto seconds = [](long long time) { return static_cast<std::int64_t>((time - 116444736000000000LL) / 10000000LL); };
+    if (no_change_time) {
+        out.key = number(info.nFileSizeHigh, info.nFileSizeLow) + ":" + std::to_string(basic.LastWriteTime.QuadPart);
+        out.newest = seconds(basic.LastWriteTime.QuadPart) + 2;
+        const auto samples = file_samples(path);
+        if (!samples) return std::nullopt;
+        out.key += ":" + *samples;
+        return out;
+    }
     out.key = std::to_string(info.dwVolumeSerialNumber) + ":" + number(info.nFileIndexHigh, info.nFileIndexLow) + ":" +
               number(info.nFileSizeHigh, info.nFileSizeLow) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
               std::to_string(basic.ChangeTime.QuadPart);
-    // FILETIME counts 100 ns from 1601.
-    const long long newest = std::max(basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart);
-    out.newest = (newest - 116444736000000000LL) / 10000000LL;
+    out.newest = seconds(std::max(basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart));
     return out;
 }
 

@@ -258,7 +258,7 @@ std::string files_folder_note(const Kit& kit) {
     const auto written = write_file(probe, "x");
     fs::remove(long_path(probe), ec);
     if (written) return {};
-    if (const fs::space_info space = fs::space(long_path(root), ec); !ec && space.available < (std::uintmax_t{1} << 20)) return {};  // (full: said with what is needed)
+    if (room_at(root) < (std::uintmax_t{1} << 20)) return {};  // (full: said with what is needed)
     return "The folder you chose for the big files, " + show(kit.files_base) + ", can't be written to. Choose another one (More, Room on the disk).";
 }
 
@@ -335,11 +335,11 @@ std::expected<std::string, std::string> choose_files_folder(std::vector<Kit>& ki
 
     // Room for all of it (and a little: the folder is for files still to come).
     const fs::path new_shared = base.empty() ? now.front().shared_user() : base;
-    const fs::space_info space = fs::space(long_path(new_shared), ec);
+    const std::uintmax_t there_is = room_at(new_shared);
     constexpr std::uint64_t kSpare = 64ull << 20;
-    if (!ec && space.available != static_cast<std::uintmax_t>(-1) && space.available < need + kSpare)
+    if (there_is < need + kSpare)
         return std::unexpected("Moving the big files needs about " + show_bytes(need + kSpare) + " free in " + there + ", and there are " +
-                               show_bytes(space.available) + ". Nothing was moved: make room there, or choose another folder.");
+                               show_bytes(there_is) + ". Nothing was moved: make room there, or choose another folder.");
 
     // Copied and read back. Until all of it is, nothing that is in use changes.
     std::vector<fs::path> made_here;    // discs that weren't there before

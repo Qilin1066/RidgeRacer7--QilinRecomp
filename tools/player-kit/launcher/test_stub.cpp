@@ -393,6 +393,19 @@ int main(int argc, char** argv) {
             object << header.rdbuf();
             return object ? 0 : 3;
         }
+        if (const char* fault = std::getenv("QILIN_STUB_ZIG_CACHE")) {  // as zig says it of a cache it can't use, any but the build's own; or lld of the game
+            const char* cache = std::getenv("ZIG_GLOBAL_CACHE_DIR");
+            if (std::string_view(fault) == "symbol") {
+                std::fprintf(stderr, "ld.lld: error: undefined symbol: fixture\n");
+                return 1;
+            }
+            if (!cache || !std::string_view(cache).ends_with("zig-cache-once")) {
+                std::fprintf(stderr, "error: unable to build libc++: InvalidCacheManifest\n");
+                return 1;
+            }
+            std::error_code made;
+            fs::create_directories(native(cache) / "o", made);
+        }
         if (std::getenv("QILIN_STUB_EMPTY_LINK")) {
             std::ofstream empty(target, std::ios::binary);
             return 0;

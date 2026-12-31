@@ -305,9 +305,10 @@ std::string folder_note(const Kit& kit) {
     // drive and an antivirus that guards it all answer the same way.)
     const fs::path probe = kit.work / "write-test.tmp";
     if (ec || !write_file(probe, "x")) {
-        const fs::space_info space = fs::space(long_path(kit.top), ec);
-        if (!ec && space.available < (std::uintmax_t{1} << 20)) return {};  // (full, which room_note says)
-        return "This folder (" + show(kit.top) + ") can't be written to, and the game is built in it. " + kElsewhere;
+        // (The download's folder, or the data folder where that holds work: a Mac, a frontend's setup.)
+        const fs::path& place = within(kit.work, kit.top) ? kit.top : kit.user;
+        if (room_at(place) < (std::uintmax_t{1} << 20)) return {};  // (full, which room_note says)
+        return "This folder (" + show(place) + ") can't be written to, and the game is built in it. " + kElsewhere;
     }
     fs::remove(long_path(probe), ec);
 #if defined(_WIN32)
@@ -340,14 +341,12 @@ std::string folder_note(const Kit& kit) {
 }
 
 std::string room_note(const Kit& kit) {
-    std::error_code ec;
-    const fs::space_info space = fs::space(long_path(kit.work), ec);
-    if (ec) return {};  // (a drive that can't say: the build finds out)
+    const std::uintmax_t left = room_at(kit.work);
     const std::uintmax_t have = folder_size(kit.work / "gen") + folder_size(kit.work / "obj");
     const std::uintmax_t want = kit.build_space_mb << 20;
     const std::uintmax_t need = want > have ? want - have : 0;
-    if (space.available >= need) return {};
-    return "Building the game needs about " + show_bytes(need) + " free where this folder is, and there are " + show_bytes(space.available) +
+    if (left >= need) return {};
+    return "Building the game needs about " + show_bytes(need) + " free where this folder is, and there are " + show_bytes(left) +
            ". Free some space first, or close this window and move the folder to a drive with more.";
 }
 

@@ -175,6 +175,47 @@ inline std::string without_folders_in(std::string_view list, std::string_view fo
     return out;
 }
 
+// Whether a variable names a place of the player's or a frontend's own data, or this launcher's: kept even
+// where that is inside the AppImage's folder (one that was unpacked, with its data in it).
+inline bool data_variable(std::string_view name) {
+    return name == "HOME" || name == "PWD" || name == "TMPDIR" || name.starts_with("RECOMPLAUNCHER_") || name.starts_with("QILIN_") ||
+           name.ends_with("_SAVE_DIR") || (name.starts_with("XDG_") && (name.ends_with("_HOME") || name == "XDG_RUNTIME_DIR"));
+}
+
+// `entry` ("NAME=value") as it is for a program that isn't of the AppImage mounted at `folder`: "" where
+// nothing of it is left. Its start script puts folders of its own in front of more than PATH and
+// LD_LIBRARY_PATH: XDG_DATA_DIRS (where Vulkan's drivers are looked up), GTK's, Qt's, GStreamer's and
+// GIO's modules, built against the libraries in it.
+inline std::string without_appimage(std::string_view entry, std::string_view folder) {
+    if (folder.empty()) return std::string(entry);
+    if (appimage_variable(entry)) return {};
+    const std::size_t equals = entry.find('=');
+    if (equals == std::string_view::npos) return std::string(entry);
+    const std::string_view name = entry.substr(0, equals), value = entry.substr(equals + 1);
+    if (data_variable(name)) return std::string(entry);
+    // (LD_PRELOAD has spaces between its files too: Steam's overlay beside one of the AppImage's.)
+    std::string list(value);
+    if (name == "LD_PRELOAD") std::ranges::replace(list, ' ', ':');
+    const std::string kept = without_folders_in(list, folder);
+    if (kept.size() == value.size()) return std::string(entry);
+    if (!kept.empty()) return std::string(name) + "=" + kept;
+    return name == "PATH" ? "PATH=/usr/local/bin:/usr/bin:/bin" : std::string();
+}
+
+// The mounted AppImage that a list of folders leads into ("/tmp/.mount_QuiverXy12/usr/lib" ->
+// "/tmp/.mount_QuiverXy12"), for a frontend that passes its libraries on but not APPDIR; or "".
+inline std::string appimage_mount_in(std::string_view list) {
+    for (std::string_view rest = list; !rest.empty();) {
+        const std::size_t end = std::min(rest.find(':'), rest.size());
+        const std::string_view entry = rest.substr(0, end);
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+        const std::size_t at = entry.find("/.mount_");
+        if (!entry.starts_with('/') || at == std::string_view::npos) continue;
+        return std::string(entry.substr(0, entry.find('/', at + 1)));
+    }
+    return {};
+}
+
 // Where zig keeps its own cache (its C++ library, compiled for this computer): the folder it
 // is told, else in $XDG_CACHE_HOME, else in the home folder. "": nowhere, and it stops.
 inline std::string zig_cache_folder(std::string_view told, std::string_view xdg_cache, std::string_view home) {

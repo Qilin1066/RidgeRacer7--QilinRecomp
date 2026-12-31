@@ -437,9 +437,7 @@ std::expected<void, std::string> check_download_version(const fs::path& folder, 
 
 // " The disk is full..." after a step that failed with almost nothing left where it wrote, else "".
 std::string full_note(const fs::path& staging) {
-    std::error_code ec;
-    const auto space = fs::space(long_path(staging), ec);
-    if (ec || space.available >= (std::uintmax_t{64} << 20)) return {};
+    if (room_at(staging) >= (std::uintmax_t{64} << 20)) return {};
     return " The disk is full: free some space on it, then try again.";
 }
 #if defined(__APPLE__)
@@ -613,9 +611,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     // The download and at least as much again unpacked: less than that can't work.
     // (Unpacked it is about what this version's files are, more than twice the download.)
     const std::uint64_t need = progress.total + std::max<std::uint64_t>(progress.total, progress.total ? folder_size(kit.kit) : 0);
-    if (const auto space = fs::space(long_path(staging), ec); !ec && space.available < need)
+    if (const std::uintmax_t left = room_at(staging); left < need)
         return give_up("The update needs over " + show_bytes(need) + " free beside this folder, and there are " +
-                       show_bytes(space.available) + ". Free some space, then try again.");
+                       show_bytes(left) + ". Free some space, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
     if (const auto got = fetch(release.asset_url, archive, progress.received, cancel, &progress.waiting); !got) {
         if (cancel) return stopped();

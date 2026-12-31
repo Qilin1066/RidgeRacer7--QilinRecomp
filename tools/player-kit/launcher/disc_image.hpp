@@ -109,6 +109,12 @@ std::string extraction_advice(const std::filesystem::path& image, std::string_vi
 bool image_at_fault(const std::filesystem::path& image, std::string_view said);
 // Whether what Dolphin's tool said is the computer's fault (no permission, no room), not the image's.
 bool system_at_fault(std::string_view said);
+// Removes what an unpacking that was cut off a day ago or more left in the discs' folder: gigabytes, which can be
+// all that is missing where there is no room for a build.
+void remove_cut_unpackings(const Kit& kit);
+// Whether what prepare_input refused with is no fault of the chosen disc: no room, a folder that can't be written,
+// a tool that doesn't start or couldn't be downloaded, a file of the download. Another disc is no help then, and a frontend mustn't ask for one.
+bool setup_at_fault(std::string_view refusal);
 
 // What a disc's preparation stopped by the player says.
 inline constexpr std::string_view kPreparationStopped = "Stopped: nothing was kept. Choose it again to start over.";

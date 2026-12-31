@@ -13,6 +13,7 @@
 // .exe, another CPU and the command line's quoting. No game data.
 //
 //   qilin_launcher_build_test <test_stub> <qilin> <scratch folder>
+//   qilin_launcher_build_test --front <launcher> <test_stub> <scratch folder>   (the program itself: test_front)
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -29,6 +30,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -354,6 +356,45 @@ void test_crash_report(Kit kit) {
         std::string previous = environment("USERPROFILE");
         ~RestoreProfile() { set_env("USERPROFILE", previous.empty() ? nullptr : previous.c_str()); }
     } restore_profile;
+    {
+        // The folder's short name says who the player is too (TEMP has it, and what the compiler writes there).
+        const fs::path long_name = kit.top / "a player's long name";
+        fs::create_directories(long_name);
+        std::wstring spelt(1024, L'\0');
+        spelt.resize(GetShortPathNameW(long_name.c_str(), spelt.data(), 1024));
+        set_env("USERPROFILE", show(long_name).c_str());
+        std::string text = "in " + show(fs::path(spelt)) + "\\AppData, " + show(long_name) + "\\AppData";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "in %USERPROFILE%\\AppData, %USERPROFILE%\\AppData");
+        // A profile moved to another drive, a junction in its place: where it really is says so too.
+        const fs::path system = from_utf8(environment("SystemRoot")) / "System32";
+        (void)run(tool(system / "cmd.exe", {"/d", "/c", "mklink", "/J", "joined", "a player's long name"}, kit.top, kit.top / "junction.log"));
+        set_env("USERPROFILE", show(kit.top / "joined").c_str());
+        text = "in " + show(fs::canonical(long_name)) + "\\AppData, " + show(kit.top / "joined") + "\\AppData";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "in %USERPROFILE%\\AppData, %USERPROFILE%\\AppData");
+        std::error_code gone;
+        fs::remove(kit.top / "joined", gone);
+        // At a sentence's end, in quotes with each separator twice, and by a program that prints in Windows' own code
+        // page; a longer name that begins the same is another's.
+        set_env("USERPROFILE", "C:\\Users\\Jos\xC3\xA9");
+        text = "at C:\\Users\\Jos\xC3\xA9. C:\\Users\\Jos\xC3\xA9.";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "at %USERPROFILE%. %USERPROFILE%.");
+        text = "\"C:\\\\Users\\\\Jos\xC3\xA9\\\\x\"";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "\"%USERPROFILE%\\\\x\"");
+        text = "C:\\Users\\Jos\xC3\xA9.old C:\\Users\\Jos\xC3\xA9phine\\x";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "C:\\Users\\Jos\xC3\xA9.old C:\\Users\\Jos\xC3\xA9phine\\x");
+        DWORD page = 0;
+        GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&page), 2);
+        if (page == 1252) {
+            text = "error: C:\\Users\\Jos\xE9\\a.cpp";
+            qilin::ProfileRedaction().redact(text);
+            CHECK(text == "error: %USERPROFILE%\\a.cpp");
+        }
+    }
     set_env("USERPROFILE", "C:\\Users\\Report Fixture");
     const std::string profile_path = "c:/USERS/report fixture";
     const std::string display_profile = "%USERPROFILE%";
@@ -371,6 +412,23 @@ void test_crash_report(Kit kit) {
         std::string text = "a /home/report fixture/x b=/home/report fixture c /data/home/report fixture/y /home/report fixtures";
         privacy.redact(text);
         CHECK(text == "a ~/x b=~ c /data/home/report fixture/y /home/report fixtures");
+    }
+    {
+        // A home reached by a link: the folder's real place names the player too.
+        const fs::path real = fs::canonical(kit.top) / "real home", link = kit.top / "linked home";
+        std::error_code linked;
+        fs::create_directories(real);
+        fs::create_directory_symlink(real, link, linked);
+        CHECK(!linked);
+        set_env("HOME", link.c_str());
+        std::string text = "at " + real.string() + "/.local and " + link.string() + "/.local";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "at ~/.local and ~/.local");
+        set_env("HOME", "/var/home/alice");
+        text = "at /home/alice/x and /var/home/alice/x";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "at ~/x and ~/x");
+        set_env("HOME", "/home/report fixture");
     }
 #endif
     kit.work = kit.top / "report-work";
@@ -529,6 +587,7 @@ void test_system() {
     CHECK(system.starts_with("Windows ") && system.find('.') != std::string::npos);
     // A crash's status is named, not only its number.
     CHECK(describe_exit(0xC000007Bul).find("another processor") != std::string::npos);
+    CHECK(describe_exit(0xCFFFFFFFul).find("stopped responding") != std::string::npos);  // frozen, not crashed
     CHECK(describe_exit(0xE0000001ul) == "exit code 0xE0000001");
 #elif defined(__APPLE__)
     CHECK(system.starts_with("macOS "));
@@ -539,10 +598,125 @@ void test_system() {
 #endif
 }
 
+// The launcher itself (`program`), as RecompLauncher's setup and `--setup` start it: what is asked before a disc is
+// unpacked, and `wrong-input` only for a disc that is wrong. No graphics driver is found where one is taken away
+// (the Vulkan loader's own switches), and none is needed: nothing here is built to its end.
+int test_front(const fs::path& program, const fs::path& stub, const fs::path& scratch) {
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    const fs::path top = scratch / "a download", data = scratch / "data";
+    const std::string suffix(executable_suffix());
+    for (const fs::path& folder : {top / "kit" / "lib", top / "kit" / "include", data, top / "wrong"}) fs::create_directories(folder);
+    const fs::path launcher = top / ("Play Fixture" + suffix);
+    copy_program(program, launcher);
+    copy_program(stub, top / "kit" / ("qilin" + suffix));
+    copy_program(stub, top / "kit" / ("compiler" + suffix));
+    put(top / "kit" / "VERSION", "front-test\n");
+    put(top / "kit" / "lib" / "libfixture_kit.a", "fixture");
+    put(top / "kit" / "include" / "stub.hpp", "header");
+    put(top / "kit" / "build-flags.txt", "cxxflags = -O2\nldflags = -static\nlibs = $kit/lib/libfixture_kit.a\n");
+    put(top / "kit" / "game.txt", "game=fixturegame\ntitle=Fixture\nexe=Fixture" + suffix + "\nbuild=Fixture (World)\npackage=Fixture\ncompiler=compiler" + suffix +
+                                      "\ninput=either\nextract_disc_images=1\ndisc_images=iso\ninput_extensions=iso\n");
+    put(top / "good.iso", "xboximage");
+    put(top / "broken.iso", "not a disc");
+    put(top / "packed.zip", "PK");
+    put(top / "wrong" / "identity.txt", "wrong");
+    auto kits = load_kits(launcher, data);
+    CHECK(kits.has_value());
+    if (!kits) return std::printf("%s\n", kits.error().c_str()), 1;
+    Kit& kit = kits->front();
+    kit.work = kit.user / "work";
+
+    struct Said {
+        unsigned long code = 0;
+        std::string out, err;
+        bool wrong_input() const { return out.starts_with("wrong-input game ") || out.contains("\nwrong-input game "); }
+    };
+    using Environment = std::vector<std::pair<std::string, std::string>>;
+    const Environment no_driver = {{"VK_LOADER_DRIVERS_DISABLE", "*"}, {"VK_DRIVER_FILES", show(scratch / "none.json")}, {"VK_ICD_FILENAMES", show(scratch / "none.json")}};
+    const Environment no_room = {{"QILIN_FREE_SPACE_MB", "1"}};
+    const auto start = [&](std::vector<std::string> args, const Environment& given) {
+        Command c = tool(launcher, std::move(args), top, scratch / "out.txt");
+        c.err = scratch / "err.txt";
+        c.environment = given;
+        c.environment.emplace_back("RECOMPLAUNCHER_DATA", show(data));
+        c.environment.emplace_back("QILIN_SAVE_DIR", show(data));
+        Said said;
+        const auto code = run(c);
+        CHECK(code.has_value());
+        said.code = code.value_or(0);
+        said.out = read_file(c.out).value_or("");
+        said.err = read_file(c.err).value_or("");
+        return said;
+    };
+    const auto prepare = [&](const fs::path& disc, const Environment& given) {
+        return start({"--recomplauncher-prepare", "--disc=game:" + show(disc)}, given);
+    };
+    const auto unpacked = [&] {
+        for (const auto& entry : fs::directory_iterator(kit.discs(), ec))
+            if (entry.is_directory()) return true;
+        return false;
+    };
+    const auto print = [](const Said& said) { std::printf("  exit %lu\n  out: %s\n  err: %s\n", said.code, said.out.c_str(), said.err.c_str()); };
+    [[maybe_unused]] const int before = failures;
+    [[maybe_unused]] constexpr std::string_view kNeeds = "The game needs a graphics driver with Vulkan 1.3.";
+
+    // Not built yet. (Exit codes: "not 0" where the driver was asked, as a sanitizer may have its own to say of it.)
+#if !defined(__APPLE__)  // (its MoltenVK is in the app: not asked)
+    Said said = prepare(top / "good.iso", no_driver);
+    CHECK(said.code != 0 && said.err.contains(kNeeds) && !said.wrong_input() && !unpacked());
+    if (failures != before) print(said);
+    said = start({"--setup", show(top / "good.iso")}, no_driver);
+    CHECK(said.code != 0 && said.err.contains(kNeeds) && !unpacked());
+#endif
+    // (Where there is no driver for this test, that is said first.)
+    const Said full = prepare(top / "good.iso", no_room);
+    CHECK(full.code != 0 && !full.wrong_input() && !unpacked() &&
+          (full.err.contains("Building the game needs about ") || full.err.contains("The game needs a graphics driver")));
+
+    // Built, by this kit, from another disc: the driver is asked only once the disc is known to need a build.
+    const auto identity = build_identity(kit);
+    CHECK(identity.has_value());
+    fs::create_directories(kit.work, ec);
+    put(kit.game_exe(), "game");
+    const auto built_by = [&](const std::string& with) { put(kit.work / "built-with.txt", with + "\n" + std::string(64, '0') + "\n" + file_hash(kit.game_exe()) + "\n"); };
+    built_by(identity.value_or(""));
+    for (const auto& [disc, why] : {std::pair<const char*, const char*>{"packed.zip", "is a packed file"}, {"broken.iso", "broken.iso"}, {"wrong", "Other Game (Europe)"}}) {
+        const Said refused = prepare(top / disc, {});
+        const auto at = refused.out.find("wrong-input game ");
+        const bool right = refused.code == 1 && refused.wrong_input() && refused.out.find(why, at) != std::string::npos;
+        CHECK(right);
+        if (!right) print(refused);
+    }
+    const Said no_place = prepare(top / "good.iso", no_room);
+    CHECK(no_place.code == 1 && !no_place.wrong_input() && no_place.err.contains("Make room"));
+#if !defined(__APPLE__)
+    // Built by an earlier download: the update has to build it, so nothing is unpacked first.
+    built_by("an earlier kit");
+    said = prepare(top / "good.iso", no_driver);
+    CHECK(said.code != 0 && said.err.contains(kNeeds) && !said.wrong_input() && !unpacked());
+    built_by(identity.value_or(""));
+    said = prepare(top / "good.iso", no_driver);
+    CHECK(said.code != 0 && said.err.contains(kNeeds) && !said.wrong_input() && unpacked());
+#endif
+    if (failures) return std::printf("%d failed\n", failures), 1;
+    std::printf("launcher front test: passed\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
+#if defined(__linux__)
+    // (Started anew: 7 where the AppImage's own is gone, and the arguments, the other libraries and a frontend's data are as they were.)
+    if (argc == 4 && std::string_view(argv[1]) == "--leave-appimage") {
+        leave_appimage(argv);
+        return std::string_view(argv[2]) == "two words" && !*argv[3] && environment("APPDIR").empty() && environment("LD_LIBRARY_PATH") == "/opt/lib" &&
+                       environment("RECOMPLAUNCHER_DATA") == "/tmp/.mount_QuiverX/data" && environment(kLeftAppImage).starts_with("/tmp/.mount_QuiverX") ? 7 : 1;
+    }
+#endif
+    const bool front = argc == 5 && std::string_view(argv[1]) == "--front";
+    if (argc != 4 && !front) {
         std::printf("usage: qilin_launcher_build_test <test_stub> <qilin> <scratch folder>\n");
         return 2;
     }
@@ -551,6 +725,7 @@ int main(int argc, char** argv) {
     // The command line as UTF-16 (the scratch folder may be anywhere).
     int wargc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (front && wargv && wargc == 5) return test_front(wargv[2], wargv[3], wargv[4]);
     if (!wargv || wargc != 4) return 2;
     const fs::path stub = wargv[1], qilin = wargv[2], scratch = wargv[3];
     LocalFree(wargv);
@@ -563,6 +738,7 @@ int main(int argc, char** argv) {
     const fs::path compiler = top / "kit" / "toolchain" / "bin" / "x86_64-w64-mingw32-clang++.exe";
     const std::string compiler_lines;
 #else
+    if (front) return test_front(argv[2], argv[3], argv[4]);
     const fs::path stub = argv[1], qilin = argv[2], scratch = argv[3];
     // Quotes and a semicolon too: a POSIX name can hold them.
     const fs::path top = scratch / fs::path(u8"kit with spaces \u00e9 & $PATH ;'q' \"d\"");
@@ -851,6 +1027,23 @@ int main(int argc, char** argv) {
         CHECK(run(for_build(shell)) == 0ul && read_file(said) == std::string("[||||/usr/bin:/bin]\n"));
         setenv("PATH", "/tmp/.mount_QuiverX/usr/bin", 1);
         CHECK(run(shell) == 0ul && read_file(said) == std::string("[/opt/dev/include|||/opt/lib|/usr/local/bin:/usr/bin:/bin]\n"));
+        // The launcher itself starts anew without them, in the same process, whether or not APPDIR was passed on.
+        // (By fork and exec, as a frontend starts it: Process::start leaves them out by itself.)
+        setenv("PATH", "/usr/bin:/bin", 1);
+        const std::string data_before = environment("RECOMPLAUNCHER_DATA");
+        setenv("RECOMPLAUNCHER_DATA", "/tmp/.mount_QuiverX/data", 1);
+        const std::string program = own_path().string();
+        for (const bool told : {true, false}) {
+            if (!told) unsetenv("APPDIR");
+            const pid_t child = fork();
+            if (child == 0) {
+                execl(program.c_str(), program.c_str(), "--leave-appimage", "two words", "", static_cast<char*>(nullptr));
+                _exit(99);
+            }
+            int status = 0;
+            CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+        }
+        set_env("RECOMPLAUNCHER_DATA", data_before.empty() ? nullptr : data_before.c_str());
 #else
         CHECK(run(for_build(shell)) == 0ul && read_file(said).value_or("").starts_with("[|/tmp/.mount_QuiverX/|"));
 #endif
@@ -994,8 +1187,26 @@ int main(int argc, char** argv) {
     // build.log names the launcher that built it, by LAUNCHER_VERSION's number.
     CHECK(read_file(kit.build_log()).value_or("").contains(" (launcher " QILIN_LAUNCHER_VERSION ")\r\n"));  // (build.log lines end in CR LF)
     {
+        // The disc's sheet and track moved (a USB drive with another letter, a card mounted elsewhere): the same
+        // disc, and nothing is compiled again.
+        const auto elsewhere = top / "another drive";
+        fs::create_directories(elsewhere);
+        fs::copy_file(disc, elsewhere / disc.filename(), fs::copy_options::overwrite_existing);
+        fs::copy_file(track, elsewhere / track.filename(), fs::copy_options::overwrite_existing);
+        CHECK(up_to_date(kit, *identity, elsewhere / disc.filename()) && built_from(kit, elsewhere / disc.filename()));
+        put(elsewhere / track.filename(), " of another disc", true);
+        CHECK(!up_to_date(kit, *identity, elsewhere / disc.filename()));
+        fs::remove_all(elsewhere, ec);
+        // Finder's and Explorer's own files in the kit are nothing the game is built from.
+        for (const char* name : {"lib/.DS_Store", "include/desktop.ini"}) {
+            fs::create_directories((kit.kit / name).parent_path());
+            put(kit.kit / name, "x");
+            CHECK(build_identity(kit) == identity);
+            fs::remove(kit.kit / name, ec);
+        }
         const auto other = top / "another supported disc.cue";
         fs::copy_file(disc, other, fs::copy_options::overwrite_existing);
+        put(other, "REM another disc\n", true);
         fs::last_write_time(other, fs::last_write_time(disc));
         CHECK(!up_to_date(kit, *identity, other));
         // The previous build is playable from its own disc only (after a failed rebuild).
@@ -1066,6 +1277,95 @@ int main(int argc, char** argv) {
             CHECK(build());
             CHECK(up_to_date(kit, *identity, disc));
         }
+        // A drive without change times (FAT, exFAT): not read whole at each start either (a digest that is
+        // remembered is believed), but another file, with another write time, is.
+        {
+            set_env("QILIN_NO_CHANGE_TIME", "1");
+            // (The game too: one of the last few seconds isn't remembered.)
+            fs::last_write_time(kit.game_exe(), fs::last_write_time(kit.game_exe()) - std::chrono::hours(1));
+            CHECK(up_to_date(kit, *identity, disc) && up_to_date(kit, *identity, disc));
+            const auto by_time = read_file(kit.user / "input-hashes.txt");
+            CHECK(by_time.has_value());
+            if (by_time) {
+                auto wrong = *by_time;
+                for (std::size_t at = 0; at < wrong.size(); at = wrong.find('\n', at) + 1) wrong[at] = wrong[at] == '0' ? '1' : '0';
+                put(kit.user / "input-hashes.txt", wrong);
+                CHECK(!up_to_date(kit, *identity, disc));  // (believed)
+                put(kit.user / "input-hashes.txt", *by_time);
+                const auto exe_time = fs::last_write_time(kit.game_exe());
+                const auto whole = read_file(kit.game_exe());
+                auto other_game = whole.value_or("x");
+                other_game.back() ^= 1;
+                put(kit.game_exe(), other_game);
+                // (Of the same write time first: the archives of disc collections give every file the same one.)
+                fs::last_write_time(kit.game_exe(), exe_time);
+                CHECK(!up_to_date(kit, *identity, disc));
+                fs::last_write_time(kit.game_exe(), exe_time + std::chrono::seconds(10));
+                CHECK(!up_to_date(kit, *identity, disc));
+                put(kit.game_exe(), whole.value_or(""));
+                fs::last_write_time(kit.game_exe(), exe_time);
+                CHECK(up_to_date(kit, *identity, disc));
+            }
+            set_env("QILIN_NO_CHANGE_TIME", nullptr);
+        }
+#if defined(_WIN32)
+        // A file of the download in another program's hands: waited for, and never called an incomplete download.
+        {
+            const auto hold = [&](const fs::path& file) {
+                return CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            };
+            put(kit.user / "file-hashes.txt", "");
+            HANDLE held = hold(kit.flags_file());
+            CHECK(held != INVALID_HANDLE_VALUE);
+            const auto refused = build_identity(kit);
+            CHECK(!refused && refused.error().starts_with("Can't read ") && !refused.error().contains("incomplete"));
+            std::thread release([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                CloseHandle(held);
+            });
+            CHECK(build_identity(kit) == identity);
+            release.join();
+            // The build's own record too: unread, the game counted as never built.
+            held = hold(kit.work / "built-with.txt");
+            CHECK(held != INVALID_HANDLE_VALUE);
+            std::thread later([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                CloseHandle(held);
+            });
+            CHECK(up_to_date(kit, *identity, disc));
+            later.join();
+        }
+#endif
+        CHECK(unreadable_kit_file(top / "gone.a", "can't open gone.a") == "This download is incomplete: can't open gone.a. Unpack it again.");
+        CHECK(!unreadable_kit_file(kit.flags_file(), "can't open it").contains("incomplete"));
+        // One this account may not read: no other program is blamed, and nothing is waited for.
+        {
+            const fs::path closed = top / "closed.a";
+            put(closed, "x");
+#if defined(_WIN32)
+            const auto rights = [&](std::vector<std::string> args) {
+                args.insert(args.begin(), show(closed));
+                (void)run(tool(from_utf8(environment("SystemRoot")) / "System32" / "icacls.exe", std::move(args), top, top / "rights.log"));
+            };
+            rights({"/deny", "*S-1-1-0:(RD)"});
+#else
+            fs::permissions(closed, fs::perms::none, ec);
+#endif
+            if (read_refused(closed)) {  // (not for root)
+                const auto asked = std::chrono::steady_clock::now();
+                CHECK(!sha256_file(closed) && !read_file(closed));
+                CHECK(std::chrono::steady_clock::now() - asked < std::chrono::seconds(1));
+                CHECK(unreadable_kit_file(closed, "can't open it").contains("this account may not read it"));
+            }
+#if defined(_WIN32)
+            else CHECK(!"the file's rights couldn't be changed");
+            rights({"/remove:d", "*S-1-1-0"});
+#endif
+            fs::remove(closed, ec);
+        }
+#if defined(__linux__)
+        CHECK(room_at("/proc") == UINTMAX_MAX);  // (a file system that says it has no size isn't a full one)
+#endif
         // ...and an edit of the same size with the old write time is still seen.
         if (track_content && !track_content->empty()) {
             auto edited = *track_content;
@@ -1229,6 +1529,26 @@ int main(int argc, char** argv) {
     CHECK(build());
     options.use_cache = true;
     set_env("QILIN_STUB_HELD", nullptr);
+    {
+        // zig's cache in the home folder damaged: linked once more with one beside the build, which goes again. Not where the game's own code is at fault.
+        Kit by_zig = kit;
+        by_zig.compiler_path = "toolchain/zig-test/zig" + suffix;
+        const fs::path zig = by_zig.compiler();
+        fs::create_directories(zig.parent_path());
+        copy_program(stub, zig);
+        const auto linked = [&](const char* fault) {
+            set_env("QILIN_STUB_ZIG_CACHE", fault);
+            const auto r = build_game(by_zig, disc, progress, cancel, options);
+            set_env("QILIN_STUB_ZIG_CACHE", nullptr);
+            CHECK(!fs::exists(kit.work / "zig-cache-once"));
+            return std::pair(r.has_value(), read_file(kit.build_log()).value_or("").contains("Linking failed: once more, with a cache of its own"));
+        };
+        CHECK(linked("cache") == std::pair(true, true));
+        CHECK(linked("symbol") == std::pair(false, false));
+        CHECK(read_file(kit.build_log()).value_or("").contains("System: " + system_description()));
+        fs::remove_all(zig.parent_path());
+        CHECK(build());
+    }
     // The download on a stick that was pulled: said as that, and the build goes on when it is back.
     {
         const fs::path away = top / "kit-away";
@@ -2305,6 +2625,18 @@ int main(int argc, char** argv) {
               one_place.message.find(" or ") == std::string::npos);
         set_env("QILIN_FREE_SPACE_MB", nullptr);
         CHECK(!no_room.ok && no_room.message.starts_with("Unpacking short.iso needs about 0.3 GB free on "));
+        // No room is nothing to choose another disc for (RecompLauncher's setup asked for one); a bad image is.
+        CHECK(setup_at_fault(no_room.message) && setup_at_fault(one_place.message));
+        for (const char* place : {"Couldn't write a.iso in D:/discs: is the drive full?", "The disc extractor couldn't start: access is denied.",
+                                  "What comes out of a.iso couldn't all be written to D:: the drive is full, or was taken out. It needs about 4.7 GB free there: make room and choose the image again.",
+                                  "Dolphin couldn't unpack a.iso. Dolphin said: Permission denied"})
+            CHECK(setup_at_fault(place));
+        CHECK(!setup_at_fault(image_unreadable("a.iso", "a read failed")) && !setup_at_fault("Dolphin couldn't unpack a.iso. Dolphin said: bad partition") &&
+              !setup_at_fault("a.zip is a packed file (an archive). Unpack it first") &&
+              !setup_at_fault("Dolphin couldn't unpack Access Denied.iso. Dolphin said: bad partition"));
+#if !defined(__APPLE__)
+        CHECK(setup_at_fault(dolphin_missing(ik, true, "wbfs", "no connection")));  // (offline: the disc is right)
+#endif
         // Stop: DolphinTool (the stub, taking a minute) is ended at once, and its stage goes.
         // A stage a crashed launcher left a day ago goes at the next unpacking; a fresh one stays.
         {
@@ -2515,6 +2847,11 @@ int main(int argc, char** argv) {
             put(cut / "stopped.txt", "stopped");
             set_env("QILIN_FREE_SPACE_MB", "1");
             CHECK(!prepare_input(ek, unsized).ok && !fs::exists(cut, ec));
+            // ...and where a setup asks for the build's room first, and unpacks nothing without it.
+            fs::create_directories(cut, ec);
+            put(cut / "stopped.txt", "stopped");
+            remove_cut_unpackings(ek);
+            CHECK(!fs::exists(cut, ec));
             set_env("QILIN_FREE_SPACE_MB", nullptr);
             fs::remove(moved, ec);
             fs::remove(unsized, ec);

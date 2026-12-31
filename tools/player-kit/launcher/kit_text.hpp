@@ -446,6 +446,7 @@ inline std::string exit_advice(unsigned long code) {
         return "A file it needs is missing or damaged; an antivirus may have taken it. Build the game again.";
     if (code == 0xC0000017ul || code == 0xC000012Dul || signal == 9)
         return "It was stopped, most likely because the computer ran out of memory: close other programs and play again.";
+    if (code == 0xCFFFFFFFul) return "It had frozen. Please report what you did just before, with the crash report.";
     if (code == 0xC0000142ul) return "Windows couldn't start it: restart the computer and play again.";
     return {};
 }

@@ -76,6 +76,7 @@ std::wstring quote_argument(std::wstring_view arg) {
 
 Command for_system(Command command) { return command; }
 Command for_build(Command command) { return command; }
+void leave_appimage(char**) {}
 
 std::string describe_command(const Command& command) {
     std::string text = narrow(quote_argument(command.exe.filename().wstring()));
@@ -99,6 +100,7 @@ std::string describe_exit(unsigned long code) {
         case 0xC0000135ul: why = "a DLL it needs is missing"; break;
         case 0xC0000139ul: why = "a DLL it needs is a different version"; break;
         case 0xC0000142ul: why = "a DLL it needs failed to start"; break;
+        case 0xCFFFFFFFul: why = "it had stopped responding and Windows closed it"; break;
         case 0xC000013Aul: why = "it was closed with Ctrl+C or Ctrl+Break"; break;
         case 0xC0000017ul:
         case 0xC000012Dul: why = "the computer ran out of memory"; break;

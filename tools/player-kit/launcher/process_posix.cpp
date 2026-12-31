@@ -4,6 +4,7 @@
 #include "process.hpp"
 
 #include "desktop_text.hpp"
+#include "kit.hpp"
 #include "platform.hpp"
 
 #include <fcntl.h>
@@ -149,6 +150,24 @@ Command for_build(Command c) {
     return c;
 }
 
+void leave_appimage([[maybe_unused]] char** argv) {
+#if defined(__linux__)
+    const std::string folder = foreign_appimage_folder();
+    // (Left already, and it is still named: never a second time for the same.)
+    if (folder.empty() || environment(kLeftAppImage) == folder) return;
+    const std::string self = own_path().string();
+    if (self.empty()) return;
+    std::vector<std::string> kept;
+    for (char** e = environ; e && *e; ++e)
+        if (std::string entry = without_appimage(*e, folder); !entry.empty() && !entry.starts_with(std::string(kLeftAppImage) + "=")) kept.push_back(std::move(entry));
+    kept.push_back(std::string(kLeftAppImage) + "=" + folder);
+    std::vector<char*> variables;
+    for (std::string& entry : kept) variables.push_back(entry.data());
+    variables.push_back(nullptr);
+    execve(self.c_str(), argv, variables.data());  // (refused: it goes on as it is)
+#endif
+}
+
 std::string describe_command(const Command& command) {
     std::string text = shell_quote(command.exe.filename().string());
     for (const std::string& a : command.args) text += " " + shell_quote(a);
@@ -194,17 +213,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         for (const auto& [name, value] : command.environment)
             if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
         if (replaced) continue;
-        if (!appimage.empty()) {
-            if (appimage_variable(entry)) continue;
-            const std::string_view name = entry.substr(0, entry.find('='));
-            if (name == "PATH" || name == "LD_LIBRARY_PATH") {
-                const std::string kept = without_folders_in(entry.substr(std::min(entry.size(), name.size() + 1)), appimage);
-                if (!kept.empty()) env_text.push_back(std::string(name) + "=" + kept);
-                else if (name == "PATH") env_text.emplace_back("PATH=/usr/local/bin:/usr/bin:/bin");
-                continue;
-            }
-        }
-        env_text.emplace_back(entry);
+        if (std::string kept = without_appimage(entry, appimage); !kept.empty()) env_text.push_back(std::move(kept));
     }
     // A variable given twice takes its last value, as on Windows (whose block keeps one entry a
     // name): both were passed here, and the C library's getenv() found the first.

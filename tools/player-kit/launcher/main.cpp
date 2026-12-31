@@ -50,6 +50,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -369,6 +370,48 @@ constexpr unsigned long kGameRestart = 5;
 constexpr int kMostQuickRestarts = 3;
 constexpr auto kQuickRestart = std::chrono::seconds(5);
 
+// What the window shows above the disc's question, for the setups without one: the folder can't be written
+// or its path is too long, its drive is too full, the big files' folder is gone. One line each.
+// (folder_note first: it makes the work folder, whose drive room_note asks.)
+std::vector<std::string> place_notes(const Kit& kit) {
+    std::vector<std::string> all;
+    remove_cut_unpackings(kit);  // (before the room is asked: they can be what fills the drive)
+    for (std::string& note : std::array{folder_note(kit), room_note(kit), files_folder_note(kit), refusal_note()})
+        if (!note.empty()) all.push_back(std::move(note));
+    return all;
+}
+
+// room_note, where not one of the games has the room (one built before needs less).
+std::string no_room_for_any(std::span<const Kit> kits) {
+    std::string first;
+    for (const Kit& kit : kits) {
+        std::string note = room_note(kit);
+        if (note.empty()) return {};
+        if (first.empty()) first = std::move(note);
+    }
+    return first;
+}
+
+// Whether `kit`'s game is certain to be built: it isn't there, or was built with another kit.
+bool must_build(const Kit& kit, const std::expected<std::string, std::string>& identity) {
+    std::error_code ec;
+    return !fs::exists(long_path(kit.game_exe()), ec) || (identity && built_with(kit) != *identity);
+}
+
+// Why none of `kits` (the games a disc may be of) can be built here, asked before minutes of unpacking:
+// a game needs a Vulkan 1.3 device to start at all, and its build the room it asks for. "" if nothing is
+// in the way. `slow`: what check_vulkan says of a software device.
+std::string stops_a_build(std::span<const Kit> kits, std::string& slow) {
+    auto vulkan = check_vulkan();
+    if (!vulkan) {  // (nobody is there to press the button again: a driver that was just starting gets a moment)
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        vulkan = check_vulkan();
+    }
+    if (!vulkan) return vulkan.error();
+    slow = *vulkan;
+    return no_room_for_any(kits);
+}
+
 // RecompLauncher invokes these modes with a managed data folder and no GUI.
 int recomplauncher_main(bool prepare, int argc, char** argv) {
     const auto fail = [](const std::string& message) {
@@ -515,7 +558,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         if (ec) return fail("Couldn't resolve the game input: " + ec.message());
 
         const auto identity = build_identity(kit);
-        if (!identity) return fail(identity.error());
+        if (!identity) return fail(identity.error() + missing_files_note(kit));
         if (!prepare) {
             if (!fs::exists(long_path(input), ec))
                 return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
@@ -548,6 +591,17 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(refused->message).c_str());
             return 1;
         }
+        // Before the disc is unpacked, not after it. (A game this kit built may need no build: then asked again below.)
+        std::string slow, notes;
+        for (const std::string& note : place_notes(kit)) {
+            std::fprintf(stderr, "%s\n", note.c_str());
+            std::printf("progress 0 %s\n", one_protocol_line(note).c_str());
+            notes += " " + note;
+        }
+        std::fflush(stdout);
+        const bool asked = must_build(kit, identity);
+        if (asked)
+            if (const std::string stops = stops_a_build({&kit, 1}, slow); !stops.empty()) return fail(stops);
         if (is_disc_image(kit, input) && !kit.extract_disc_images) {
             const std::string name = one_protocol_line(show(input.filename()));  // (a Linux name may hold a line break)
             if (!is_native_image(kit, input))
@@ -564,6 +618,8 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         });
         // (Stopped: said as that, not as a wrong input, which the frontend would ask to choose again.)
         if (cancel) return fail("Setup was stopped.");
+        // (Not a wrong input either: a full drive, a tool that doesn't start. Another disc is no help there.)
+        if (!prepared.ok && setup_at_fault(prepared.message)) return fail(prepared.message + missing_files_note(kit));
         if (!prepared.ok || prepared.input.empty()) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(prepared.message).c_str());
             return 1;
@@ -571,6 +627,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         input = prepared.input;
         const auto check = check_input(kit, input);
         if (cancel) return fail("Setup was stopped.");
+        if (!check.ok && check.setup_at_fault) return fail(check.message + missing_files_note(kit));
         if (!check.ok) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(check.message).c_str());
             return 1;
@@ -581,6 +638,9 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const std::string input_path = show(input);
         const bool rebuild = !up_to_date(kit, *identity, input);
         if (rebuild) {
+            if (!asked)
+                if (const std::string stops = stops_a_build({&kit, 1}, slow); !stops.empty()) return fail(stops);
+            if (!slow.empty()) std::fprintf(stderr, "%s\n", slow.c_str());
             BuildOptions options;
             options.check_input = false;  // checked above, with the launcher's input error protocol
 #if defined(__APPLE__)
@@ -600,7 +660,8 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
                 std::fflush(stdout);
             }
             if (const auto result = build.get(); !result) {
-                const std::string report = failure_report(kit, result.error() + missing_files_note(kit), progress);
+                // (With what was wrong with the place from the start: a path too long for the compiler, say.)
+                const std::string report = failure_report(kit, result.error() + missing_files_note(kit) + notes, progress);
                 keep_failed_build(kit);
                 return fail(report);
             }
@@ -647,9 +708,17 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
     std::printf("Checking %s\n", show(disc.filename()).c_str());
     std::fflush(stdout);
     if (const auto refused = refused_image(*kits, disc, preferred)) return fail(refused->message);
-    for (const std::string& note : {folder_note(kits->front()), room_note(kits->front()), files_folder_note(kits->front()), refusal_note()})
-        if (!note.empty()) std::printf("%s\n", note.c_str());
+    std::string notes;
+    for (const std::string& note : place_notes(kits->front())) {
+        std::printf("%s\n", note.c_str());
+        notes += " " + note;
+    }
     std::fflush(stdout);
+    // Before the disc is unpacked, not after it. (A game this kit built may need no build: then asked again below.)
+    std::string slow;
+    const bool asked = std::ranges::all_of(*kits, [](const Kit& kit) { return must_build(kit, build_identity(kit)); });
+    if (asked)
+        if (const std::string stops = stops_a_build(*kits, slow); !stops.empty()) return fail(stops);
     std::atomic<bool> cancel{false};
     const StopOnSignal stop_on_signal(cancel);
     const Prepared prepared = prepare_saying(kits->front(), disc, std::nullopt, false, std::chrono::seconds(5), &cancel, [](const std::string& now) {
@@ -663,14 +732,15 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
     const Kit& kit = (*kits)[static_cast<std::size_t>(routed.game)];
     if (const auto saved = remember_disc(kit, prepared.input); !saved) return fail(saved.error());
     const auto identity = build_identity(kit);
-    if (!identity) return fail(identity.error());
-    // Said, not refused: a build for later, or in a container without the card, is the player's to make.
-    if (const auto vulkan = check_vulkan(); !vulkan || !vulkan->empty()) std::printf("%s\n", (vulkan ? *vulkan : vulkan.error()).c_str());
-    std::fflush(stdout);
+    if (!identity) return fail(identity.error() + missing_files_note(kit));
     if (up_to_date(kit, *identity, prepared.input)) {
         std::printf("%s is already built: %s\n", kit.title.c_str(), show(kit.game_exe()).c_str());
         return 0;
     }
+    if (!asked)
+        if (const std::string stops = stops_a_build({&kit, 1}, slow); !stops.empty()) return fail(stops);
+    if (!slow.empty()) std::printf("%s\n", slow.c_str());
+    std::fflush(stdout);
 #if defined(__APPLE__)
     if (const auto apple = check_apple_tools(kit); apple.result != AppleToolsCheck::Result::Ready) return fail(apple.message);
 #endif
@@ -689,7 +759,7 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
         last = now;
     }
     if (const auto built = build.get(); !built) {
-        const std::string report = failure_report(kit, built.error() + missing_files_note(kit), progress);
+        const std::string report = failure_report(kit, built.error() + missing_files_note(kit) + notes, progress);
         keep_failed_build(kit);
         return fail(report);
     }
@@ -1142,6 +1212,7 @@ private:
     std::optional<fs::path> files_to_;           // the folder chosen (empty: the usual one): asked about first
     FilesProgress files_progress_;
     bool moving_files_ = false;
+    bool files_moved_ = false;                   // more_notice_ is what the last move said (shown where a disc is chosen, too)
     UpdateProgress download_;
 
     std::mutex mutex_;
@@ -1191,11 +1262,9 @@ private:
                "). Choose your disc image again, and it is unpacked anew.";
     }
 
-    // (folder_note first: it makes the work folder, whose drive room_note asks.)
     static std::string place_note(const Kit& kit) {
         std::string all;
-        for (const std::string& note : {folder_note(kit), room_note(kit), files_folder_note(kit), refusal_note()})
-            if (!note.empty()) all += (all.empty() ? "" : "\n") + note;
+        for (const std::string& note : place_notes(kit)) all += (all.empty() ? "" : "\n") + note;
         return all;
     }
     // A build asks this first and refuses without it, but by then the disc had been read and unpacked for minutes.
@@ -1384,6 +1453,7 @@ private:
     void open_more() {
         page_ = Page::More;
         more_notice_.clear();
+        files_moved_ = false;
         confirm_uninstall_ = false;
         storage_.reset();
         forget_saves();
@@ -1436,6 +1506,7 @@ private:
     void move_files(const fs::path& to) {
         files_to_.reset();
         more_notice_.clear();
+        files_moved_ = true;
         files_progress_.done = 0, files_progress_.total = 0;
         cancel_ = false;
         moving_files_ = true;
@@ -1460,6 +1531,8 @@ private:
         });
     }
     void draw_files_folder(bool idle);
+    void draw_files_move();
+    void draw_files_place();
     void draw_saves(Game& g, std::size_t index);
     void draw_run_options(Game& g, std::size_t index);
     // Runs `clean` (if any) and measures again; `done`: what to say after it.
@@ -1568,8 +1641,9 @@ private:
             const std::optional<InputCheck> refused = refused_image(kits, disc, preferred, &cancel_);
             // No room for the build that follows: said now, not after minutes of unpacking.
             std::string no_room;
-            const Kit& meant = kits[preferred >= 0 ? static_cast<std::size_t>(preferred) : 0];
-            if (std::error_code ec; !refused && is_disc_image(kits.front(), disc) && !fs::exists(long_path(meant.game_exe()), ec)) no_room = room_note(meant);
+            const std::span<const Kit> meant = preferred >= 0 ? std::span(kits).subspan(static_cast<std::size_t>(preferred), 1) : std::span(kits);
+            if (std::error_code ec; !refused && is_disc_image(kits.front(), disc) &&
+                std::ranges::none_of(meant, [&](const Kit& kit) { return fs::exists(long_path(kit.game_exe()), ec); })) no_room = no_room_for_any(meant);
             const Prepared prepared = refused            ? Prepared{{}, false, false, refused->message}
                                       : !no_room.empty() ? Prepared{{}, false, false, no_room}
                                                          : prepare_input(kits.front(), disc, std::nullopt, false, &cancel_, &prepare_);
@@ -2264,14 +2338,7 @@ void App::draw_more() {
     const bool back = back_pressed();
     if (ImGui::Button("Back") || back) page_ = Page::Main;
     if (!more_notice_.empty()) coloured(more_notice_good_ ? kGood : kWarning, more_notice_);
-    if (moving_files_) {
-        const std::uint64_t done = files_progress_.done, total = files_progress_.total;
-        ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.0f, ImVec2(-1, 0),
-                           ("Moving " + show_bytes(done) + " of " + show_bytes(total)).c_str());
-        ImGui::BeginDisabled(cancel_);
-        if (ImGui::Button(cancel_ ? "Stopping..." : "Stop")) cancel_ = true;
-        ImGui::EndDisabled();
-    }
+    draw_files_move();
 
     ImGui::SeparatorText("This window");
     ImGui::AlignTextToFramePadding();
@@ -2385,6 +2452,34 @@ void App::draw_more() {
     ImGui::EndDisabled();
     if (update_ == UpdateState::Checking) quiet(update_message_);
     else if (update_ == UpdateState::Failed) coloured(kWarning, update_message_);
+}
+
+// The big files on their way to another folder.
+void App::draw_files_move() {
+    if (!moving_files_) return;
+    const std::uint64_t done = files_progress_.done, total = files_progress_.total;
+    ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.0f, ImVec2(-1, 0),
+                       ("Moving " + show_bytes(done) + " of " + show_bytes(total)).c_str());
+    ImGui::BeginDisabled(cancel_);
+    if (ImGui::Button(cancel_ ? "Stopping..." : "Stop")) cancel_ = true;
+    ImGui::EndDisabled();
+}
+
+// Where the big files go, said where a disc is chosen, before gigabytes are written: on the More page
+// alone the choice came after the first disc was on C:, or was never found.
+void App::draw_files_place() {
+    const bool idle = !busy_ && building_ < 0 && playing_ < 0 && queue_.empty();
+    ImGui::PushID("files");
+    if (moving_files_) {
+        draw_files_move();
+    } else {
+        ImGui::BeginDisabled(!idle);
+        draw_files_folder(idle);
+        ImGui::EndDisabled();
+        // (Moved: the line above names the new folder. Not moved: why.)
+        if (files_moved_ && !more_notice_good_ && !more_notice_.empty()) coloured(kWarning, more_notice_);
+    }
+    ImGui::PopID();
 }
 
 // Where the unpacked discs and the compiled files are kept, and another folder for them.
@@ -2873,6 +2968,8 @@ void App::draw_one(bool focus_primary) {
             ImGui::BeginDisabled(busy_);
             draw_disc_prompt(focus_primary);
             ImGui::EndDisabled();
+            ImGui::Spacing();
+            if (!preparing_) draw_files_place();  // (outside: a move has its Stop)
             break;
         case Screen::Waiting: wrapped("Waiting to build the game..."); break;
         case Screen::Building: {
@@ -2997,7 +3094,10 @@ void App::draw_list() {
     if (disc_waits_ && building_ >= 0) coloured(kGood, "The " + first.input_noun + " you chose is checked once the current build finishes.");
     else if (!list_notice_.empty()) coloured(list_notice_good_ ? kGood : kWarning, list_notice_);
     else quiet("Choose each game's " + first.input_noun + ", or drag one onto this window: the game it is gets set up.");
-    if (std::ranges::any_of(games_, [](const Game& g) { return g.screen == Screen::NeedDisc; })) draw_place_notes(true);
+    if (std::ranges::any_of(games_, [](const Game& g) { return g.screen == Screen::NeedDisc; })) {
+        draw_place_notes(true);
+        if (!preparing_) draw_files_place();
+    }
     draw_stop_preparing();
     if (no_dialog_) draw_path_box(first);
     if (first.library_scan) {
@@ -3215,6 +3315,7 @@ void App::draw_row(std::size_t index) {
 
 int main(int argc, char** argv) {
     namespace ImGui = ::ImGui;  // (not the one above, with the words)
+    leave_appimage(argv);
     if (argc > 1) {
         const std::string_view mode = argv[1];
         if (mode == "--recomplauncher-prepare" || mode == "--recomplauncher-play")

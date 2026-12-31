@@ -221,6 +221,33 @@ int main(int argc, char** argv) {
     write(kit.kit / tool, "");
     check(write_file(kit.kit / "files.txt", "kit/game.txt\nkit/files.txt\nkit/" + show(tool) + "\nshipped.txt\n").has_value(),
           "current release manifest fixture");
+    // The launcher's own records and the built game, whatever a list says (another game's too).
+    const std::vector<std::string> records = {"work/built-with.txt", "work/other/built-with.txt", "data/input-hashes.txt", "work/legacy.log"};
+    for (const std::string& rel : records) {
+        fs::create_directories((kit.top / rel).parent_path());
+        write(kit.top / rel, "record");
+    }
+    write(kit.game_exe(), "game");
+    kit.old_files = records;
+    kit.old_files.push_back("work/" + kit.exe);
+    (void)tidy_folder(kit);
+    for (std::size_t i = 0; i < records.size(); ++i)
+        check(fs::exists(kit.top / records[i]) == (i < 3), "a list of old files took the launcher's own record, or left an old file");
+    check(fs::exists(kit.game_exe()), "a list of old files took the built game");
+    {
+        // A download of several: the list is all games', and names another one's here.
+        Kit other_kit = kit;
+        other_kit.work = kit.top / "work" / "second";
+        fs::create_directories(other_kit.work);
+        write(other_kit.game_exe(), "game");
+        kit.old_files = {"work/second/" + kit.exe};
+        (void)tidy_folder(std::vector<Kit>{kit, other_kit});
+        check(fs::exists(other_kit.game_exe()), "a list of old files took another game of the download");
+        fs::remove_all(other_kit.work);
+    }
+    fs::remove(kit.game_exe());
+    for (const std::string& rel : records) fs::remove(kit.top / rel);
+    fs::remove(kit.top / "work" / "other");
     kit.old_files = {"shipped.txt"};
     (void)tidy_folder(kit);
     check(fs::exists(shipped), "a legacy rule removed a file listed in the current release");
@@ -756,7 +783,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "(no network path to this computer's own drive: not looked at)\n";
             }
-            // A sheet's build identity names its tracks by their plain paths, as every launcher before did: else all these games were built again.
+            // Launchers before 47 named a sheet and its tracks by their full, plain paths: a game they built is still known.
             const fs::path plain = root / "plain";
             fs::create_directories(plain);
             write(plain / "one.bin", "one");
@@ -771,8 +798,14 @@ int main(int argc, char** argv) {
             expected.add(sha256_hex(std::string()));
             expected.add(sha256_hex(cue));
             add(show(fs::canonical(plain / "one.bin")), "one");
-            const auto identity = build_input_identity(plain / "disc.cue");
-            check(identity && *identity == expected.hex(), "a sheet's build identity isn't what it was");
+            Kit earlier = game;
+            earlier.work = root / "earlier work";
+            fs::create_directories(earlier.work);
+            write(earlier.game_exe(), "exe");
+            check(write_file(earlier.work / "built-with.txt", "kit\n" + expected.hex() + "\n" + sha256_hex(std::string_view("exe")) + "\n").has_value(), "the build's record");
+            check(up_to_date(earlier, "kit", plain / "disc.cue") && built_from(earlier, plain / "disc.cue"), "a sheet's earlier build record isn't known any more");
+            std::ofstream(plain / "one.bin", std::ios::binary) << "two";
+            check(!up_to_date(earlier, "kit", plain / "disc.cue"), "another disc is taken for the one an earlier launcher built");
             fs::remove_all(long_path(root / "below"));
         }
 #endif

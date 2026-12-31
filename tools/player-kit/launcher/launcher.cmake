@@ -162,6 +162,13 @@ function(qilin_launcher_program)
         target_include_directories(qilin_launcher PRIVATE ${speech_dir})
         target_compile_definitions(qilin_launcher PRIVATE QILIN_LAUNCHER_SPEECH)
     endif()
+    # The program itself as a frontend's setup and `--setup` start it, with the stand-ins: no window opens.
+    if(TARGET qilin_launcher_build_test)
+        add_test(NAME qilin_launcher_front_test
+                 COMMAND qilin_launcher_build_test --front "$<TARGET_FILE:qilin_launcher>" "$<TARGET_FILE:qilin_launcher_stub>"
+                         "${CMAKE_CURRENT_BINARY_DIR}/launcher-front/$<CONFIG>")
+        set_tests_properties(qilin_launcher_front_test PROPERTIES TIMEOUT 300)
+    endif()
     if(WIN32 AND QILIN_WINDOWS_RESOURCES)
         # Its icon, file details and manifest.
         target_sources(qilin_launcher PRIVATE ${QILIN_LAUNCHER_DIR}/launcher.rc)

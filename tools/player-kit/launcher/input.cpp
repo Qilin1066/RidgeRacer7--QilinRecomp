@@ -90,7 +90,7 @@ namespace {
 
 // What identify's answer depends on: its command, the recompiler's own file and every file of the
 // input (a folder's, recursively) by file_stamp (identity, size, write and change time). Nothing
-// when a stamp is missing (a drive without change times), a file changed in the last two seconds
+// when a stamp is missing, a file changed in the last two seconds
 // (the times' resolution: an edit in the same tick could hide), or a folder too large to list cheaply.
 std::optional<std::string> identify_fingerprint(const std::vector<std::string>& words, const fs::path& qilin, const fs::path& input,
                                                std::string_view parent_set) {
@@ -188,6 +188,10 @@ InputCheck check_input(const Kit& kit, const fs::path& input, const std::atomic<
         out.message = std::move(message);
         return out;
     };
+    const auto stuck = [&](std::string message) {
+        out.setup_at_fault = true;
+        return fail(std::move(message));
+    };
     std::error_code ec;
     const fs::file_status status = fs::status(long_path(input), ec);
     // Missing, or there but out of reach (no permission, a drive gone): each said as it is.
@@ -214,11 +218,11 @@ InputCheck check_input(const Kit& kit, const fs::path& input, const std::atomic<
     // The recompiler's answer.
     const fs::path logs = kit.work / "logs";
     fs::create_directories(long_path(logs), ec);
-    if (ec) return fail("Can't make the folder " + show(logs) + ": " + ec.message() + ".");
-    if (const std::string note = programs_off_note(kit.kit); !note.empty()) return fail(note);
+    if (ec) return stuck("Can't make the folder " + show(logs) + ": " + ec.message() + ".");
+    if (const std::string note = programs_off_note(kit.kit); !note.empty()) return stuck(note);
     const auto words = expand_command(kit, kit.identify, input);
     if (!words)
-        return fail(show(kit.game_file().lexically_relative(kit.top)) + "'s identify can't be used (" + words.error() + "). Unpack the download again.");
+        return stuck(show(kit.game_file().lexically_relative(kit.top)) + "'s identify can't be used (" + words.error() + "). Unpack the download again.");
     Command c = for_build(tool(from_utf8(words->front()), {words->begin() + 1, words->end()}, kit.work, logs / "identify.json"));
     if (c.exe.is_relative()) c.exe = kit.kit / c.exe;
     // A definite answer (the build, or another one) for the same input, unchanged, and the same
@@ -232,9 +236,9 @@ InputCheck check_input(const Kit& kit, const fs::path& input, const std::atomic<
     const auto code = run(c, cancel);
     if (cancel && *cancel) return fail(std::string(kPreparationStopped));
     const std::string checking = "Checking " + kit.the_input() + " failed";
-    if (!code) return fail(checking + ": the recompiler didn't start (" + code.error() + ").");
+    if (!code) return stuck(checking + ": the recompiler didn't start (" + code.error() + ").");
     const auto text = read_file(c.out, 1 << 20);
-    if (!text) return fail(checking + ": " + text.error() + ".");
+    if (!text) return stuck(checking + ": " + text.error() + ".");
     const auto doc = json::parse(*text);
     const auto first_error = [&] {
         // The last line it wrote: where a tool says what stopped it (the first of the last three
@@ -243,15 +247,15 @@ InputCheck check_input(const Kit& kit, const fs::path& input, const std::atomic<
         return errors.empty() ? std::string() : ": " + std::string(trim(errors));
     };
     if (!doc || !doc->is_object() || !doc->find("ok") || !doc->find("ok")->is_bool())
-        return fail(checking + " (the recompiler gave no answer, " + describe_exit(*code) + ")" + first_error() + ".");
+        return stuck(checking + " (the recompiler gave no answer, " + describe_exit(*code) + ")" + first_error() + ".");
     for (const char* field : {"title", "id", "version", "message"}) {
         const auto* value = doc->find(field);
-        if (value && !value->is_string()) return fail(checking + " (the recompiler returned an invalid " + field + ").");
+        if (value && !value->is_string()) return stuck(checking + " (the recompiler returned an invalid " + field + ").");
     }
     const bool ok = doc->bool_or("ok", false);
     // Both must agree: a tool that says ok but fails (or the reverse) is broken.
     if (ok != (*code == 0) || (*code != 0 && *code != 2 && *code != 3))
-        return fail(checking + " (the recompiler's answer and its " + describe_exit(*code) + " disagree)" + first_error() + ".");
+        return stuck(checking + " (the recompiler's answer and its " + describe_exit(*code) + " disagree)" + first_error() + ".");
     out.title = std::string(doc->string_or("title", ""));
     out.id = std::string(doc->string_or("id", ""));
     out.version = std::string(doc->string_or("version", ""));

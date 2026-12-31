@@ -82,8 +82,9 @@ std::expected<std::string, std::string> build_identity(const Kit& kit, const std
 // write time back still changes the file's change time, so it is read again.
 // A digest is remembered only for a file last changed more than two seconds
 // before it was read (the change time's resolution: an edit in the same tick
-// as the reading can't hide), and never where file_stamp knows nothing: there
-// size and write time do, but only for this object, so within one build.
+// as the reading can't hide). On a drive without change times (FAT, exFAT) the
+// size, the write time and a few samples of it decide; where file_stamp knows nothing at all, they do
+// too, but only for this object, so within one build.
 // A build reads everything once (reuse = false: nothing remembered from
 // before is believed), then only what changed during it.
 class FileDigests {
@@ -102,8 +103,8 @@ private:
     std::map<std::string, std::string, std::less<>> this_run_;       // "path|size|write time" -> digest, where there is no stamp
 };
 
-// The selected input and its contents, including tracks named by a disc
-// descriptor. `digests`: remembered digests used where they still hold.
+// The selected input's contents, including tracks named by a disc descriptor,
+// by the names the descriptor gives them: moved, it is the same input. `digests`: remembered digests used where they still hold.
 // `parent_set`: game.txt's input_parent.
 // `read`: counts the bytes read (and those of files whose digest is remembered).
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
@@ -111,12 +112,16 @@ std::expected<std::string, std::string> build_input_identity(const std::filesyst
                                                              FileDigests* digests = nullptr,
                                                              std::atomic<std::uint64_t>* read = nullptr,
                                                              std::string_view parent_set = {});
+// Why the download's own file `path` couldn't be read (`why`: sha256_file's or read_file's words), for the
+// player: the download is incomplete only if the file is gone; one that is there is in another program's hands,
+// or this account may not read it.
+std::string unreadable_kit_file(const std::filesystem::path& path, std::string_view why);
 // LAUNCHER_VERSION's number.
 std::string_view launcher_version();
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
-// `cancel` stops the reading (false then): on a drive without change times (FAT) that is the whole disc.
+// `cancel` stops the reading (false then): the first time, that is the whole disc.
 bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {}, const std::atomic<bool>* cancel = nullptr);
 // Whether the game in work/ is the one built-with.txt records and was built from `input`,
 // whatever kit built it: the previous build, which can still be played from that input after a

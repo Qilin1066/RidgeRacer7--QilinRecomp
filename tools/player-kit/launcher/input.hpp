@@ -29,6 +29,7 @@ struct InputCheck {
     std::string message;  // plain words for the player, either way
     std::string title, id, version;  // what the recompiler says it is (may be empty)
     int code = -1;                   // identify's exit code (0, 3 or 2), -1 when it didn't answer
+    bool setup_at_fault = false;     // the check itself couldn't be made: nothing is known against the input
 };
 
 // What a file browser leaves in a folder it opened (Finder's .DS_Store and ._ files, Explorer's

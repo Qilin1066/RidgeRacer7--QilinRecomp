@@ -58,16 +58,28 @@ std::string file_timestamp(Duration elapsed) {
     }
 }
 
-// What changes whenever a regular file's contents do: its identity (device
-// and file number), size, write time and change time (POSIX's ctime, NTFS's
-// ChangeTime). A program can set the write time back, never the change time.
-// `newest` is the later of the two times, in seconds since 1970. Empty for
-// anything else, or where the system keeps no change time (FAT on Windows).
+// What changes whenever a regular file's contents do, for one path: its size,
+// write time and change time (POSIX's ctime, NTFS's ChangeTime), and on Windows
+// its volume and file number. A program can set the write time back, never the
+// change time. (Not POSIX's device and file number: they are given anew at each
+// mount of a USB drive or of exFAT, and the disc on it was read whole again.)
+// Where the drive keeps no change time (FAT and exFAT), its size, write time and
+// file_samples: the write time alone is no proof, as the archives of the disc
+// collections give every file in them the same one, and two discs of a system
+// often have the same size.
+// `newest` is the later of the times, in seconds since 1970, and there two more
+// (FAT counts in twos). Empty for anything that isn't a regular file.
+// ($QILIN_NO_CHANGE_TIME=1: as on a drive without change times, for the tests.)
 struct FileStamp {
     std::string key;
     std::int64_t newest = 0;
 };
 std::optional<FileStamp> file_stamp(const std::filesystem::path& path);
+// A digest of a few kilobytes from across a file: tells two discs apart without reading either whole.
+// Nothing where the file can't be read. (kit.cpp)
+std::optional<std::string> file_samples(const std::filesystem::path& path);
+// Whether this account may not read a file that is there (no other program holds it: waiting is no help).
+bool read_refused(const std::filesystem::path& path);
 
 // An environment variable ("" if unset).
 std::string environment(const char* name);
@@ -103,7 +115,7 @@ bool same_drive(const std::filesystem::path& a, const std::filesystem::path& b);
 std::string programs_off_note(const std::filesystem::path& folder);
 
 // Linux: the folder of the AppImage that started this launcher ($APPDIR, a frontend's such as
-// Quiver's), which passes on its own programs (PATH) and libraries (LD_LIBRARY_PATH) to what it
+// Quiver's; or its mount in LD_LIBRARY_PATH where APPDIR isn't passed on), which passes on its own programs (PATH) and libraries (LD_LIBRARY_PATH) to what it
 // starts; "" when there is none, or this launcher is itself in it. "" elsewhere.
 std::string foreign_appimage_folder();
 

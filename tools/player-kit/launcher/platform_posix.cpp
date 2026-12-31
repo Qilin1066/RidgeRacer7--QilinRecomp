@@ -36,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -63,6 +64,23 @@ fs::path plain_path(const fs::path& path) { return path; }
 fs::path spelled_out(const fs::path& path, std::error_code& ec) { return fs::absolute(path, ec).lexically_normal(); }
 std::string generic_name(const fs::path& path) { return path.generic_string(); }
 
+bool read_refused(const fs::path& path) { return access(path.c_str(), R_OK) != 0 && (errno == EACCES || errno == EPERM); }
+
+namespace {
+// FAT, FAT32, exFAT: the change time is only the write time again.
+bool on_fat(const fs::path& path) {
+    struct statfs s{};
+    if (::statfs(path.c_str(), &s) != 0) return false;
+#if defined(__APPLE__)
+    const std::string_view system(s.f_fstypename);
+    return system == "msdos" || system == "exfat";
+#else
+    const auto type = static_cast<unsigned long>(s.f_type) & 0xFFFFFFFFul;
+    return type == 0x4D44ul || type == 0x2011BAB0ul;
+#endif
+}
+}  // namespace
+
 std::optional<FileStamp> file_stamp(const fs::path& path) {
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
@@ -74,10 +92,16 @@ std::optional<FileStamp> file_stamp(const fs::path& path) {
     const struct timespec& changed = st.st_ctim;
 #endif
     FileStamp out;
-    out.key = std::to_string(static_cast<unsigned long long>(st.st_dev)) + ":" + std::to_string(static_cast<unsigned long long>(st.st_ino)) +
-              ":" + std::to_string(static_cast<long long>(st.st_size)) + ":" + std::to_string(static_cast<long long>(written.tv_sec)) + "." +
-              std::to_string(static_cast<long>(written.tv_nsec)) + ":" + std::to_string(static_cast<long long>(changed.tv_sec)) + "." +
-              std::to_string(static_cast<long>(changed.tv_nsec));
+    out.key = std::to_string(static_cast<long long>(st.st_size)) + ":" + std::to_string(static_cast<long long>(written.tv_sec)) + "." +
+              std::to_string(static_cast<long>(written.tv_nsec));
+    if (on_fat(path) || environment("QILIN_NO_CHANGE_TIME") == "1") {
+        const auto samples = file_samples(path);
+        if (!samples) return std::nullopt;
+        out.key += ":" + *samples;
+        out.newest = static_cast<std::int64_t>(written.tv_sec) + 2;
+        return out;
+    }
+    out.key += ":" + std::to_string(static_cast<long long>(changed.tv_sec)) + "." + std::to_string(static_cast<long>(changed.tv_nsec));
     out.newest = std::max<std::int64_t>(written.tv_sec, changed.tv_sec);
     return out;
 }
@@ -256,7 +280,8 @@ std::string programs_off_note(const fs::path& folder) {
 
 std::string foreign_appimage_folder() {
 #if defined(__linux__)
-    const std::string appdir = environment("APPDIR");
+    std::string appdir = environment("APPDIR");
+    if (appdir.empty()) appdir = appimage_mount_in(environment("LD_LIBRARY_PATH"));
     if (appdir.empty() || appdir.front() != '/') return {};
     // (This launcher in it, as if it were packed as one: its own folders are its own.)
     if (in_folder(own_path().string(), appdir)) return {};

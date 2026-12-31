@@ -243,6 +243,10 @@ Settling settle_on_disk(const std::filesystem::path& path, std::uintmax_t smalle
 // `read`: counts the bytes as they are read, for a bar.
 std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
                                                     std::atomic<std::uint64_t>* read = nullptr);
+// The bytes this account can still write where `path` is ($QILIN_FREE_SPACE_MB in their place: the
+// tests). A drive that can't say, or says it has no size at all (some network and FUSE file
+// systems), is taken as having room: the writing itself then says if it hasn't.
+std::uintmax_t room_at(const std::filesystem::path& path);
 // The last `lines` lines of a text file ("" if it's missing).
 std::string tail(const std::filesystem::path& path, int lines);
 

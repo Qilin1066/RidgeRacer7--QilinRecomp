@@ -430,6 +430,19 @@ void test_kit() {
     CHECK(without_folders_in("/tmp/.mount_Q/usr/bin:/usr/bin:/tmp/.mount_Q:/bin", "/tmp/.mount_Q") == "/usr/bin:/bin" &&
           without_folders_in("/tmp/.mount_Q/usr/lib", "/tmp/.mount_Q") == "" && without_folders_in("/a::/b", "/tmp/x") == "/a::/b" &&
           without_folders_in("/a:/b", "relative") == "/a:/b" && without_folders_in("", "/tmp/x") == "");
+    CHECK(without_appimage("XDG_DATA_DIRS=/tmp/.mount_Q/usr/share:/usr/local/share:/usr/share", "/tmp/.mount_Q") == "XDG_DATA_DIRS=/usr/local/share:/usr/share" &&
+          without_appimage("GIO_MODULE_DIR=/tmp/.mount_Q/usr/lib/gio/modules", "/tmp/.mount_Q").empty() &&
+          without_appimage("PATH=/tmp/.mount_Q/usr/bin", "/tmp/.mount_Q") == "PATH=/usr/local/bin:/usr/bin:/bin" &&
+          without_appimage("APPDIR=/tmp/.mount_Q", "/tmp/.mount_Q").empty() && without_appimage("APPDIR=/tmp/.mount_Q", "") == "APPDIR=/tmp/.mount_Q" &&
+          without_appimage("HOME=/home/p", "/tmp/.mount_Q") == "HOME=/home/p" && without_appimage("EMPTY=", "/tmp/.mount_Q") == "EMPTY=" &&
+          without_appimage("odd", "/tmp/.mount_Q") == "odd" && without_appimage("A=x::y", "/tmp/.mount_Q") == "A=x::y");
+    // Steam's overlay stays, with a space before it as with a colon; so does the data of a frontend kept in its own unpacked folder.
+    CHECK(without_appimage("LD_PRELOAD=/tmp/.mount_Q/a.so /steam/overlay.so", "/tmp/.mount_Q") == "LD_PRELOAD=/steam/overlay.so" &&
+          without_appimage("LD_PRELOAD=/steam/32.so /steam/64.so", "/tmp/.mount_Q") == "LD_PRELOAD=/steam/32.so /steam/64.so" &&
+          without_appimage("RECOMPLAUNCHER_DATA=/home/p/app/data", "/home/p/app") == "RECOMPLAUNCHER_DATA=/home/p/app/data" &&
+          without_appimage("GAME_SAVE_DIR=/home/p/app/saves", "/home/p/app") == "GAME_SAVE_DIR=/home/p/app/saves");
+    CHECK(appimage_mount_in("/usr/lib:/tmp/.mount_QuiverXy12/usr/lib:/opt") == "/tmp/.mount_QuiverXy12" && appimage_mount_in("/tmp/.mount_Q") == "/tmp/.mount_Q" &&
+          appimage_mount_in("/usr/lib:/opt/lib").empty() && appimage_mount_in("tmp/.mount_Q/lib").empty() && appimage_mount_in("").empty());
     {
         // Bazzite and Fedora Atomic: rpm-ostree, not dnf, adds a package to the system.
         GraphicsFacts atomic{system_family("ID=bazzite\nID_LIKE=\"fedora\"\n"), false, true, false, false, true};
@@ -1129,6 +1142,10 @@ void test_words() {
     // Sentences by themselves, a value in the middle translated too, and what isn't known left as it is.
     CHECK(german("The game stopped with exit code 3. Windows couldn't start it: restart the computer and play again.") ==
           "Das Spiel endete mit Code 3. Windows konnte es nicht starten: den Computer neu starten und noch einmal spielen.");
+    CHECK(german(exit_advice(0xCFFFFFFFul)).starts_with("Es war eingefroren."));
+    CHECK(german("Can't read D:/kit/a.o, though it is there: this account may not read it, or its drive has a fault. Unpack the download again, into a folder of your own.") ==
+          "D:/kit/a.o kann nicht gelesen werden, obwohl die Datei da ist: Dieses Konto darf sie nicht lesen, oder ihr Laufwerk hat einen Fehler. "
+          "Den Download noch einmal entpacken, in einen eigenen Ordner.");
     for (const unsigned long error : {4551ul, 225ul}) {  // refused by Windows: no sentence of it left in English
         const std::string why = "can't start Game.exe: " + std::string(start_refusal(error));
         const std::string said = german("The game didn't start: " + why + "." + start_advice(why));

@@ -2,9 +2,12 @@
 #include "tidy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <system_error>
 
 #include "extras.hpp"
@@ -180,7 +183,7 @@ void keep_listed(const std::vector<Kit>& kits, const fs::path& folder, const std
 }
 
 // What older downloads of one game left behind (below).
-void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out);
+void tidy_game(const Kit& kit, const std::set<std::string>& games, const std::set<std::string>& listed, Tidied& out);
 
 }  // namespace
 
@@ -260,13 +263,18 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
             keep_listed(kits, folder, listed, out);
 
     // Then each game's own.
-    for (const Kit& game : kits) tidy_game(game, listed, out);
+    std::set<std::string> games;  // (every one's: what one game's list names can be another's)
+    for (const Kit& game : kits) {
+        std::error_code ec;
+        if (const auto absolute = spelled_out(game.game_exe(), ec); !ec) games.insert(key(absolute));
+    }
+    for (const Kit& game : kits) tidy_game(game, games, listed, out);
     return out;
 }
 
 namespace {
 
-void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out) {
+void tidy_game(const Kit& kit, const std::set<std::string>& games, const std::set<std::string>& listed, Tidied& out) {
     std::set<std::string> retained;
     const auto absolute_key = [](const fs::path& path) {
         std::error_code ec;
@@ -277,7 +285,7 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
     const auto protected_file = [&](const fs::path& file) {
         const auto absolute = absolute_key(file);
         std::error_code ec;
-        return absolute.empty() || absolute == disc || listed.contains(key(spelled_out(file, ec).lexically_relative(spelled_out(kit.top, ec))));
+        return absolute.empty() || absolute == disc || games.contains(absolute) || listed.contains(key(spelled_out(file, ec).lexically_relative(spelled_out(kit.top, ec))));
     };
     const auto remove_legacy = [&](const fs::path& file) {
         if (!protected_file(file) && !retained.contains(absolute_key(file))) remove_file(kit.top, file, out);
@@ -310,8 +318,17 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
         if (!protected_file(old) && migrate_disc(kit, old, out)) remove_legacy(old);
         else retained.insert(absolute_key(old));
     }
+    // (Never the launcher's own records, wherever the list names them, in another game's folder too: without
+    // built-with.txt the game was built again at every start.)
+    const auto own_record = [](const fs::path& file) {
+        return std::ranges::contains(std::array<std::string_view, 10>{"built-with.txt", "launcher-disc.txt", "launcher-disc-nearby.txt", "launcher-settings.txt",
+                                                                     "launcher-files-folder.txt", "launcher-build-time.txt", "input-hashes.txt", "file-hashes.txt",
+                                                                     "identify-cache.txt", "dolphin-tool.txt"},
+                                     key(file.filename()));
+    };
     for (const std::string& rel : kit.old_files) {
         const auto old = kit.top / from_utf8(rel);
+        if (own_record(old)) continue;
         remove_legacy(old);
     }
 

@@ -221,13 +221,16 @@ std::expected<std::string, std::string> extraction_input(const Kit& kit, const I
                                                         std::atomic<std::uint64_t>* read = nullptr) {
     FileDigests digests(kit.user / "input-hashes.txt");
     auto identity = build_input_identity(info.path, cancel, &digests, read);
+    // (A split image's other parts: another second half is another disc.)
+    std::vector<std::expected<std::string, std::string>> parts;
+    if (identity)
+        for (const ImageInfo& part : info.more) parts.push_back(digests.digest(part.path, cancel, read));
     if (identity) digests.save();
     if (stopped(cancel)) return stopped_message();
     if (!identity) return std::unexpected(image_unreadable(info.path, identity.error()));
-    // (A split image's other parts: another second half is another disc.)
-    for (const ImageInfo& part : info.more) {
-        const auto digest = sha256_file(part.path, cancel, read);
-        if (stopped(cancel)) return stopped_message();
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const ImageInfo& part = info.more[i];
+        const auto& digest = parts[i];
         if (!digest) return std::unexpected(image_unreadable(part.path, digest.error()));
         *identity += "\npart " + *digest;
     }
@@ -332,21 +335,6 @@ struct RemoveStage {
 constexpr std::uint64_t kMB = std::uint64_t{1} << 20;
 constexpr std::size_t kDeepest = 80;  // characters from a disc's folder to its files, at most
 
-// Free space where `p` is, in bytes ($QILIN_FREE_SPACE_MB in its place: the tests). A drive
-// that can't say (some network and FUSE file systems) is taken as having room: the unpack
-// itself then says if it hasn't, where "needs about 9 GB free" would be no help.
-std::uint64_t free_space(const fs::path& p) {
-    // (A value that isn't a number is ignored, never thrown: std::stoull would end the launcher.)
-    if (const std::string set = environment("QILIN_FREE_SPACE_MB"); !set.empty()) {
-        std::uint64_t mb = 0;
-        const auto [end, error] = std::from_chars(set.data(), set.data() + set.size(), mb);
-        if (error == std::errc{} && end == set.data() + set.size() && mb <= (UINT64_MAX >> 20)) return mb * kMB;
-    }
-    std::error_code ec;
-    const fs::space_info s = fs::space(p, ec);
-    return ec || s.available == static_cast<std::uintmax_t>(-1) ? UINT64_MAX : s.available;
-}
-
 // What unpacking `image` needs free, with room to spare: a WBFS, CISO or
 // scrubbed image holds about what it unpacks to, a compressed one (RVZ,
 // WIA, GCZ) up to twice that, and a full ISO is its size at most.
@@ -431,9 +419,10 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
             continue;
         }
         const std::uint64_t wanted = build && need <= UINT64_MAX - build && same_drive(probe, work_probe) ? need + build : need;
-        if (free_space(long_path(probe)) < wanted) {
+        if (room_at(probe) < wanted) {
             least = std::min(least, wanted);
-            where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
+            const std::string drive = show(place.root_name().empty() ? place : place.root_name());
+            if (where != drive) where += (where.empty() ? "" : " or ") + drive;  // (once, where both places are on one drive)
             continue;
         }
         fs::create_directories(long_path(place), ec);
@@ -703,7 +692,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
     if (stopped(cancel)) return stopped_message();
-    if (!extractor) return std::unexpected("This download is incomplete: " + extractor.error() + ". Unpack it again.");
+    if (!extractor) return std::unexpected(unreadable_kit_file(kit.qilin(), extractor.error()));
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -785,7 +774,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
     if (stopped(cancel)) return stopped_message();
-    if (!extractor) return std::unexpected("This download is incomplete: " + extractor.error() + ". Unpack it again.");
+    if (!extractor) return std::unexpected(unreadable_kit_file(kit.qilin(), extractor.error()));
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::vector<fs::path> places = disc_places(kit, image);
     const auto is_whole = [](const fs::path& folder) { return disc_id(folder).has_value() && check_unpacked(folder).has_value(); };
@@ -833,6 +822,8 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
 
 }  // namespace
 
+void remove_cut_unpackings(const Kit& kit) { remove_stale_stages(kit.discs()); }
+
 std::string image_unreadable(const fs::path& image, std::string_view why) {
     while (why.ends_with('.')) why.remove_suffix(1);
     return show(image.filename()) + " can't be read to its end (" + std::string(why) +
@@ -871,6 +862,23 @@ bool system_at_fault(std::string_view said) {
     return std::ranges::any_of(std::array<std::string_view, 12>{"denied", "not permitted", "no space", "not enough space", "disk full", "disk is full", "no such file",
                                                                 "cannot find", "read-only", "being used by another", "input/output error", "out of memory"},
                                [&](std::string_view fault) { return words.find(fault) != std::string::npos; });
+}
+
+bool setup_at_fault(std::string_view refusal) {
+    if (refusal.find(" can't be read to its end (") != std::string_view::npos) return false;  // (image_unreadable)
+    // (By what Dolphin said, not by the image's own name before it.)
+    if (refusal.starts_with("Dolphin couldn't unpack ")) {
+        const auto said = refusal.rfind(" Dolphin said: ");
+        return said != std::string_view::npos && system_at_fault(refusal.substr(said));
+    }
+    // (dolphin_missing: no connection, or no Dolphin here. On a Mac another kind of image is the way, and it says so.)
+    if (refusal.starts_with("To read ") && refusal.find(" this download uses Dolphin's disc tool") != std::string_view::npos) return true;
+    return std::ranges::any_of(std::array<std::string_view, 17>{"Make room and", "make room and", "the drive full?", "Make sure the drive has room", "Can't make the folder ",
+                                                                "Can't use the folder ", "Can't reserve a temporary", "Can't move the extracted disc", "Can't move the joined",
+                                                                "Can't note the unpacked disc", "Can't record the joined image", "Can't write ", "The disc extractor couldn't start",
+                                                                "The disc reader couldn't start", "Can't start Dolphin's", "This download is incomplete: ", "though it is there: "},
+                               [&](std::string_view words) { return refusal.find(words) != std::string_view::npos; }) ||
+           refusal.starts_with("The folder you chose for the big files, ");
 }
 
 std::vector<std::string> disc_damage(const fs::path& disc) {
@@ -1114,7 +1122,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
         if (!is_folder(data)) return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
         const auto whole = check_unpacked(data);
         if (whole) break;
-        const std::uint64_t left = free_space(discs);
+        const std::uint64_t left = room_at(discs);
         remove_quietly(staging);
         if (left < 256 * kMB)
             return std::unexpected("The drive ran out of space while Dolphin unpacked " + name + " into " + show(discs) + " (" + whole.error() +

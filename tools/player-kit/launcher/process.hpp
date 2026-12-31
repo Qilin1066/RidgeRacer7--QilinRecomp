@@ -83,7 +83,16 @@ Command for_system(Command command);
 Command for_build(Command command);
 
 // (Every program started on Linux: without what a frontend that is an AppImage, Quiver's, put in
-// place for its own programs: APPDIR and its kin, and its folders in PATH and LD_LIBRARY_PATH.)
+// place for its own programs: APPDIR and its kin, and its folders in any variable that lists some,
+// PATH and LD_LIBRARY_PATH among them.)
+
+// Linux, first thing in main(): the launcher started anew without that, in the same process (its
+// number, open files and exit code are what the frontend waits for). The system reads LD_LIBRARY_PATH
+// as a program starts, for the graphics driver too: one that got the AppImage's older libraries didn't
+// load, and no game was built ("no Vulkan driver"). Returns where there is nothing to leave, and
+// elsewhere. `kLeftAppImage` then names the folder left.
+inline constexpr const char* kLeftAppImage = "QILIN_LEFT_APPIMAGE";
+void leave_appimage(char** argv);
 
 // The command as one line for build.log, quoted as this system's shell would.
 std::string describe_command(const Command& command);

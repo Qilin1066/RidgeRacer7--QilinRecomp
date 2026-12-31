@@ -125,7 +125,7 @@ std::expected<std::string, std::string> FileDigests::digest(const fs::path& path
     const auto absolute = fs::absolute(path, ec);
     const auto before = ec ? std::nullopt : file_stamp(path);
     const std::string key = before ? show(absolute) + "|" + before->key : std::string();
-    // Where the drive keeps no change time (FAT, some network drives): for as long as this object lasts,
+    // Where there is no stamp (a cloud folder's file, some network drives): for as long as this object lasts,
     // a build, its size and write time. The next start reads it again whatever they say, so what
     // hid behind them only means another build then.
     const auto size = before || ec ? 0 : fs::file_size(long_path(path), ec);
@@ -172,11 +172,19 @@ void FileDigests::save() const {
     (void)write_file(file_, text);
 }
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
-                                                             std::atomic<std::uint64_t>* read, std::string_view parent_set) {
+namespace {
+
+bool is_sheet(const fs::path& input) {
+    const auto extension = lower(show(input.extension()));
+    return extension == ".cue" || extension == ".gdi";
+}
+
+// `by_place`: a .cue or .gdi as the launchers before 47 knew it, by its own full path and its tracks'.
+std::expected<std::string, std::string> input_identity_of(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
+                                                          std::atomic<std::uint64_t>* read, std::string_view parent_set, bool by_place) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
-    // (A folder or image is known by what is in it, not by where it is: moved, nothing is made again.)
+    // (An input is known by what is in it, not by where it is: moved, nothing is made again.)
     auto root = fs::weakly_canonical(long_path(input), ec);
     // (A drive that can't say a file's final path, as some RAM disks and network drives: its path as it was given.)
     if (std::error_code there; ec && fs::exists(long_path(input), there)) root = long_path(fs::absolute(input, ec).lexically_normal());
@@ -195,9 +203,8 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         return {};
     };
     if (fs::is_regular_file(status)) {
-        const auto extension = lower(show(input.extension()));
-        if (extension == ".cue" || extension == ".gdi") {
-            fingerprint.add(hash_text(show(root)));  // (its tracks are found from where it is)
+        if (is_sheet(input)) {
+            if (by_place) fingerprint.add(hash_text(show(root)));
             const auto descriptor = read_file(root, 1 << 20);
             if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
             const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
@@ -210,8 +217,9 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             for (std::size_t i = 1; i < files->size(); ++i) {
                 const auto resolved = resolve_disc_track_reference(long_path(directory), (*files)[i]);
                 if (!resolved) return std::unexpected(resolved.error());
-                // (Its plain name: with \\?\ before it every game built from a .cue or .gdi would count as another's.)
-                if (auto added = add_file(show(plain_path(*resolved)), *resolved); !added) return std::unexpected(added.error());
+                // (By the sheet's own name for it. Before: its full path, and every game built from a sheet on a
+                // USB drive that got another letter was compiled again.)
+                if (auto added = add_file(by_place ? show(plain_path(*resolved)) : (*files)[i], *resolved); !added) return std::unexpected(added.error());
             }
         } else if (auto added = add_file({}, root); !added) {
             return std::unexpected(added.error());
@@ -235,6 +243,39 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         return std::unexpected(show(input) + " is not a file or folder.");
     }
     return fingerprint.hex();
+}
+
+// Whether `recorded`, built-with.txt's, is what `input` is now.
+bool is_recorded_input(std::string_view recorded, const fs::path& input, const std::atomic<bool>* cancel, FileDigests& digests,
+                       std::string_view parent_set) {
+    const auto now = input_identity_of(input, cancel, &digests, nullptr, parent_set, false);
+    if (!now) return false;
+    if (*now == recorded) return true;
+    if (!is_sheet(input)) return false;
+    const auto earlier = input_identity_of(input, cancel, &digests, nullptr, parent_set, true);  // (its digests are there already)
+    return earlier && *earlier == recorded;
+}
+
+}  // namespace
+
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
+                                                             std::atomic<std::uint64_t>* read, std::string_view parent_set) {
+    return input_identity_of(input, cancel, digests, read, parent_set, false);
+}
+
+std::string unreadable_kit_file(const fs::path& path, std::string_view why) {
+    std::error_code ec;
+    if (fs::status(long_path(path), ec).type() == fs::file_type::not_found) return "This download is incomplete: " + std::string(why) + ". Unpack it again.";
+#if defined(_WIN32)
+    const bool held = !read_refused(path);
+#else
+    const bool held = false;  // (nothing keeps a file to itself there)
+#endif
+    if (!held)
+        return "Can't read " + show(path) + ", though it is there: this account may not read it, or its drive has a fault. Unpack the download again, "
+               "into a folder of your own.";
+    return "Can't read " + show(path) + ", though it is there: another program is probably holding it, most often an antivirus that is still reading it. "
+           "Wait a moment, then try again.";
 }
 
 std::string_view launcher_version() { return QILIN_LAUNCHER_VERSION; }
@@ -566,18 +607,18 @@ std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
     for (char& c : said) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     const bool log_says = said.find("no space left on device") != std::string::npos || said.find("not enough space on the disk") != std::string::npos ||
                           said.find("disk quota exceeded") != std::string::npos || said.find("enospc") != std::string::npos;
-    std::error_code ec;
-    const fs::space_info space = fs::space(long_path(work), ec);
-    const bool nearly_none = !ec && space.available < (std::uintmax_t{64} << 20);
+    const std::uintmax_t left = room_at(work);
+    const bool nearly_none = left < (std::uintmax_t{64} << 20);
     if (!log_says && !nearly_none) return {};
     // The tool's temporary files can be on another drive than the build's, and that be the full one:
     // the player was told to make room on a drive with fifty gigabytes free.
-    if (std::error_code none; !ec && !nearly_none) {
+    if (!nearly_none) {
+        std::error_code none;
         const fs::path temporary = fs::temp_directory_path(none);
-        if (const auto there = none ? fs::space_info{} : fs::space(long_path(temporary), none); !none && there.available < (std::uintmax_t{64} << 20))
-            return " The disk is full: " + disk_of(temporary) + " has " + show_bytes(there.available) + " free. Free some space there, then try again.";
+        if (const std::uintmax_t there = none ? UINTMAX_MAX : room_at(temporary); there < (std::uintmax_t{64} << 20))
+            return " The disk is full: " + disk_of(temporary) + " has " + show_bytes(there) + " free. Free some space there, then try again.";
     }
-    return " The disk is full: " + disk_of(work) + " has " + (ec ? std::string("almost nothing") : show_bytes(space.available)) + " free. " +
+    return " The disk is full: " + disk_of(work) + " has " + (left == UINTMAX_MAX ? std::string("almost nothing") : show_bytes(left)) + " free. " +
            make_room_advice();
 }
 
@@ -649,7 +690,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit, const std
     for (const char* directory : {"lib", "include"}) {
         auto files = files_under(kit.kit / directory, true);
         if (!files) return std::unexpected(files.error());
-        for (auto& [rel, path] : *files) parts.emplace_back(std::string(directory) + "/" + rel, std::move(path));
+        for (auto& [rel, path] : *files)
+            if (!browser_clutter(path)) parts.emplace_back(std::string(directory) + "/" + rel, std::move(path));  // (Finder's or Explorer's own: nothing the build reads)
     }
     // The kit's other tools the steps run (game.txt's {tool:NAME}, or a
     // program named by its path in the kit): a new one means a new build.
@@ -704,7 +746,7 @@ std::expected<std::string, std::string> build_identity(const Kit& kit, const std
         } else {
             const auto h = sha256_file(path, cancel);
             if (!h && cancel && *cancel) return h;
-            if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
+            if (!h) return std::unexpected(unreadable_kit_file(path, h.error()));
             hash = *h;
             changed = true;
         }
@@ -732,8 +774,7 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     const auto executable = digests.digest(kit.game_exe(), cancel);
     bool current = executable && *executable == stamp.executable;
     if (current && !input.empty()) {
-        const auto input_identity = build_input_identity(input, cancel, &digests, nullptr, kit.input_parent);
-        current = input_identity && *input_identity == stamp.input;
+        current = is_recorded_input(stamp.input, input, cancel, digests, kit.input_parent);
     }
     digests.save();
     return current;
@@ -748,8 +789,7 @@ bool built_from(const Kit& kit, const fs::path& input) {
     const auto executable = digests.digest(kit.game_exe());
     bool same = executable && *executable == stamp.executable;
     if (same) {
-        const auto input_identity = build_input_identity(input, nullptr, &digests, nullptr, kit.input_parent);
-        same = input_identity && *input_identity == stamp.input;
+        same = is_recorded_input(stamp.input, input, nullptr, digests, kit.input_parent);
     }
     digests.save();
     return same;
@@ -819,7 +859,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     key_part(in_toolchain.empty() || *in_toolchain.begin() == ".." ? show(job.compiler) : "toolchain/" + show(in_toolchain));
     const auto compiler_content = sha256_file(job.compiler, &cancel);
     if (cancel) return stopped();
-    if (!compiler_content) return std::unexpected("Can't fingerprint the compiler: " + compiler_content.error() + "." + job.see_log);
+    if (!compiler_content) return std::unexpected(unreadable_kit_file(job.compiler, compiler_content.error()) + job.see_log);
     key_part(*compiler_content);
     key_part(std::to_string(job.compiler_args.size()));
     for (const auto& arg : job.compiler_args) key_part(arg);
@@ -843,7 +883,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     for (const auto& [rel, path] : *generated) {
         if (cancel) return stopped();
         const std::string ext = lower(show(path.extension()));
-        if (ext == ".cpp") continue;  // source units are keyed individually
+        if (ext == ".cpp" || browser_clutter(path)) continue;  // source units are keyed individually
         const auto h = sha256_file(path, &cancel);
         if (cancel) return stopped();
         if (!h) return std::unexpected("The recompiler's dependency " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
@@ -854,9 +894,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     if (!headers) return std::unexpected(headers.error() + job.see_log);
     for (const auto& [rel, path] : *headers) {
         if (cancel) return stopped();
+        if (browser_clutter(path)) continue;
         const auto h = sha256_file(path, &cancel);
         if (cancel) return stopped();
-        if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
+        if (!h) return std::unexpected(unreadable_kit_file(path, h.error()));
         key_part("include/" + rel);
         key_part(*h);
     }
@@ -1261,6 +1302,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const fs::space_info disk = fs::space(long_path(work), ec);
         log.line("This computer: " + std::to_string(std::max(1u, std::thread::hardware_concurrency())) + " cores (" + host_architecture() + "), " +
                  show_bytes(available_memory()) + " of memory free, " + (ec ? std::string("?") : show_bytes(disk.available)) + " free on the disk.");
+        log.line("System: " + system_description() + ".");
     }
     const std::int64_t build_start = awake_ms();
     const auto failed = [&](std::string message) -> std::unexpected<std::string> {
@@ -1286,8 +1328,12 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     for (const std::string_view name : kCompilerVariables)
         if (const std::string value = environment(std::string(name).c_str()); !value.empty())
             log.line("Left out for the compiler: " + std::string(name) + " (" + for_the_log(value) + ").");
-    if (const std::string appimage = foreign_appimage_folder(); !appimage.empty())
-        log.line("Started by a program in an AppImage (" + for_the_log(appimage) + "): its folders are left out of PATH and LD_LIBRARY_PATH for what this starts.");
+    std::string appimage = environment(kLeftAppImage);
+    if (appimage.empty()) appimage = foreign_appimage_folder();
+    if (!appimage.empty()) log.line("Started by a program in an AppImage (" + for_the_log(appimage) + "): its programs and libraries are left out.");
+#if defined(__linux__)
+    if (std::error_code sandbox; fs::exists("/.flatpak-info", sandbox)) log.line("Started in a Flatpak's sandbox: the libraries and drivers are that Flatpak's.");
+#endif
 #endif
 
     if (options.check_input) {
@@ -1306,14 +1352,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
-    const fs::space_info space = fs::space(long_path(work), ec);
-    if (!ec) {
+    if (const std::uintmax_t left = room_at(work); left != UINTMAX_MAX) {
         const std::uintmax_t have = folder_size(work / "gen") + folder_size(work / "obj");
         const std::uintmax_t want = options.need_bytes.value_or(kit.build_space_mb << 20);
         const std::uintmax_t need = want > have ? want - have : 0;
-        if (space.available < need)
+        if (left < need)
             return failed("Building the game needs about " + show_bytes(need) + " free on " + disk_of(work) + ", and it has " +
-                          show_bytes(space.available) + " free. " + make_room_advice());
+                          show_bytes(left) + " free. " + make_room_advice());
     }
     if (cancel) return stopped();
 
@@ -1357,7 +1402,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // kit is beside it (macOS: work/ is in the data folder, the kit in the
     // app, so its whole path; each flag is one argument, spaces and all).
     const auto flag_text = read_file(kit.flags_file());
-    if (!flag_text) return failed("This download's kit/build-flags.txt can't be read (" + flag_text.error() + "). Unpack it again.");
+    if (!flag_text) return failed(unreadable_kit_file(kit.flags_file(), flag_text.error()));
     const auto vars = parse_settings(*flag_text);
     // (work/<game>/ for a game of several: ../../kit.)
     std::error_code same_ec;
@@ -1436,16 +1481,37 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         std::expected<unsigned long, std::string> code;
         std::string disk_full;
         bool memory_out = false;
+        // For one more try below, and gone after it whatever comes of that: hundreds of megabytes.
+        struct OwnCache {
+            fs::path folder;
+            void clear() const {
+                std::error_code gone;
+                remove_tree(folder, gone);
+            }
+            ~OwnCache() { clear(); }
+        } const own_cache{fs::absolute(work, ec) / "zig-cache-once"};
+        own_cache.clear();  // (a launcher killed at it)
+        const bool zig = lower(show(link.exe.stem())) == "zig";
         for (bool first = true;; first = false) {
             code = run(link, &cancel);
             disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
             progress.cause = code && *code != 0 ? cause_in(link.out) : std::string();
             memory_out = code && *code != 0 && out_of_memory(link.out, *code);  // (log.tool takes the output away)
             // As a compile that crashed, didn't start or couldn't open a file: once more, before a build of half an hour is called failed.
-            const bool again = first && disk_full.empty() && !memory_out && (!code || crashed(*code) || (*code != 0 && held_elsewhere(link.out)));
+            const bool broke_off = !code || crashed(*code) || (*code != 0 && held_elsewhere(link.out));
+            // zig's cache in the home folder is every zig's there: one left damaged (a power cut) failed every build.
+            // Not where the linker had the game's files and found fault with them: no cache mends that.
+            const std::string said = code && *code != 0 ? tail(link.out, 200) : std::string();
+            const bool other_cache = zig && code && *code != 0 && !broke_off && !said.contains("undefined symbol") && !said.contains("duplicate symbol");
+            const bool again = first && disk_full.empty() && !memory_out && (broke_off || other_cache);
             log.tool(link, link.out, code ? describe_exit(*code) : code.error());
             if (cancel) return stopped();
             if (!again) break;
+            if (other_cache) {
+                log.line("Linking failed: once more, with a cache of its own for the compiler.");
+                for (const char* name : {"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR"}) link.environment.emplace_back(name, show(own_cache.folder));
+                continue;
+            }
             log.line("The linker didn't run to its end: once more.");
             for (int tenths = 0; tenths < 10 && !cancel; ++tenths) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }

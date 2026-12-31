@@ -518,6 +518,26 @@ fs::path input_parent_folder(std::string_view name, const fs::path& input) {
     return parent;
 }
 
+namespace {
+// `native` opened to be read. On Windows a virus scanner or an indexer has a file just unpacked or built
+// to itself for a moment: one that is there is tried again for up to two seconds.
+std::ifstream open_to_read(const fs::path& native, [[maybe_unused]] const std::atomic<bool>* cancel = nullptr) {
+    std::ifstream f(native, std::ios::binary);
+#if defined(_WIN32)
+    // (Not one this account may not read: no wait helps there.)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!f && !(cancel && *cancel) && std::chrono::steady_clock::now() < deadline) {
+        std::error_code ec;
+        if (!fs::is_regular_file(native, ec) || read_refused(native)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        f.clear();
+        f.open(native, std::ios::binary);
+    }
+#endif
+    return f;
+}
+}  // namespace
+
 std::expected<std::string, std::string> read_file(const fs::path& path) {
     return read_file(path, std::numeric_limits<size_t>::max());
 }
@@ -526,7 +546,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(native, std::ios::binary);
+    std::ifstream f = open_to_read(native);
     if (!f) return std::unexpected("can't open " + show(path));
     std::string text;
     char buffer[8192];
@@ -698,7 +718,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(native, std::ios::binary);
+    std::ifstream f = open_to_read(native, cancel);
     if (!f) return std::unexpected("can't open " + show(path));
     Sha256 h;
     std::vector<char> buffer(1 << 20);
@@ -711,6 +731,44 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
     }
     if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
     return h.hex();
+}
+
+std::optional<std::string> file_samples(const fs::path& path) {
+    constexpr std::uint64_t kPiece = 4096, kStart = 32768;
+    std::ifstream f(long_path(path), std::ios::binary | std::ios::ate);
+    const auto end = f ? static_cast<std::streamoff>(f.tellg()) : std::streamoff{-1};
+    if (end < 0) return std::nullopt;
+    const auto size = static_cast<std::uint64_t>(end);
+    Sha256 h;
+    std::vector<char> buffer(static_cast<std::size_t>(kStart));
+    const auto add = [&](std::uint64_t at, std::uint64_t length) {
+        length = std::min(length, size - at);
+        f.seekg(static_cast<std::streamoff>(at));
+        if (!f.read(buffer.data(), static_cast<std::streamsize>(length))) return false;
+        h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(length)));
+        return true;
+    };
+    if (size <= kStart) {
+        if (size && !add(0, size)) return std::nullopt;
+    } else {
+        // (The start, the descriptors of an ISO 9660 disc at 32 KB and an Xbox one at 64 KB, four on the way, the end.)
+        for (const std::uint64_t at : {std::uint64_t{0}, kStart, 2 * kStart, size / 5, size / 5 * 2, size / 5 * 3, size / 5 * 4, size - kPiece})
+            if (at < size && !add(at, kPiece)) return std::nullopt;
+    }
+    return h.hex().substr(0, 16);
+}
+
+std::uintmax_t room_at(const fs::path& path) {
+    constexpr auto kPlenty = std::numeric_limits<std::uintmax_t>::max();
+    // (A value that isn't a number is ignored, never thrown: std::stoull would end the launcher.)
+    if (const std::string set = environment("QILIN_FREE_SPACE_MB"); !set.empty()) {
+        std::uint64_t mb = 0;
+        const auto [end, error] = std::from_chars(set.data(), set.data() + set.size(), mb);
+        if (error == std::errc{} && end == set.data() + set.size() && mb <= (UINT64_MAX >> 20)) return std::uintmax_t{mb} << 20;
+    }
+    std::error_code ec;
+    const fs::space_info space = fs::space(long_path(path), ec);
+    return ec || space.capacity == 0 ? kPlenty : space.available;
 }
 
 std::string tail(const fs::path& path, int lines) {

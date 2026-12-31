@@ -58,7 +58,9 @@ jobs:
           # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+          # (The last one: Nintendo's Switch 2 controllers, which SDL3 only reads through it.)
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors: PyPI's wheels, checked
           # against their published SHA-256s (x86-64's two, ARM64's).
           printf '%s\n' 'cmake==3.31.6 --hash=sha256:2297e9591307d9c61e557efe737bcf4d7c13a30f1f860732f684a204fee24dca --hash=sha256:1c8b05df0602365da91ee6a3336fe57525b137706c4ab5675498f662ae1dbcec --hash=sha256:42d9883b8958da285d53d5f69d40d9650c2d1bcf922d82b3ebdceb2b3a7d4521' > "$RUNNER_TEMP/cmake-requirements.txt"

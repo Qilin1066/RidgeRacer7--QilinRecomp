@@ -1365,7 +1365,17 @@ void Menu::controls_page() {
     ImGui::PushTextWrapPos(0.0f);
     if (display_.has_wheel()) {
         ImGui::BulletText("A steering wheel: it steers as the left stick, and its pedals accelerate and brake in every configuration of the game's.");
-        ImGui::TextDisabled("This brief steering force test checks the PC driver. In-race wheel force feedback is still unavailable.");
+        ImGui::Checkbox("Force feedback", &s_.wheel_force);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(the game's own forces: it sees your wheel as a Logitech G25)");
+        ImGui::BeginDisabled(!s_.wheel_force);
+        int strength = int(s_.wheel_force_strength);
+        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x * 0.35f, ImGui::GetFontSize() * 18.0f));
+        if (ImGui::SliderInt("Force strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.wheel_force_strength = unsigned(strength);
+        ImGui::EndDisabled();
+        ImGui::Checkbox("Reverse the forces", &s_.wheel_force_reverse);
+        ImGui::TextDisabled("The test turns the wheel a little to the left. If yours turns right, tick \"Reverse the forces\".");
+        ImGui::TextDisabled("Does the car steer too little? Set fewer degrees of rotation in your wheel's own driver.");
         int count = 0;
         SDL_JoystickID* const sticks = SDL_GetJoysticks(&count);
         for (int i = 0; sticks && i < count; ++i) {
@@ -1374,7 +1384,7 @@ void Menu::controls_page() {
             const char* name = SDL_GetJoystickNameForID(id);
             ImGui::PushID(static_cast<int>(id));
             if (ImGui::Button("Test steering force")) {
-                const std::string error = display_.test_wheel_force(id);
+                const std::string error = display_.test_wheel_force(id, s_.wheel_force_reverse);
                 notify(error.empty() ? "The wheel driver accepted the steering force test." : error);
             }
             ImGui::SameLine();

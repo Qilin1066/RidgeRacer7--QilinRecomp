@@ -22,6 +22,7 @@
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/wheel_effects.hpp"
 
 namespace qilin::host {
 
@@ -97,8 +98,14 @@ public:
     void pedals(float& gas, float& brake) const;
     bool has_wheel() const;
     // A short steering-force test on the chosen wheel, or an explanation if the driver could not play it.
-    std::string test_wheel_force(uint32_t id);
+    // Its forces turned the other way round if the wheel's driver has left and right that way.
+    std::string test_wheel_force(uint32_t id, bool reverse = false);
     void stop_wheel_force_test();
+    // A game's own forces on the wheel (wheel_effects.hpp). use_wheel_forces: whether a wheel that can play them is
+    // connected, opened for it when wanted and given back when not. play_wheel_forces: these from now on, strength 0 to 1;
+    // stopped while the window hasn't the focus. All on the window's thread, once a poll.
+    bool use_wheel_forces(bool wanted);
+    void play_wheel_forces(const WheelForces& forces, float strength, bool reverse);
     // The controllers connected now.
     unsigned pad_count() const;
     // Linux: controllers the kernel lists that this account may not read, by name (asked again every three seconds, while

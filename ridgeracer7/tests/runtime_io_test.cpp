@@ -486,6 +486,18 @@ void content() {
     close_file(fd);
     put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
     check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kEnoent, "a missing track can't be opened");
+    // Tracks still encrypted (as they are, or as a copy RPCS3 couldn't make) are asked for all the same: not available, as
+    // one without its licence is, and the game goes on. (`fatal` would end this case.)
+    for (const char* name : {"BGM0000000000004.nub.edat", "BGM0000000000006.nub.edat"}) {
+        put(kPath, std::string("/dev_hdd0/game/BLJS10001/USRDIR/") + name);
+        check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) != rr7::kOk, "an encrypted track is not available");
+        check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == 0x80010029u, "an encrypted track can't be opened");
+    }
+    check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, 0}) == rr7::kEinval, "no path is an error, not the end");
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000019.nub.edat");
+    check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 16}) == rr7::kEinval && call(rr7::fs_imports(), "cellFsOpen", {kPath, 1, kFd, kArgument, 8}) == rr7::kEinval &&
+              call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, 0, 8}) == rr7::kEinval,
+          "an argument that isn't an EDAT's is refused");
 }
 
 // The game asking for a disc file it won't take, again and again (GitHub issue 2): reads of it end the count, a look

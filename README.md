@@ -55,7 +55,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has; with force feedback, the game's own, where its driver offers it
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
-In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The internal render resolution and widescreen layout are selected at launch.
+In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The widescreen layout is selected at launch.
 
 **Something wrong?** [docs/troubleshooting.md](docs/troubleshooting.md) lists what the launcher and the game say, and what helps.
 
@@ -76,7 +76,7 @@ Runs from start-up through its logos, title film and menus to its races, with th
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | ✅ two core tokens handed out by the threads' priorities, waiters woken in the order their objects ask (`ridgeracer7/src/kernel_sched.hpp`) |
-| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, 60 native frames per second with optional interpolation up to 240 Hz, depending on the display and GPU, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
+| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, 60 native frames per second with optional interpolation up to 240 Hz, depending on the display and GPU, texture packs, scaling, anisotropic filtering, the game's motion blur on or off, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
 | CI | ✅ seven configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
 | iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space; `docs/platforms.md`) |

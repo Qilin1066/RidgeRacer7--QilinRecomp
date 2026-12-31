@@ -25,6 +25,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Choosing a car no longer ends the game with error code 1 (#49, #54). It happened when the next car was ready before the last one was gone: scrolling through the cars in Arcade mode, or taking the second car in the Grand Prix. The change in 0.19.1 didn't mend it.
 - A picture's part the renderer can't draw is left out and named in the log. It ended the game, as in #43.
+- The same goes for everything else the game can ask of the graphics chip: a surface, a blend or a vertex format the renderer has not, vertices or textures that run off the end of memory, a command it doesn't know.
+- The on-screen keyboard, and everything that needs PlayStation Network, no longer end the game when it asks for them: the keyboard counts as closed, the network as not connected.
+- The game's copy of the screen into a picture of its own is made. It ended the game.
+- Downloaded music, stickers and events that are still locked, or that another program holds open, are not available in the game, and the log says why. Asking for one ended the game.
+- When the game ends itself with an error, a message says so and the log says where. Its window only went away.
+- When the computer has no memory left to give the game, it is asked again for two seconds, and the message says that this was the reason.
+- The game is no longer refused memory it still has because the free part lies in pieces.
 - Memory of the game's own that was written over at its edge no longer ends it with `abort() is called`: that block is left alone, and the log says so (#49, #54).
 - The log says at the start which places of the disc's program were found, and which of the mends for them are missing.
 - Render resolution and widescreen work on graphics cards that can't copy depth pictures to another size (a Radeon RX 9070 XT was reported): the game stayed at 1x and 16:9 there (#53).

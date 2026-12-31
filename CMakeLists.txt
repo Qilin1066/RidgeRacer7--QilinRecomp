@@ -254,6 +254,12 @@ target_include_directories(ridgeracer7_car_scene_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_car_scene_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_car_scene_test COMMAND ridgeracer7_car_scene_test)
 set_tests_properties(ridgeracer7_car_scene_test PROPERTIES TIMEOUT 30)
+# The next car held back on a disc whose program isn't known (load_hold.hpp).
+add_executable(ridgeracer7_load_hold_test ridgeracer7/tests/load_hold_test.cpp)
+target_include_directories(ridgeracer7_load_hold_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_load_hold_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_load_hold_test COMMAND ridgeracer7_load_hold_test)
+set_tests_properties(ridgeracer7_load_hold_test PROPERTIES TIMEOUT 30)
 # The disturber of the game's timing, for test runs (disturb.hpp): off, though asked for, outside a timed run.
 add_executable(ridgeracer7_disturb_test ridgeracer7/tests/disturb_test.cpp)
 target_include_directories(ridgeracer7_disturb_test PRIVATE ridgeracer7/src)

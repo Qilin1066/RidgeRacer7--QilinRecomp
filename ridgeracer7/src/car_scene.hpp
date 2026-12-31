@@ -12,7 +12,7 @@
 // before the table, the C library's own mark of that block. When the countdown ends, freeing the scene's memory finds the
 // mark spoiled and calls abort(). A PS3's disc drive never read a car in 4 frames. A computer does it in about 38 ms from a
 // warm disk cache: exactly 4 frames at 60 a second, and 3 where the load is a little quicker or a frame a little late (as
-// disturb.hpp makes them: RR7_DISTURB=2@16:blank). The program's own fault, on every disc.
+// disturb.hpp makes them: RR7_DISTURB=2@16:blank). A disc whose program isn't known has load_hold.hpp instead. The program's own fault, on every disc.
 //
 // The scenes share one more table: 28 models by number (USA: 106C2F10), the wheels among them. A viewer sets its car's there
 // (002BFAC4) just before it makes the scene, and a scene's destruction empties it. So the old car's go aside with the old

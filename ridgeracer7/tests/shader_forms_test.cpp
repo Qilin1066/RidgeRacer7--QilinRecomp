@@ -3,6 +3,7 @@
 // given to spirv-val where the game is (tools/check/validate_shaders.py) and here only read back. Then what they compute:
 // programs made at random, run on the CPU (shader_eval.hpp), must give what their microcode does. With
 // RR7_FORMS_OUT=<folder> set, each module is also written there as a .spv file, for spirv-val by hand.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include "rsx_program.hpp"
 #include "rsx_spirv.hpp"
 #include "shader_eval.hpp"
+#include "texture_forms.hpp"
 
 namespace {
 
@@ -109,6 +111,29 @@ void test_texture_dimensions() {
     fp.parameters.back().type = 0x42d;  // Cg samplerCube
     const auto back_to_2d = translate(fp, Variant{.cube_textures = 0});
     CHECK(back_to_2d && back_to_2d->cube_textures == 0 && sample_dimension(*back_to_2d) == 1);
+}
+
+// The form a draw takes for the kinds of its textures (texture_forms.hpp), whatever they are: issue 43 for one unit changed,
+// and the draws no single change serves.
+void test_texture_form_taken() {
+    const uint32_t sampled = 0x1f, own = 0x4;
+    std::vector<uint32_t> made;
+    for (uint32_t u = 1; u < 0x20; u <<= 1) made.push_back(own ^ u);
+    const auto has = [&](uint32_t cubes) { return std::ranges::find(made, cubes) != made.end(); };
+    for (uint32_t bound = 0; bound < 0x20; ++bound) {
+        const auto taken = rr7::texture_form(sampled, own, bound, has);
+        CHECK(taken.has_value());
+        if (!taken) continue;
+        CHECK((*taken & ~bound) == 0);             // no 2D texture is sampled as a cube map
+        CHECK(*taken == own || has(*taken));       // and the form is one there is
+        if (bound == own || has(bound)) CHECK(*taken == bound);
+    }
+    CHECK(rr7::texture_form(sampled, own, 0x3, has) == 0u);  // (its own cube bound as 2D and two others as cubes)
+    CHECK(rr7::texture_form(sampled, own, 0xc, has) == 0xcu);
+    CHECK(rr7::texture_form(sampled, own, 0x1c, has) == 0xcu);
+    // A program that can't sample the unit as a cube map (its form was refused): its own.
+    CHECK(rr7::texture_form(1, 0, 1, [](uint32_t) { return false; }) == 0u);
+    CHECK(!rr7::texture_form(3, 3, 0, [](uint32_t) { return false; }));
 }
 
 void test_flat() {
@@ -716,6 +741,7 @@ void test_points() {
 
 int main() {
     test_texture_dimensions();
+    test_texture_form_taken();
     test_flat();
     test_two_sided();
     test_clip();

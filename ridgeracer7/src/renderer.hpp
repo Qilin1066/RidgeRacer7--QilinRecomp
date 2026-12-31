@@ -136,11 +136,12 @@ struct DrawState {
     Surface depth;
     bool operator==(const DrawState&) const = default;
 };
+using TextureUnits = std::array<TextureUnit, 16>;
 // Its texture units, likewise.
 struct DrawTextures {
     uint64_t textures_version = 0;
     uint32_t textures_changed = 0;  // the units written as this draw was gathered, a bit each
-    std::array<TextureUnit, 16> textures{};
+    TextureUnits textures{};
 };
 // Its vertex attributes' raw format words (SET_VERTEX_DATA_ARRAY_FORMAT), likewise.
 struct DrawFormats {

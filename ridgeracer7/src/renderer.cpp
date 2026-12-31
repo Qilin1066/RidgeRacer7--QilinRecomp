@@ -4,6 +4,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdarg>
+#include <cstdio>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -18,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <span>
@@ -31,6 +34,7 @@
 #endif
 
 #include "fault_retry.hpp"
+#include "texture_forms.hpp"
 #include "image_pool.hpp"
 #include "interpolation_cadence.hpp"
 #include "kernel.hpp"
@@ -1839,12 +1843,26 @@ const qilin::rt::TranslatedShader& vertex_shader(const Draw& d) {
     return *r.last_vertex_shader;
 }
 
+// A draw the renderer can't do, found before anything of it is done: left out and said once, and the game goes on. (Each of
+// these ended the game, for one picture's part.) Thrown to renderer_draw.
+struct DrawLeftOut {};
+[[noreturn]] QILIN_PRINTF(1, 2) void leave_out(const char* format, ...) {
+    char text[512];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(text, sizeof text, format, arguments);
+    va_end(arguments);
+    static std::set<std::string> said;  // (only the RSX's thread draws)
+    if (said.size() < 100 && said.insert(text).second) qilin::rt::log("renderer: a draw is left out: %s", text);
+    throw DrawLeftOut{};
+}
+
 // The program whose key (shaders.hpp: its microcode's hash, the inline constants left out) the microcode's is.
 const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>& microcode, bool vertex) {
     const uint64_t key = shader_program_key(microcode, vertex);
     const auto it = g_renderer->shaders.find(key);
     if (it == g_renderer->shaders.end() || it->second->vertex != vertex)
-        fatal("the game draws with a %s program (key %016llx, %zu bytes) that is not among the %zu translated: every program must be known when the game is built",
+        leave_out("the game draws with a %s program (key %016llx, %zu bytes) that is not among the %zu translated: every program must be known when the game is built",
               vertex ? "vertex" : "fragment", static_cast<unsigned long long>(key), microcode.size(), qilin::rt::kTranslatedShaderCount);
     return *it->second;
 }
@@ -1868,22 +1886,55 @@ const qilin::rt::TranslatedShader& placed_fragment_shader(const Draw& d, const u
     return shader;
 }
 
-const qilin::rt::TranslatedShader& fragment_shader(const Draw& d, const uint8_t*& bytes) {
+// `textures`: the draw's units as the program samples them (texture_forms.hpp): its own, or `flat` with some changed to 2D.
+const qilin::rt::TranslatedShader& fragment_shader(const Draw& d, const uint8_t*& bytes, const TextureUnits*& textures, TextureUnits& flat) {
     bytes = d.fragment_program.data();
     const auto& shader = d.fragment_program.empty() ? placed_fragment_shader(d, bytes) : find_shader(d.fragment_program, false);
+    textures = &d.textures;
     uint32_t cubes = 0;
     for (uint32_t units = shader.textures; units; units &= units - 1) {
         const auto unit = static_cast<unsigned>(std::countr_zero(units));
         const TextureUnit& texture = d.textures[unit];
-        if (!texture.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", shader.address, unit);
+        if (!texture.enabled()) leave_out("the fragment program at %08x samples texture %u, which is not enabled", shader.address, unit);
         cubes |= uint32_t{texture.cube()} << unit;
     }
     if (cubes == shader.cube_textures) return shader;
     const auto& shaders = g_renderer->shaders;
-    const auto it = shaders.find(qilin::rt::fragment_texture_key(shader.key, cubes));
-    if (it != shaders.end() && it->second->texture_source_key == shader.key && it->second->cube_textures == cubes)
-        return *it->second;
-    fatal("the fragment program at %08x has no form for bound cube texture mask %#x (Cg mask %#x)", shader.address, cubes, shader.cube_textures);
+    const auto form = [&](uint32_t wanted) -> const qilin::rt::TranslatedShader* {
+        const auto it = shaders.find(qilin::rt::fragment_texture_key(shader.key, wanted));
+        return it != shaders.end() && it->second->texture_source_key == shader.key && it->second->cube_textures == wanted ? it->second : nullptr;
+    };
+    const auto taken = texture_form(shader.textures, shader.cube_textures, cubes, [&](uint32_t wanted) { return form(wanted) != nullptr; });
+    if (!taken) leave_out("the fragment program at %08x has no form for bound cube texture mask %#x (Cg mask %#x)", shader.address, cubes, shader.cube_textures);
+    if (const uint32_t changed = cubes & ~*taken) {
+        static std::set<std::pair<uint32_t, uint32_t>> said;
+        if (said.size() < 100 && said.emplace(shader.address, cubes).second)
+            qilin::rt::log("renderer: the fragment program at %08x has no form for cube maps in units %#x (compiled for %#x): it samples one face in units %#x",
+                           shader.address, cubes, shader.cube_textures, changed);
+        flat = d.textures;
+        for (uint32_t units = changed; units; units &= units - 1) flat[static_cast<size_t>(std::countr_zero(units))].format &= ~4u;
+        textures = &flat;
+    }
+    return *taken == shader.cube_textures ? shader : *form(*taken);
+}
+
+// The textures a draw samples are such as the renderer takes, looked at before anything of the draw is done: their fields, and
+// not again for fields seen before.
+void check_textures(const TextureUnits& textures, uint32_t units) {
+    static std::array<TextureUnit, 1024> checked{};  // (all zero: a unit that isn't enabled)
+    static_assert(std::has_unique_object_representations_v<TextureUnit>);
+    for (; units; units &= units - 1) {
+        const auto u = static_cast<unsigned>(std::countr_zero(units));
+        const TextureUnit& t = textures[u];
+        TextureUnit& seen = checked[((t.address >> 7) ^ t.format * 0x9e3779b1u ^ t.rect ^ u) * 0x9e3779b1u >> 22];
+        if (std::memcmp(&seen, &t, sizeof t) == 0) continue;
+        if (const auto extent = texture_extent(t); !extent)
+            leave_out("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
+        if (const auto layout = texture_layout(t); !layout)
+            leave_out("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, layout.error().c_str());
+        if (const auto fields = decode_sampler(t); !fields) leave_out("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
+        seen = t;
+    }
 }
 
 // A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make); its memory from
@@ -4990,7 +5041,10 @@ static void draw_now(const Draw& d) {
     if (!d.vertex_program) fatal("an RSX draw has no vertex microcode");
     const qilin::rt::TranslatedShader& vs = vertex_shader(d);
     const uint8_t* fragment_bytes = nullptr;  // the fragment program's, in the draw or in guest memory
-    const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes);
+    const TextureUnits* textures = nullptr;  // the units as the program samples them (fragment_shader)
+    static TextureUnits flat_textures;
+    const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes, textures, flat_textures);
+    check_textures(*textures, fs.textures & 0xffffu);
     if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
@@ -5038,7 +5092,7 @@ static void draw_now(const Draw& d) {
     const uint32_t written = (vs.outputs & colors) | ((vs.outputs >> 2) & fog) | ((vs.outputs >> 3) & texcoords);
     const uint32_t missing = fs.inputs & (colors | fog | texcoords) & ~written;
     if (missing)
-        fatal("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address,
+        leave_out("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address,
               static_cast<unsigned>(std::countr_zero(missing)), vs.address);
     // The primitive as Vulkan draws it (render_state.hpp), over the order the vertices are drawn in: the game's indices, or
     // the vertices one after another. (Neither copied: the game's list as the draw holds it, or a list of 0, 1, 2... kept
@@ -5057,7 +5111,7 @@ static void draw_now(const Draw& d) {
     if (d.flat && (fs.inputs & 6)) {
         forms.fragment |= 1, provoking = d.flat_first ? Provoking::first : Provoking::last;
         if (!fs.variant_spirv[forms.fragment])
-            fatal("a draw with flat shading, and the fragment program at %08x has no flat form: translate the shaders again (qilin shaders)", fs.address);
+            leave_out("a draw with flat shading, and the fragment program at %08x has no flat form: translate the shaders again (qilin shaders)", fs.address);
     }
     // Two-sided colours: a fragment program that reads a colour in its two-sided form, which reads the back colours (BFC0,
     // BFC1) on back faces; the vertex program must write those it reads. (Which faces are front: as culling has it.)
@@ -5065,9 +5119,9 @@ static void draw_now(const Draw& d) {
         forms.fragment |= 2;
         for (unsigned c = 0; c < 2; ++c)
             if ((fs.inputs & (2u << c)) && !(vs.outputs & (8u << c)))
-                fatal("a draw with two-sided colours, and the vertex program at %08x writes no back colour BFC%u for the fragment program's COL%u", vs.address, c, c);
+                leave_out("a draw with two-sided colours, and the vertex program at %08x writes no back colour BFC%u for the fragment program's COL%u", vs.address, c, c);
         if (!fs.variant_spirv[forms.fragment])
-            fatal("a draw with two-sided colours, and the fragment program at %08x has no two-sided form: translate the shaders again (qilin shaders)", fs.address);
+            leave_out("a draw with two-sided colours, and the fragment program at %08x has no two-sided form: translate the shaders again (qilin shaders)", fs.address);
     }
     // User clip planes: the vertex program in its clip form, which writes each plane's distance as its test has it. A plane
     // whose distance the program doesn't write is refused (what the RSX clips by then isn't known here).
@@ -5075,7 +5129,7 @@ static void draw_now(const Draw& d) {
         for (unsigned n = 0; n < 6; ++n) {
             forms.clip[n] = static_cast<int32_t>((d.clip_planes >> (4 * n)) & 0xf);
             if (forms.clip[n] && !(vs.clip_planes & (1u << n)))
-                fatal("a draw with user clip plane %u, whose distance the vertex program at %08x doesn't write", n, vs.address);
+                leave_out("a draw with user clip plane %u, whose distance the vertex program at %08x doesn't write", n, vs.address);
         }
         if (!gpu.clip_distance) {
             // (A GPU without shaderClipDistance draws the whole primitive, unclipped, said once: the game went on drawing
@@ -5086,7 +5140,7 @@ static void draw_now(const Draw& d) {
             forms.clip = {};
         } else {
             forms.vertex = 1;
-            if (!vs.variant_spirv[1]) fatal("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
+            if (!vs.variant_spirv[1]) leave_out("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
         }
     }
     // Texture coordinates round a cylinder: both programs in that form. Where that can't be, drawn as without the state, and
@@ -5111,7 +5165,7 @@ static void draw_now(const Draw& d) {
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)
     const KeptList* list = d.kept_indices;  // the list the GPU is given, if it is a kept one (else null, unless this draw's is kept below)
     const auto assembly = list ? std::expected<Assembly, std::string>(list->assembly) : assemble(d.primitive, order, d.indexed, provoking, made, d.restarts);
-    if (!assembly) fatal("%s", assembly.error().c_str());
+    if (!assembly) leave_out("%s", assembly.error().c_str());
     const bool indexed = assembly->indexed;
     // What the GPU is given: the lists made here, or the game's own indices as they are.
     const std::span<const uint32_t> index_list = list ? std::span<const uint32_t>() : assembly->made ? std::span<const uint32_t>(made) : indexed ? order : std::span<const uint32_t>();
@@ -5136,7 +5190,7 @@ static void draw_now(const Draw& d) {
     if (!d.state_version || settled.version != d.state_version || settled.primitive != d.primitive) {
         settled.version = 0, settled.batch = UINT64_MAX;
         const auto found = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
-        if (!found) fatal("a draw of %s, which the renderer doesn't take yet", found.error().c_str());
+        if (!found) leave_out("a draw of %s, which the renderer doesn't take yet", found.error().c_str());
         settled.raster = *found;
         uint32_t pixel_bytes = 0;
         settled.format = surface_format(d.color.format, pixel_bytes);
@@ -5181,7 +5235,7 @@ static void draw_now(const Draw& d) {
         depth = settled.depth;
     } else if (d.depth_surface) {
         depth = &depth_entry(r, d.depth);
-        if (overlaps(d.depth.address, surface_bytes(d.depth), d.color.address, surface_bytes(d.color))) fatal("a draw's depth surface overlaps its colour surface");
+        if (overlaps(d.depth.address, surface_bytes(d.depth), d.color.address, surface_bytes(d.color))) leave_out("a draw's depth surface overlaps its colour surface");
     }
     if (!same_surfaces &&
         (touched_overlap(r, d.color.address, surface_bytes(d.color), &target) || (depth && touched_overlap(r, d.depth.address, surface_bytes(d.depth), depth)))) {
@@ -5248,7 +5302,7 @@ static void draw_now(const Draw& d) {
         if (d.textures_version && before.version == d.textures_version) return true;
         for (uint32_t n = 0; n < before.count; ++n) {
             static_assert(std::has_unique_object_representations_v<TextureUnit>);
-            if (std::memcmp(&before.state[n], &d.textures[upload_room[n].unit], sizeof(TextureUnit)) != 0) return false;
+            if (std::memcmp(&before.state[n], &(*textures)[upload_room[n].unit], sizeof(TextureUnit)) != 0) return false;
         }
         before.version = d.textures_version;
         return true;
@@ -5277,7 +5331,7 @@ static void draw_now(const Draw& d) {
         bool overlap = false;
         for (uint32_t remaining = texture_units; remaining; remaining &= remaining - 1) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
-            const TextureUnit& t = d.textures[u];
+            const TextureUnit& t = (*textures)[u];
             if (const Renderer::UnitSeen& seen = seen_at(t, u); r.recording && !r.packs.active() && seen.batch == r.flushes && seen.surfaces == r.touched.size() && seen.written == r.textures_written && seen.unit == u &&
                 seen.cube == ((fs.cube_textures >> u) & 1) && seen.anisotropy == anisotropy && std::memcmp(&seen.state, &t, sizeof t) == 0) {
                 Upload& up = upload_room[upload_count++];
@@ -5463,11 +5517,11 @@ static void draw_now(const Draw& d) {
         before.batch = all_from_memory && !r.packs.active() ? r.flushes : UINT64_MAX;
         before.surfaces = r.touched.size(), before.units = texture_units, before.cubes = fs.cube_textures, before.anisotropy = anisotropy, before.count = upload_count;
         before.bound = false, before.version = d.textures_version, before.written = r.textures_written;
-        for (uint32_t n = 0; n < upload_count; ++n) before.state[n] = d.textures[uploads[n].unit];
+        for (uint32_t n = 0; n < upload_count; ++n) before.state[n] = (*textures)[uploads[n].unit];
     }
     for (Upload& up : uploads) {
         if (!up.decode) continue;
-        const TextureUnit& t = d.textures[up.unit];
+        const TextureUnit& t = (*textures)[up.unit];
         // (In a native form where the GPU takes it; RGBA8 with the texture packs on, which hash, dump and replace RGBA8.)
         const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes), r.packs.active() ? 0 : r.native_texels);
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
@@ -6189,7 +6243,10 @@ void renderer_draw(const Draw& d) {
     on_card([&] {
         // (Given its indices as a list of a Renderer let go of since: left out.)
         if (d.kept_indices && g_kept_of != g_let_go.load()) return;
-        draw_now(d);
+        try {
+            draw_now(d);
+        } catch (const DrawLeftOut&) {
+        }
     });
 }
 

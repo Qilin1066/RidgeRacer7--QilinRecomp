@@ -791,8 +791,8 @@ int main(int argc, char** argv) {
             const std::string_view all(item);
             const auto flip_at = std::min(all.find('@'), all.size()), split = all.substr(0, flip_at).find('x');
             const auto w = unsigned_number(all.substr(0, split));
-            const auto h = split == all.npos ? std::nullopt : unsigned_number(all.substr(split + 1, flip_at - split - 1));
-            const auto flip = flip_at == all.size() ? std::optional<decltype(w)::value_type>(0) : unsigned_number(all.substr(flip_at + 1));
+            const auto h = unsigned_number(split == all.npos ? std::string_view() : all.substr(split + 1, flip_at - split - 1));
+            const auto flip = unsigned_number(flip_at == all.size() ? std::string_view("0") : all.substr(flip_at + 1));
             if (!w || !h || !flip || !*w || !*h || *w > 8192 || *h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>[,<width>x<height>@<flip>...], not \"%s\"", sizes);
             shown_sizes[*flip] = {static_cast<uint32_t>(*w), static_cast<uint32_t>(*h)};
         }

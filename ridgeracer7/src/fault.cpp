@@ -240,7 +240,8 @@ std::string module_place(uintptr_t address) {
 // The report's first lines: the build (report.hpp's build_line: a report pasted on its own says what produced it), then
 // what stopped the game.
 void describe(const char* what, uintptr_t address, bool has_address) {
-    std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.", what);
+    std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.%s", what,
+                  host_refused_memory() ? " The computer had no memory left to give the game: close other programs, or let the system manage its page file." : "");
     if (const char* build = qilin::rt::build_line(); *build) qilin::rt::crash_line("%s", build);
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
         qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
@@ -257,6 +258,8 @@ void describe(const char* what, uintptr_t address, bool has_address) {
         qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
     else
         qilin::rt::crash_line("stopped: %s (thread %08x)", what, current_thread());
+    // (The game seldom looks whether it was given what it asked for: it writes at 0, or ends itself.)
+    if (host_refused_memory()) qilin::rt::crash_line("  the computer had refused the game memory before: that is most likely why");
 }
 
 #if defined(_WIN32)
@@ -488,9 +491,7 @@ void report_game_ended(int code) {
     if (!code) return;
     begin_report();
     char what[160];
-    std::snprintf(what, sizeof what, "the game ended itself with code %d (%s)", code,
-                  host_refused_memory() ? "the computer had no memory left to give it: close other programs, or let the system manage its page file"
-                                        : "its own program found something wrong");
+    std::snprintf(what, sizeof what, "the game ended itself with code %d (its own program found something wrong)", code);
     describe(what, 0, false);
     uintptr_t frames[62];
     print_guest_stack(frames, capture_frames(frames, std::size(frames)));

@@ -262,6 +262,41 @@ void complete_due_dialog() {
     }
 }
 
+// The on-screen keyboard, which a player closes at once: this port has none. (The game has it write a message after some results,
+// and goes on without one where the player cancels. It ended the game by name.)
+// Its events are told from the next cellSysutilCheckCallback on: the game sets the function they go to after it opens it.
+constexpr uint64_t kKeyboardLoaded = 0x0502, kKeyboardFinished = 0x0503, kKeyboardUnloaded = 0x0504;
+constexpr uint32_t kKeyboardCancelled = 1;
+bool g_keyboard = false, g_keyboard_starts = false;  // open; and its first events are still to be told (g_callbacks_mutex)
+
+// cellOskDialogLoadAsync(memory container, const CellOskDialogParam*, const CellOskDialogInputFieldInfo*)
+void cellOskDialogLoadAsync(Cpu& c) {
+    const std::lock_guard lock(g_callbacks_mutex);
+    if (g_keyboard) {
+        c.r[3] = kErrorBusy;
+        return;
+    }
+    qilin::rt::log("the game opens the on-screen keyboard, which this port hasn't: it is told the player closed it");
+    g_keyboard = g_keyboard_starts = g_attention = true;
+    c.r[3] = kOk;
+}
+
+// cellOskDialogUnloadAsync(CellOskDialogCallbackReturnParam* {result, characters, text})
+void cellOskDialogUnloadAsync(Cpu& c) {
+    const auto out = static_cast<uint32_t>(c.r[3]);
+    {
+        const std::lock_guard lock(g_callbacks_mutex);
+        if (!g_keyboard) {
+            c.r[3] = kErrorValue;
+            return;
+        }
+        g_keyboard = false;
+    }
+    if (guest_range(out, 12)) store32(out, kKeyboardCancelled);
+    system_event(kKeyboardUnloaded, 0);
+    c.r[3] = kOk;
+}
+
 // cellSysutilCheckCallback(): calls each registered function(status, parameter, user data) for each event waiting.
 void cellSysutilCheckCallback(Cpu& c) {
     if (!g_attention) {
@@ -292,6 +327,10 @@ void cellSysutilCheckCallback(Cpu& c) {
     std::deque<Event> events;
     {
         const std::lock_guard lock(g_callbacks_mutex);
+        if (std::exchange(g_keyboard_starts, false))
+            for (const uint64_t status : {kKeyboardLoaded, kKeyboardFinished})
+                for (const Callback& callback : g_callbacks)
+                    if (callback.function) g_events.push_back({callback, status, 0});
         events.swap(g_events);
         g_attention = g_dialog.open;
     }
@@ -311,6 +350,8 @@ void cellSysutilCheckCallback(Cpu& c) {
 
 constexpr NativeImport kImports[] = {
     {"cellSysutil", "cellMsgDialogOpen", cellMsgDialogOpen},
+    {"cellSysutil", "cellOskDialogLoadAsync", cellOskDialogLoadAsync},
+    {"cellSysutil", "cellOskDialogUnloadAsync", cellOskDialogUnloadAsync},
     {"cellSysutil", "cellMsgDialogClose", cellMsgDialogClose},
     {"cellSysutil", "cellMsgDialogOpenErrorCode", cellMsgDialogOpenErrorCode},
     {"cellSysutil", "cellMsgDialogAbort", cellMsgDialogAbort},

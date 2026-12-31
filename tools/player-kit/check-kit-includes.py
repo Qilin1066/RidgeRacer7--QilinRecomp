@@ -19,6 +19,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MADE = {"functions.hpp", "module.hpp", "arm_functions.hpp", "ee_lifted.hpp", "lifted.hpp", "sound_lifted.hpp"}  # by the lifts, beside their files
+MARKS = {"qilin/rt/coverage.hpp"}  # only in what `qilin lift --coverage` writes, for tests: no kit's
 WRITTEN = re.compile(r'#\s*include (?:\\"([^"\\]+)\\"|<([^>\n]+\.h[px]*)>)')  # in a string of the recompiler's
 NAMED = re.compile(r'^(?!\s*#).*?"((?:[\w.-]+/)+[\w.-]+\.hpp)"', re.M)  # one named elsewhere in it, for an include "{}"
 RAW = re.compile(r'R"([^()\\\s]{0,16})\((.*?)\)\1"', re.S)
@@ -65,7 +66,7 @@ def look(find, folders=()):
             for name in names(INCLUDE, read(file)):
                 if not (folder / name).is_file():
                     wanted.setdefault(name, f"{folder.name}/{file.name}")
-    for name in MADE:
+    for name in MADE | MARKS:
         wanted.pop(name, None)
     lacking, left = {}, list(wanted)
     while left:

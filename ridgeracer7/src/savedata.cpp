@@ -128,6 +128,13 @@ bool guest_span(uint32_t address, uint32_t bytes) {
     return address && uint64_t{address} + bytes <= kGuestAddressSpace;
 }
 
+// Whether what the game's save holds is nothing the game wrote. A console knows by the hashes it keeps with every save
+// (PARAM.PFD, which this port has not) and tells the game that the save is broken; here the game was handed whatever the
+// file held. Its own look at a file of the right size is none (00233b40 answers yes to all), and its reading of it
+// (00281768) goes by the first byte, 0x77 in every save it writes (00283958): with any other it leaves its new game as it
+// is, and saves that over the player's. Zeros, as a power cut leaves a file, and a save still encrypted begin otherwise.
+bool foreign_game_save(const std::string& bytes) { return bytes.empty() || static_cast<uint8_t>(bytes[0]) != 0x77; }
+
 void note_controller_config(int config) {
     if (!config || g_controller_config.exchange(config) == config) return;
     qilin::rt::log("the game's controller configuration (its options) is %c: accelerate with %s, brake with %s", "ABCDE"[config - 1],
@@ -392,6 +399,10 @@ std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t
     return std::nullopt;
 }
 
+// Whether an answer of the game's function says the save itself is bad: CELL_SAVEDATA_CBRESULT_ERR_FAILURE (the game's check
+// of what it read) and ERR_BROKEN (a file of it missing or of another size); not a full disk, nor no save.
+bool broken(int32_t answer) { return answer == -2 || answer == -3; }
+
 // The files of each save folder that couldn't be opened to read, until each has been (under g_save_gate): the folder is
 // written again only then. Any other file of it read let the next save go over the one the game never got.
 std::map<stdfs::path, std::set<std::string>>& unread_files() {
@@ -411,11 +422,13 @@ void file_was_read(const stdfs::path& folder, const std::string& file) {
     qilin::saves::unread_saves().read(folder);
 }
 
-// One load or save of the save `name`, whose status function (`status`) and file function (`file_function`) are the
-// game's: `saving` says which. `buffer` is the game's CellSaveDataSetBuf. The utility's lock is held and the block
-// cleared but for the list's step.
-void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer, uint32_t status, uint32_t file_function) {
-    const stdfs::path folder = savedata_folder() / name;
+// One load or save of the save `name` in `folder`, whose status function (`status`) and file function (`file_function`) are
+// the game's: `saving` says which. `buffer` is the game's CellSaveDataSetBuf. The utility's lock is held and the block
+// cleared but for the list's step. True: a load that failed for the save's own state (a file of it gone, or the game's
+// function finding it broken), not for a program holding it or for what the game asked. `judge`: true also for the game's
+// own save holding what the game never writes (foreign_game_save), before the game is given any of it.
+bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::path& folder, uint32_t buffer, uint32_t status, uint32_t file_function,
+                     bool judge = false) {
     std::error_code error;
     std::optional<ScopedBlocking> looking;  // (the core token given up while the disk is looked at, until the game's function)
     looking.emplace();
@@ -430,11 +443,11 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         c.r[3] = kErrorAccess;
     };
     const Readable description_there = readable(folder / "PARAM.SFO");
-    if (description_there == Readable::no) return cannot_read("PARAM.SFO");
+    if (description_there == Readable::no) return cannot_read("PARAM.SFO"), false;
     if (saving && unread.refuses(folder)) {
         qilin::rt::log("save data %s: not written: the game couldn't read it, and hasn't since", name.c_str());
         c.r[3] = kErrorAccess;
-        return;
+        return false;
     }
     bool exists = description_there == Readable::yes;
     std::optional<qilin::Sfo> described;
@@ -442,7 +455,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         // A description that isn't one (a broken save) is a save that isn't there: the game makes a new one, and
         // the broken files are kept in the save's history when it does. (It stopped the game.)
         std::string why;
-        if (!read_description(folder / "PARAM.SFO", described, why)) return cannot_read("PARAM.SFO");
+        if (!read_description(folder / "PARAM.SFO", described, why)) return cannot_read("PARAM.SFO"), false;
         if (!described) {
             qilin::rt::log("save data %s: its PARAM.SFO can't be read (%s): the game is told it isn't there", name.c_str(), why.c_str());
             exists = false;
@@ -520,22 +533,22 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
     qilin::rt::log("save data %s: %s; %s, the game answers %d", name.c_str(), exists ? "there" : "not there", saving ? "saving" : "loading", answer);
     if (answer < 0) {
         c.r[3] = kErrorCallbackResult;  // the game knows why from its own answer
-        return;
+        return !saving && exists && broken(answer);
     }
     if (answer > kResultLastNoConfirm) {
         c.r[3] = kErrorParam;
-        return;
+        return false;
     }
     // The game's "that's all" (OK_LAST): its file function isn't called. Loading, there is nothing to read, there or not (a
     // save not there with this answer stopped the game below); saving, only the description is written.
     const bool last = answer == kResultLast || answer == kResultLastNoConfirm;
     if (!saving && last) {
         c.r[3] = kOk;  // nothing to read
-        return;
+        return false;
     }
     if (!saving && !exists) {
         c.r[3] = kErrorNoData;
-        return;
+        return false;
     }
     const uint32_t description = load32(set);  // CellSaveDataStatSet: setParam at 0, reCreateMode at 4, indicator at 8
     const uint32_t recreate = load32(set + 4);
@@ -543,7 +556,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         if ((recreate & 0xffff) > kRecreateYesResetOwner || (!last && !exists && !description) ||
             (description && !guest_span(description, kParamList + 8))) {
             c.r[3] = kErrorParam;
-            return;
+            return false;
         }
     }
 
@@ -564,7 +577,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
     for (unsigned calls = 0; !last; ++calls) {
         if (calls > 1000) {
             c.r[3] = kErrorCallbackResult;
-            return;
+            return false;
         }
         {
             const RendererGuestWrite write(file_set, 64);
@@ -573,13 +586,13 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         const int32_t r = call_game(c, file_function, result, file_get, file_set);
         if (r < 0) {
             c.r[3] = kErrorCallbackResult;
-            return;
+            return !saving && broken(r);
         }
         if (r == kResultLast || r == kResultLastNoConfirm) break;
         const uint32_t operation = load32(file_set + kFileOperation), type = load32(file_set + kFileType);
         if (r != kResultNext || operation > 3 || type > 5) {
             c.r[3] = kErrorParam;
-            return;
+            return false;
         }
         const std::string file = type >= 2 && type <= 5 ? std::string(kContentNames[type - 2]) : guest_string(load32(file_set + kFileName), 13);
         const uint32_t offset = load32(file_set + kFileOffset), size = load32(file_set + kFileSize), room = load32(file_set + kFileBufferSize),
@@ -587,7 +600,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         const bool invalid_buffer = size > room || (size && !guest_span(data, size));
         if (!good_file_name(file) || (operation != 2 && invalid_buffer)) {
             c.r[3] = kErrorParam;
-            return;
+            return false;
         }
         const bool controller_file = name == kGameSave && file == kGameFile;
         uint32_t done = 0;
@@ -599,7 +612,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
                 held = !changes.has(file) && readable(folder / file) == Readable::no;
                 return held ? decltype(changes.read(file, offset, size)){} : changes.read(file, offset, size);
             }();
-            if (held) return cannot_read(file);
+            if (held) return cannot_read(file), false;
             if (!bytes) {
                 // A save cut short (its PARAM.SFO there, a file of it not: a copy that stopped part way, a file moved away)
                 // is an error the game is given, as a write that fails is: it stopped the game at every start, with no way
@@ -607,7 +620,24 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
                 qilin::rt::log("save data %s: %s isn't there to read: the save is incomplete, and the game is told it can't be read "
                                "(moving %s away lets the game make a new one)", name.c_str(), file.c_str(), qilin::utf8_path(folder).c_str());
                 c.r[3] = kErrorAccess;
-                return;
+                return !saving;
+            }
+            if (controller_file && !saving && !offset && foreign_game_save(*bytes)) {
+                qilin::rt::log("save data %s: %s doesn't begin as the game's do: damaged, or still encrypted by the PS3 it was made on", name.c_str(), file.c_str());
+                if (judge) {
+                    c.r[3] = kErrorAccess;
+                    return true;
+                }
+                {
+                    // (Kept apart from the five copies, which the game's next saves push out. Not again if it is the last kept.)
+                    const ScopedBlocking blocking;
+                    const stdfs::path damaged = game().hdd.parent_path() / "save-history" / name / "damaged";
+                    std::string why;
+                    if (read_whole_file(damaged / "1" / qilin::native_path(file)) != *bytes && !keep_save_history(folder, damaged, 3, &why))
+                        qilin::rt::log("save data %s: it can't be kept in save-history (%s)", name.c_str(), why.c_str());
+                }
+                const std::lock_guard lock(g_list_note_lock);
+                g_list_note = "The save " + name + " can't be used: it is damaged, or still encrypted by the PS3 it was made on.\nThe game starts anew. The save is kept in the folder save-history.";
             }
             file_was_read(folder, file);
             done = static_cast<uint32_t>(bytes->size());
@@ -623,7 +653,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             renderer_guest_access(data, size);
             if (!changes.write(file, offset, guest_memory() + data, size, operation == 1)) {
                 c.r[3] = kErrorAccess;
-                return;
+                return false;
             }
             done = size;
             controller_file_changed |= controller_file;
@@ -655,7 +685,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         sfo.entries.push_back({"SUB_TITLE", false, 0, guest_string(description + kParamSubTitle, 128)});
         sfo.entries.push_back({"TITLE", false, 0, guest_string(description + kParamTitle, 128)});
         const std::vector<uint8_t> bytes = sfo.bytes();
-        if (bytes.empty()) { c.r[3] = kErrorParam; return; }
+        if (bytes.empty()) { c.r[3] = kErrorParam; return false; }
         changes.describe(std::string(bytes.begin(), bytes.end()));
         qilin::rt::log("save data %s: described as \"%s\"", name.c_str(), guest_string(description + kParamTitle, 128).c_str());
     }
@@ -664,7 +694,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         stdfs::create_directories(folder, error);
         if (error) {
             c.r[3] = kErrorAccess;
-            return;
+            return false;
         }
         const auto from = std::chrono::steady_clock::now();
         std::string why;
@@ -683,7 +713,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
             qilin::saves::unread_saves().failed(name, why);
             c.r[3] = kErrorAccess;
-            return;
+            return false;
         }
         if (controller_file_changed) {
             const auto bytes = changes.read(std::string(kGameFile));
@@ -693,6 +723,87 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
     }
     c.r[3] = kOk;
+    return false;
+}
+
+void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer, uint32_t status, uint32_t file_function) {
+    load_or_save_in(c, saving, name, savedata_folder() / name, buffer, status, file_function);
+}
+
+// Whether a save's folder holds files without the description that makes a save of them, or one that can't be made out (a
+// copy cut short, a power cut on a disk that lost it): the game would take the save for one that was never made. A
+// description another program holds is neither.
+bool description_lost(const stdfs::path& folder) {
+    std::error_code error;
+    if (!stdfs::is_directory(folder, error)) return false;
+    const Readable there = readable(folder / "PARAM.SFO");
+    if (there == Readable::no) return false;
+    if (there == Readable::yes) {
+        std::optional<qilin::Sfo> sfo;
+        std::string why;
+        return read_description(folder / "PARAM.SFO", sfo, why) && !sfo;
+    }
+    for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (stdfs::is_regular_file(it->symlink_status(kind)) && !SaveChanges::temporary(it->path().filename())) return true;
+    }
+    return false;
+}
+
+// The game's own save, loaded as it starts. One found damaged, by the game itself or for a file of it that is gone, is
+// followed by the copies kept of it (save-history, the newest first) until the game takes one, which is then put in the
+// save's place, the damaged one kept beside the copies. (The game was only told that its save is broken: it began anew,
+// and its first saves pushed the good copies out of the history one after the other.) With no copy it takes, all is as
+// if none had been tried: the damaged save is what the game answers last.
+void load_with_copies(Cpu& c, const std::string& name, uint32_t buffer, uint32_t status, uint32_t file_function) {
+    const stdfs::path folder = savedata_folder() / name, history = game().hdd.parent_path() / "save-history" / name;
+    bool judge = true;
+    const auto load = [&](const stdfs::path& from) {
+        clear_block();
+        return load_or_save_in(c, false, name, from, buffer, status, file_function, judge);
+    };
+    std::vector<stdfs::path> copies;
+    bool lost = false;
+    {
+        const ScopedBlocking blocking;
+        for (int n = 1; n <= SaveChanges::kHistory; ++n) {
+            std::error_code error;
+            stdfs::path copy = history / std::to_string(n);
+            if (stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
+        }
+        lost = !copies.empty() && description_lost(folder);
+    }
+    judge = !copies.empty();
+    if (!lost && !load(folder)) return;
+    for (const stdfs::path& copy : copies) {
+        const std::string number = qilin::utf8_path(copy.filename());
+        {
+            const ScopedBlocking blocking;
+            // (One that can't be opened now, or is damaged too, isn't tried: nothing is said of a copy as of the save.)
+            if (readable(copy / "PARAM.SFO") != Readable::yes || description_lost(copy)) continue;
+        }
+        qilin::rt::log("save data %s: damaged; the game is given copy %s of it (save-history)", name.c_str(), number.c_str());
+        if (load(copy) || c.r[3] != kOk) continue;
+        std::string why;
+        bool put = false;
+        {
+            const ScopedBlocking blocking;
+            const std::lock_guard writing(save_commit_lock());
+            qilin::host::write_posted();
+            const qilin::host::WriteRunning running;
+            put = replace_damaged_save(folder, copy, history / "damaged", &why);
+        }
+        qilin::saves::unread_saves().read(copy), unread_files().erase(copy);
+        qilin::saves::unread_saves().read(folder), unread_files().erase(folder);
+        if (put) qilin::rt::log("save data %s: copy %s is good and takes its place; the damaged one is kept in save-history", name.c_str(), number.c_str());
+        else qilin::rt::log("save data %s: copy %s is good and the game goes on with it, but it couldn't be put in the save's place (%s)", name.c_str(), number.c_str(), why.c_str());
+        c.r[3] = kOk;
+        const std::lock_guard lock(g_list_note_lock);
+        g_list_note = "The save " + name + " was damaged: the game goes on with the copy kept before it.\nThe damaged one is in the folder save-history.";
+        return;
+    }
+    judge = false;
+    if (!copies.empty()) load(folder);
 }
 
 // One automatic load or save: `saving` says which.
@@ -713,6 +824,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
     if (game().hdd.empty()) fatal("the game uses its save (%s), and this run has no hard disk folder", name.c_str());
     const std::unique_lock lock(g_save_gate, std::try_to_lock);
     if (!lock) { c.r[3] = kErrorBusy; return; }
+    if (!saving) return load_with_copies(c, name, buffer, status, file_function);
     clear_block();
     load_or_save(c, saving, name, buffer, status, file_function);
 }

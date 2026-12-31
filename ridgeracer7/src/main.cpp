@@ -40,11 +40,15 @@
 #include <vector>
 
 #include "computer.hpp"
+#include "disturb.hpp"
 #include "gcm.hpp"
 #include "graphics_care.hpp"
 #include "guest_thread.hpp"
+#include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "last_stop.hpp"
+#include "stop_state.hpp"
+#include "test_driver.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -316,6 +320,32 @@ bool change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
     return changed;
 }
 
+// The controller's buttons by name, for the development aids below.
+// (Each with its pressure, as a controller pressing it all the way gives: a DualShock 3 reports one for each of its
+// pressure-sensitive buttons, the game's accelerator among them.)
+struct ButtonName {
+    const char* name;
+    bool second;
+    uint16_t bit;
+    int pressure;
+};
+constexpr ButtonName kButtonNames[] = {
+    {"select", false, 0x01, -1},
+    {"start", false, 0x08, -1},
+    {"up", false, 0x10, 2},
+    {"right", false, 0x20, 0},
+    {"down", false, 0x40, 3},
+    {"left", false, 0x80, 1},
+    {"l2", true, 0x01, 10},
+    {"r2", true, 0x02, 11},
+    {"l1", true, 0x04, 8},
+    {"r1", true, 0x08, 9},
+    {"triangle", true, 0x10, 4},
+    {"circle", true, 0x20, 5},
+    {"cross", true, 0x40, 6},
+    {"square", true, 0x80, 7},
+};
+
 // A development aid: RR7_PRESS=<button>@<flip>[,...] holds a button for six flips from that flip (cross, circle, square,
 // triangle, start, select, up, down, left, right, l1, r1, l2, r2), for runs with nobody at the controller.
 struct Press {
@@ -328,30 +358,6 @@ std::vector<Press> presses_asked() {
     std::vector<Press> out;
     const char* list = std::getenv("RR7_PRESS");
     if (!list) return out;
-    // (Each with its pressure, as a controller pressing it all the way gives: a DualShock 3 reports one for each of its
-    // pressure-sensitive buttons, the game's accelerator among them.)
-    struct Name {
-        const char* name;
-        bool second;
-        uint16_t bit;
-        int pressure;
-    };
-    static constexpr Name kNames[] = {
-        {"select", false, 0x01, -1},
-        {"start", false, 0x08, -1},
-        {"up", false, 0x10, 2},
-        {"right", false, 0x20, 0},
-        {"down", false, 0x40, 3},
-        {"left", false, 0x80, 1},
-        {"l2", true, 0x01, 10},
-        {"r2", true, 0x02, 11},
-        {"l1", true, 0x04, 8},
-        {"r1", true, 0x08, 9},
-        {"triangle", true, 0x10, 4},
-        {"circle", true, 0x20, 5},
-        {"cross", true, 0x40, 6},
-        {"square", true, 0x80, 7},
-    };
     std::string text = list;
     for (size_t at = 0; at < text.size();) {
         const size_t end = std::min(text.find(',', at), text.size());
@@ -359,7 +365,7 @@ std::vector<Press> presses_asked() {
         at = end + 1;
         const size_t mark = item.find('@');
         bool found = false;
-        for (const Name& n : kNames)
+        for (const ButtonName& n : kButtonNames)
             if (mark != std::string::npos && item.substr(0, mark) == n.name) {
                 const std::string_view range = std::string_view(item).substr(mark + 1);
                 const size_t dash = range.find('-');
@@ -376,6 +382,83 @@ std::vector<Press> presses_asked() {
     }
     return out;
 }
+
+// RR7_DRIVER's run (test_driver.hpp): null without the variable. `picture` writes the last flip's.
+class DriverRun {
+public:
+    static std::unique_ptr<DriverRun> asked(std::function<void(uint64_t)> picture) {
+        const char* const file = std::getenv("RR7_DRIVER");
+        return file && *file ? std::unique_ptr<DriverRun>(new DriverRun(qilin::native_path(file), std::move(picture))) : nullptr;
+    }
+    // The buttons its commands hold now, added to `pad`.
+    void step(uint64_t flip, rr7::PadState& pad) {
+        if (const auto now = std::chrono::steady_clock::now(); now >= next_look_) {
+            next_look_ = now + std::chrono::milliseconds(50);
+            if (std::FILE* const f = qilin::open_file(file_, "rb")) {
+                char bytes[4096];
+                if (std::fseek(f, read_, SEEK_SET) == 0)
+                    for (size_t n; (n = std::fread(bytes, 1, sizeof bytes, f)) > 0; read_ += static_cast<long>(n)) driver_.add({bytes, n});
+                std::fclose(f);
+            }
+        }
+        for (const std::string& held : driver_.step(flip))
+            for (const ButtonName& n : kButtonNames)
+                if (held == n.name) {
+                    (n.second ? pad.digital2 : pad.digital1) |= n.bit;
+                    if (n.pressure >= 0) pad.pressure[n.pressure] = 255;
+                }
+    }
+
+private:
+    DriverRun(std::filesystem::path file, std::function<void(uint64_t)> picture)
+        : file_(std::move(file)), driver_({.readable = [](uint32_t at) { return there(at, 4) == 4; },
+                                           .read = [](uint32_t at) { return rr7::load32(at); },
+                                           .write = [](uint32_t at, uint32_t value) { rr7::store32(at, value); },
+                                           .picture = std::move(picture),
+                                           .dump = dump,
+                                           .say = [](const std::string& text) { qilin::rt::log("driver: %s", text.c_str()); },
+                                           .speed = rr7::set_vblank_scale,
+                                           .end = [] { qilin::host::request_quit(); }},
+                                          names()) {}
+    static std::vector<std::string> names() {
+        std::vector<std::string> out;
+        for (const ButtonName& n : kButtonNames) out.emplace_back(n.name);
+        return out;
+    }
+    // How many of the game's `bytes` from `at` can be read (known on Windows only; elsewhere nothing is).
+    static uint32_t there([[maybe_unused]] uint32_t at, [[maybe_unused]] uint32_t bytes) {
+#if defined(_WIN32)
+        MEMORY_BASIC_INFORMATION info{};
+        const uint8_t* const p = rr7::guest_memory() + at;
+        if (!VirtualQuery(p, &info, sizeof info) || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
+        return static_cast<uint32_t>(std::min<uint64_t>(bytes, static_cast<uint64_t>(static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - p)));
+#else
+        return 0;
+#endif
+    }
+    // The game's main memory (all below the RSX's), as a run of pieces: address and size, eight bytes, big-endian, then the bytes.
+    static void dump(const std::string& name) {
+        std::FILE* const f = std::fopen(name.c_str(), "wb");
+        if (!f) return qilin::rt::log("driver: %s can't be written", name.c_str());
+        for (uint32_t at = 0; at < 0xC0000000u;) {
+            const uint32_t n = there(at, 0xC0000000u - at);
+            if (!n) {
+                at += 0x10000;
+                continue;
+            }
+            uint8_t head[8];
+            for (unsigned i = 0; i < 4; ++i) head[i] = static_cast<uint8_t>(at >> (24 - 8 * i)), head[4 + i] = static_cast<uint8_t>(n >> (24 - 8 * i));
+            std::fwrite(head, 1, 8, f), std::fwrite(rr7::guest_memory() + at, 1, n, f);
+            at += n;
+        }
+        const bool written = std::fclose(f) == 0;
+        qilin::rt::log("driver: the game's memory %s %s", written ? "written to" : "couldn't be written to", name.c_str());
+    }
+    std::filesystem::path file_;
+    long read_ = 0;
+    std::chrono::steady_clock::time_point next_look_{};
+    rr7::TestDriver driver_;
+};
 
 // Seconds on a clock that counts the time the computer sleeps (Linux's steady clock doesn't).
 double clock_with_sleep() {
@@ -474,6 +557,7 @@ int main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
     // A fatal stop waits (briefly) for the settings, a save and a capture being written: they were lost half written.
     qilin::rt::set_before_fatal([] { (void)qilin::host::settle_writes(std::chrono::seconds(3)); });
+    qilin::rt::set_after_fatal(rr7::say_where_and_state);
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
@@ -545,6 +629,9 @@ int main(int argc, char** argv) {
         // (Windows has a message box for it, the iPad and Android their own. Told once: the log is turned over each start.)
         if (!ec) last_stop = rr7::stop_in_log(data_folder / "ridgeracer7.old.log");
 #endif
+        // The last log that ended with a stop is kept as ridgeracer7.crash.log, however many starts come after it: started
+        // twice more, what a crash said was gone before anybody asked for it.
+        if (!ec) rr7::keep_stop_log(data_folder / "ridgeracer7.old.log", data_folder / "ridgeracer7.crash.log");
         const bool append = ec && ec != std::errc::no_such_file_or_directory;
         if (append) {
             std::fprintf(stderr, "ridgeracer7: can't rotate %s (%s), appending this session\n",
@@ -556,6 +643,11 @@ int main(int argc, char** argv) {
             qilin::rt::set_log_file(f, qilin::utf8_path(log).c_str());  // open until the process ends
         } else {
             std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
+        }
+        // (What it said, in this run's log too: a report made now holds only this run's.)
+        if (const auto earlier = rr7::stop_report(data_folder / "ridgeracer7.crash.log"); !earlier.empty()) {
+            qilin::rt::log("an earlier run stopped by itself (%s; its log is ridgeracer7.crash.log):", rr7::log_time(data_folder / "ridgeracer7.crash.log").c_str());
+            for (const std::string& line : earlier) qilin::rt::log("  | %s", line.c_str());
         }
     }
     // The host layer's notes (a wait for the GPU that goes on and on) into the log too.
@@ -630,6 +722,11 @@ int main(int argc, char** argv) {
         std::string changed;
         for (const std::string& line : rr7::settings_changed(settings)) changed += (changed.empty() ? "" : ", ") + line;
         qilin::rt::log("settings not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
+        const qilin::KnownBuild* const known = qilin::known_build(elf->sha256());
+        rr7::stop_state::game.set("the disc: " + info.title_id + ", " + (known ? std::string(known->name) : std::string("a program not known")));
+        rr7::stop_state::computer.set("the computer: " + rr7::system_name() + ", " + rr7::processor_name() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads, " +
+                                      std::to_string(SDL_GetSystemRAM()) + " MB");
+        rr7::stop_state::settings.set("settings not at their defaults: " + (changed.empty() ? std::string("none") : changed));
     }
     // The graphics card's memory not enough: the next start asks for less, where it can.
     qilin::host::set_memory_out_handler([]() -> const char* {
@@ -740,6 +837,7 @@ int main(int argc, char** argv) {
         // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
         const host::Gpu& gpu = display.gpu();
         qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
+        rr7::stop_state::graphics.set("graphics: " + gpu.name + ", " + gpu.driver);
         if (gpu.software)  // (said in the log as the device was chosen: vulkan.cpp)
             settings_problems.push_back(gpu.name + " is a software renderer: the processor draws everything, slowly. Install the graphics card's own\n"
                                         "  driver, one with Vulkan 1.3.");
@@ -896,6 +994,7 @@ int main(int argc, char** argv) {
             }
             between_count = 0;
             const uint64_t n = ++flips;
+            rr7::stop_state::flipped();
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
                 g_start.say();
@@ -917,6 +1016,17 @@ int main(int argc, char** argv) {
         rr7::renderer_while_away([] { rr7::hold_while_paused(rr7::HoldPoint::flip); });
     });
     host::recover_lost_devices(true);  // (from here on draw_again, below, makes everything again)
+    // A development aid: RR7_DRIVER=<file> plays the run from the file's commands (test_driver.hpp).
+    const std::unique_ptr<DriverRun> driver = DriverRun::asked([](uint64_t n) {
+        std::vector<uint8_t> pixels;
+        uint32_t width = 0, height = 0;
+        {
+            const std::lock_guard lock(frame_mutex);
+            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, pixels, width, height);
+            else pixels = frame, width = frame_width, height = frame_height;
+        }
+        if (!pixels.empty()) write_bmp_later(n, std::move(pixels), width, height);
+    });
     static rr7::GameInfo game_info = std::move(info);
     g_start.game = std::chrono::steady_clock::now();
     static const qilin::Elf* program = &*elf;
@@ -950,6 +1060,7 @@ int main(int argc, char** argv) {
     // where the renderer's time went.
     const char* seconds = std::getenv("RR7_SECONDS");
     const uint64_t duration = number_asked("RR7_SECONDS", 0);
+    rr7::disturb::check();
     const auto run_started = std::chrono::steady_clock::now();
     // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
     std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
@@ -1375,11 +1486,13 @@ int main(int argc, char** argv) {
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
+            rr7::disturb::report();
             rr7::rsx_report();
             rr7::fs_report();
             qilin::rt::log_write_report();
             rr7::trace::write();
             finish_saves();
+            rr7::stop_state::report([](const char* line) { qilin::rt::log("  %s", line); });
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
@@ -1392,6 +1505,7 @@ int main(int argc, char** argv) {
                     (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
+            if (driver) driver->step(now, pressed);
             // The menu's input does not reach the game.
             static rr7::LetGo let_go;  // (the press that closes the menu isn't the game's)
             if (menu.is_open()) let_go.ask();

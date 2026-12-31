@@ -22,6 +22,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "left_out.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -29,7 +30,7 @@ namespace rr7 {
 
 // The RSX's state: methods that only set something, which is kept until a method that acts reads it.
 // Each entry is a run of methods (4 apart) by the name the graphics chip's public documentation gives
-// the first. A method in none of these runs, and not one of those that act, stops the game.
+// the first. A method in none of these runs, and not one of those that act, is skipped and said in the log.
 struct StateMethods {
     uint16_t first, count;
     const char* name;
@@ -99,6 +100,11 @@ inline constexpr StateMethods kState[] = {
     {0xa180, 8, "NV308A SET_CONTEXT_DMA_NOTIFIES"},  // ... COLOR_KEY, CLIP_RECTANGLE, PATTERN, ROP, BETA1, BETA4, SURFACE
     {0xa2fc, 4, "NV308A SET_OPERATION"},             // ... SET_COLOR_FORMAT, POINT, SIZE_OUT
     {0xa30c, 1, "NV308A SIZE_IN"},
+    // Subchannel 6: the image from memory (NV3089), copied to the 2D surface (image_copy; its last method, 0xc40c, acts).
+    {0xc000, 1, "NV3089 SET_OBJECT"},
+    {0xc180, 7, "NV3089 SET_CONTEXT_DMA_NOTIFIES"},  // ... CONTEXT_DMA_IMAGE, PATTERN, ROP, BETA1, BETA4, CONTEXT_SURFACE
+    {0xc2fc, 9, "NV3089 SET_COLOR_CONVERSION"},      // ... COLOR_FORMAT, OPERATION, CLIP_POINT, CLIP_SIZE, IMAGE_OUT_POINT, IMAGE_OUT_SIZE, DS_DX, DT_DY
+    {0xc400, 3, "NV3089 IMAGE_IN_SIZE"},             // ... IMAGE_IN_FORMAT, IMAGE_IN_OFFSET
 };
 
 // The table as a bit a method, made when the program is compiled: every command word asks.
@@ -129,7 +135,7 @@ static_assert(kStateRun[0x1a00 / 4] == 128 && kStateRun[0x1a04 / 4] == 127 && kS
 static_assert([] {
     for (const StateMethods& m : kState)
         if (!is_state(m.first) || !is_state(m.first + 4u * (m.count - 1u))) return false;
-    for (const uint32_t acting : {0x0050u, 0x0064u, 0x0068u, 0x006cu, 0x0100u, 0x1808u, 0x1814u, 0x1824u, 0x1d70u, 0x1d74u, 0x1d94u, 0x1e9cu, 0x1efcu, 0xa400u, 0x10000u})
+    for (const uint32_t acting : {0x0050u, 0x0064u, 0x0068u, 0x006cu, 0x0100u, 0x1808u, 0x1814u, 0x1824u, 0x1d70u, 0x1d74u, 0x1d94u, 0x1e9cu, 0x1efcu, 0xa400u, 0xc40cu, 0x10000u})
         if (is_state(acting)) return false;
     return true;
 }());
@@ -314,19 +320,26 @@ inline void add_range(RsxState& s, uint32_t first, uint32_t count, bool indexed)
 // every other method.
 template <class Acts>
 void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
-    using qilin::rt::fatal;
+    // (What the chip has no place for goes nowhere: a program's or a constant's word past the end of their memory, a range of
+    // vertices of no primitive. The game went on from each on a console, and ended here.)
     if (method >= 0xa400 && method < 0xa600) {  // NV308A COLOR: an inline transfer's words
         acts.inline_word((method - 0xa400) / 4, argument, at);
         return;
     }
     if (method >= 0x0b80 && method < 0x0c00) {  // SET_TRANSFORM_PROGRAM: a word of a vertex program
-        if (s.program_at >= s.program.size()) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
+        if (s.program_at >= s.program.size()) {
+            note_left_out("a word of a vertex program past the 512 instructions (at offset %08x)", at);
+            return;
+        }
         const bool differs = std::exchange(s.program[s.program_at], argument) != argument;
         s.finish_program_upload(1, differs);
         return;
     }
     if (method >= 0x1f00 && method < 0x1f80) {  // SET_TRANSFORM_CONSTANT: a word of the constants
-        if (s.constant_at >= s.constants.size()) fatal("vertex constants written past the 468 (at offset %08x)", at);
+        if (s.constant_at >= s.constants.size()) {
+            note_left_out("a word of the vertex constants past the 468 (at offset %08x)", at);
+            return;
+        }
         if (std::bit_cast<uint32_t>(s.constants[s.constant_at]) != argument) {
             s.note_constants(s.constant_at, 1);
             s.constants[s.constant_at] = std::bit_cast<float>(argument);
@@ -338,12 +351,12 @@ void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint3
     switch (method) {
     // Vertex programs and their constants: uploaded a word at a time from where the load methods point.
     case 0x1e9c:  // SET_TRANSFORM_PROGRAM_LOAD: the instruction slot the next words go to
-        if (argument >= 512) fatal("a vertex program loaded at slot %u, past the 512 (at offset %08x)", argument, at);
-        s.program_at = argument * 4;
+        if (argument >= 512) note_left_out("a vertex program loaded at slot %u, past the 512 (at offset %08x)", argument, at);
+        s.program_at = std::min<uint32_t>(argument, 512) * 4;
         return;
     case 0x1efc:  // SET_TRANSFORM_CONSTANT_LOAD: the constant the next words go to
-        if (argument >= 468) fatal("vertex constants loaded at %u, past the 468 (at offset %08x)", argument, at);
-        s.constant_at = argument * 4;
+        if (argument >= 468) note_left_out("vertex constants loaded at %u, past the 468 (at offset %08x)", argument, at);
+        s.constant_at = std::min<uint32_t>(argument, 468) * 4;
         return;
     case 0x1808:  // SET_BEGIN_END: a primitive's start (its kind), or 0 for its end, when the ranges since are drawn
         if (argument) {
@@ -356,11 +369,17 @@ void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint3
         }
         return;
     case 0x1824:  // DRAW_INDEX_ARRAY: indices [first, first + count) of the index array, count - 1 in the top byte
-        if (!s.primitive) fatal("DRAW_INDEX_ARRAY outside SET_BEGIN_END (at offset %08x)", at);
+        if (!s.primitive) {
+            note_left_out("DRAW_INDEX_ARRAY outside SET_BEGIN_END (at offset %08x)", at);
+            return;
+        }
         add_range(s, argument & 0xffffffu, (argument >> 24) + 1, true);
         return;
     case 0x1814:  // DRAW_ARRAYS: vertices [first, first + count) of the arrays, count - 1 in the top byte
-        if (!s.primitive) fatal("DRAW_ARRAYS outside SET_BEGIN_END (at offset %08x)", at);
+        if (!s.primitive) {
+            note_left_out("DRAW_ARRAYS outside SET_BEGIN_END (at offset %08x)", at);
+            return;
+        }
         add_range(s, argument & 0xffffffu, (argument >> 24) + 1, false);
         return;
     default:
@@ -379,7 +398,6 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
 // argument), as are words of the vertex programs and their constants; the rest go one at a time.
 template <class Acts>
 void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const uint8_t* args, uint32_t at, Acts& acts) {
-    using qilin::rt::fatal;
     if (acts.trace) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t m = same ? method : method + 4 * i, argument = load_be32(args + 4 * i);
@@ -406,19 +424,19 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             continue;
         }
         if (m >= 0x1f00 && m < 0x1f80) {  // SET_TRANSFORM_CONSTANT: words of the constants
-            const uint32_t n = same ? left : std::min(left, (0x1f80 - m) / 4);
-            if (n > s.constants.size() - s.constant_at) fatal("vertex constants written past the 468 (at offset %08x)", at);
+            const uint32_t given = same ? left : std::min(left, (0x1f80 - m) / 4), n = std::min(given, static_cast<uint32_t>(s.constants.size()) - s.constant_at);
+            if (n < given) note_left_out("%u words of the vertex constants past the 468 (at offset %08x)", given - n, at);
             // (Many of the game's writes of them change none: a matrix sent again for the next piece of the same thing.)
             if (load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n)) s.note_constants(s.constant_at, n), s.constants_version += n;
-            s.constant_at += n, i += n;
+            s.constant_at += n, i += given;
             continue;
         }
         if (m >= 0x0b80 && m < 0x0c00) {  // SET_TRANSFORM_PROGRAM: words of a vertex program
-            const uint32_t n = same ? left : std::min(left, (0x0c00 - m) / 4);
-            if (n > s.program.size() - s.program_at) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
+            const uint32_t given = same ? left : std::min(left, (0x0c00 - m) / 4), n = std::min(given, static_cast<uint32_t>(s.program.size()) - s.program_at);
+            if (n < given) note_left_out("%u words of a vertex program past the 512 instructions (at offset %08x)", given - n, at);
             const bool differs = load_be32s(s.program.data() + s.program_at, args + 4 * i, n);
             s.finish_program_upload(n, differs);
-            i += n;
+            i += given;
             continue;
         }
         if (same && s.primitive && (m == 0x1814 || m == 0x1824)) {
@@ -462,21 +480,34 @@ struct GuestView {
 };
 
 // An address in guest memory from an offset and the RSX's location for it: 0 its own memory, 1 the mapped main memory.
+// (This and surface_location throw LeftOut where there is none.)
 uint32_t guest_address(const GuestView& g, uint32_t location, uint32_t offset, const char* what);
 // A surface's memory, by its context object: SET_CONTEXT_DMA_COLOR_A's 0xFEED0000 is the RSX's memory, 0xFEED0001 the mapped main memory.
 uint32_t surface_location(uint32_t object);
+// A picture copied from memory to memory as the NV3089's state has it: rows of `bytes`, from one address to the other.
+struct ImageCopy {
+    uint32_t from, from_pitch, to, to_pitch, bytes, rows;
+};
+// What the image's last method (0xc40c, the place in the image: x, and y in the high half, in sixteenths) starts. LeftOut for one
+// that scales, converts or runs off memory.
+ImageCopy image_copy(const RsxState& state, const GuestView& g, uint32_t place);
+// The rows of a surface `height` high that begin in the RSX's memory: one that runs off its end has no more. (Written back
+// whole, the rest was written where there is no memory, and the game ended.)
+uint32_t surface_rows(uint32_t location, uint32_t offset, uint32_t pitch, uint32_t height);
 
 // One draw of vertices [first, first + count) (of the index array, when `indexed`), with the state the methods have left,
-// into `d`; false if there is nothing to draw (indices that are all restarts). What the renderer doesn't take stops the game.
+// into `d`; false if there is nothing to draw (indices that are all restarts), or if the draw is left out: it asks for what the
+// renderer doesn't take, or names memory that isn't there, which the log says (left_out.hpp).
 // (`s` keeps the vertex program last made into bytes, for the next draw with the same one. `d` may be the last draw's: what of
 // it has the versions of what the methods' state would give is left as it is.)
 bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
 // The same in its two halves, for the RSX in two threads (rsx_render_thread.hpp): what follows from the methods' state alone,
 // with nothing read of guest memory; then what is read there (the indices, the fragment program), into the same draw,
-// when everything before it in the commands has been done. False from the second if there is nothing to draw.
-void gather_state(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
+// when everything before it in the commands has been done. False from the first if the draw is left out, from the second also
+// if there is nothing to draw.
+bool gather_state(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
 bool read_draw(const GuestView& g, Draw& d);
-// The length of the fragment program at `address`, to the instruction marked as its end, with its inline constants.
+// (Throws LeftOut for one with no end.) The length of the fragment program at `address`, to the instruction marked as its end, with its inline constants.
 uint32_t fragment_program_length(const uint8_t* memory, uint32_t address, uint32_t at);
 
 }  // namespace rr7

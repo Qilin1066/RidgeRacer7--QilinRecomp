@@ -299,6 +299,25 @@ std::string when(stdfs::file_time_type time) {
 }
 }  // namespace
 
+bool replace_damaged_save(const stdfs::path& folder, const stdfs::path& copy, const stdfs::path& damaged, std::string* why) {
+    std::error_code error;
+    auto files = files_of(copy, error);
+    if (error || files.empty()) return refuse(why, "the copy can't be read", error);
+    // (All read before anything is written: a copy that fails half way changes nothing.)
+    std::ranges::stable_partition(files, [](const stdfs::path& file) { return file.filename() != "PARAM.SFO"; });
+    std::vector<std::string> contents;
+    for (const auto& file : files) {
+        auto bytes = read_whole_file(file);
+        if (!bytes) return refuse(why, "can't read " + qilin::utf8_path(file));
+        contents.push_back(std::move(*bytes));
+    }
+    if (!keep_save_history(folder, damaged, 3, why)) return false;
+    for (size_t i = 0; i < files.size(); ++i)
+        if (!qilin::host::cache_file::write(folder / files[i].filename(), contents[i]))
+            return refuse(why, "can't write " + qilin::utf8_path(folder / files[i].filename()));
+    return true;
+}
+
 std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
     std::vector<SaveCopy> found;
     for (const stdfs::path& save : histories_in(histories))

@@ -197,7 +197,15 @@ void cellNetCtlNetStartDialogUnloadAsync(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// socket, bind, sendto, recvfrom, socketclose: the network is down (the system's ENETDOWN, as a library's error: below 0).
+void network_down(Cpu& c) { c.r[3] = 0xffffffff80010232u; }
+
 constexpr NativeImport kImports[] = {
+    {"sys_net", "socket", network_down},
+    {"sys_net", "bind", network_down},
+    {"sys_net", "sendto", network_down},
+    {"sys_net", "recvfrom", network_down},
+    {"sys_net", "socketclose", network_down},
     {"sys_net", "sys_net_initialize_network_ex", sys_net_initialize_network_ex},
     {"sys_net", "sys_net_finalize_network", sys_net_finalize_network},
     {"cellNetCtl", "cellNetCtlInit", cellNetCtlInit},

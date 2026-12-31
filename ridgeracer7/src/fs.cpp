@@ -56,14 +56,18 @@
 #include <unistd.h>
 #endif
 
+#include "disturb.hpp"
 #include "file_time.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
+#include "load_hold.hpp"
 #include "machine.hpp"
 #include "read_ahead.hpp"
 #include "title.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "stop_state.hpp"
 
 namespace rr7 {
 
@@ -92,6 +96,7 @@ struct Handle {
     std::vector<std::string> names;  // as the game is shown them (title.hpp's content_listing), one for each entry
     size_t next = 0;
     stdfs::path path;
+    std::string short_name;  // its name alone (stop_state.hpp's reads)
     bool readable = true, writable = false, read_only = true;
     // A file only read from: read by position, straight from the host (read_direct), its place kept here and nothing
     // of the C stream's used but its open file. A seek costs no call of the host's, and a read isn't split at the stream's
@@ -620,8 +625,12 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
     std::FILE* file = open_host(content.plain, "rb");
     if (!file) {
         const int failed = errno;  // (before anything else can change it)
-        fatal("cellFsOpen(%s): the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
-              path.c_str(), qilin::utf8_path(content.plain).c_str(), std::strerror(failed));
+        note_left_out("%s can't be opened (%s): check that the file can be read, and that no other program has it locked", qilin::utf8_path(content.plain).c_str(),
+                      std::strerror(failed));
+        const FileLock table(g_table, "open", 0);
+        g_handles[fd] = Handle{};
+        c.r[3] = file_error(failed);
+        return;
     }
     {
         const FileLock table(g_table, "open", 0);
@@ -629,6 +638,7 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         h = Handle{};
         h.file = file;
         h.path = content.plain;
+        h.short_name = qilin::utf8_path(h.path.filename());
         h.direct = true;
     }
     store32(out, fd);
@@ -646,10 +656,13 @@ void cellFsOpen(Cpu& c) {
     const uint64_t argument_size = c.r[7];
     if (flags & ~kKnownFlags) { c.r[3] = kEinval; return; }
     if (argument_size || argument) {
-        if (argument_size != kContentArgumentSize || !argument || load64(argument) != kContentArgument)
-            fatal("cellFsOpen(%s): an argument of %llu bytes at %08x, which this runtime doesn't know (only an EDAT's, 8 bytes holding 2)",
-                  path.c_str(), static_cast<unsigned long long>(argument_size), argument);
-        if (flags != 0) fatal("cellFsOpen(%s): an EDAT opened with flags %#o (only reading is known)", path.c_str(), flags);
+        // (An EDAT's is all that is known, 8 bytes holding 2, and only for reading: any other is refused, as a wrong one is.)
+        if (argument_size != kContentArgumentSize || !argument || !fits(argument, 8) || load64(argument) != kContentArgument || flags != 0) {
+            note_left_out("cellFsOpen(%s, flags %#o) with an argument of %llu bytes at %08x, which this runtime doesn't know", path.c_str(), flags,
+                          static_cast<unsigned long long>(argument_size), argument);
+            c.r[3] = kEinval;
+            return;
+        }
         open_content(c, path, out);
         return;
     }
@@ -669,6 +682,7 @@ void cellFsOpen(Cpu& c) {
         return;
     }
     const ScopedBlocking blocking;
+    disturb::at(disturb::Place::open);
     // A file only read from is opened at once, and what else the name may be is looked at after: nearly every open the game
     // makes, and the look before each cost as much as the open.
     const bool only_reads = !writing && !(flags & (kCreate | kExclusive)) && !where.requires_directory;
@@ -732,6 +746,7 @@ void cellFsOpen(Cpu& c) {
     h.writable = writing;
     h.read_only = where.read_only;
     h.direct = !writing;
+    h.short_name = qilin::utf8_path(h.path.filename());
     h.archive = where.read_only && path.ends_with("/RR7.DAT");
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s -> %u", path.c_str(), fd);
@@ -765,6 +780,8 @@ void cellFsRead(Cpu& c) {
     const uint64_t bytes = c.r[5];
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host reads: before the lock, so taken back after it)
+    const disturb::After disturbed(disturb::Place::read);
+    const load_hold::Hold held(bytes);
     // Keep the handle alive through the read, as write and seek do (the descriptor's own lock: a close waits for it).
     TimedMutex* const own = file_lock(c.r[3]);
     if (!own) { c.r[3] = kEbadf; return; }
@@ -800,6 +817,7 @@ void cellFsRead(Cpu& c) {
         const int64_t direct = h->direct ? read_direct(*h, staging, wanted) : 0;
         const int direct_error = direct < 0 ? errno : 0;
         const size_t read = h->direct ? static_cast<size_t>(std::max<int64_t>(direct, 0)) : std::fread(staging, 1, wanted, file);
+        if (h->read_only) disturb::disk_read(disk_from, read, got || follows);
         const auto disk_to = std::chrono::steady_clock::now();
         g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
         if (direct_error || (!h->direct && std::ferror(file))) {
@@ -818,6 +836,7 @@ void cellFsRead(Cpu& c) {
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
     if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
+    if (got && h->direct) stop_state::reads.add(h->short_name, static_cast<uint64_t>(from), got);
     if (h->direct && got && got == bytes) {
         h->last_end = h->at;
         read_on(*h, 0, h->at, bytes, follows);
@@ -1128,6 +1147,8 @@ void prepare_read_ahead(std::span<const PackOrder::Memory> program, std::vector<
     read_ahead().want(ReadAhead::File::again(archive), soon, small ? 12 << 20 : 128 << 20, true);
 }
 
+// (Content that can't be read, still encrypted or locked by another program, is to the game what content without a licence is
+// on a console: not available. It goes on without it, and the log says why. It ended the game.)
 ContentFile find_content(const std::string& path) {
     const ScopedBlocking blocking;  // (np.cpp's callers too: the core token isn't held while the host looks)
     const Resolved where = resolve(path);
@@ -1140,9 +1161,11 @@ ContentFile find_content(const std::string& path) {
         if (std::FILE* file = open_host(decrypted, "rb")) {
             const size_t got = std::fread(head, 1, sizeof head, file);
             std::fclose(file);
-            if (got == sizeof head && qilin::is_encrypted_edat(head))
-                fatal("%s is still encrypted: RPCS3 didn't decrypt it (its licence, the .rap, may be missing). %s", qilin::utf8_path(decrypted).c_str(),
-                      qilin::how_to_decrypt_content(where.host).c_str());
+            if (got == sizeof head && qilin::is_encrypted_edat(head)) {
+                note_left_out("%s is still encrypted: RPCS3 didn't decrypt it (its licence, the .rap, may be missing). %s", qilin::utf8_path(decrypted).c_str(),
+                              qilin::how_to_decrypt_content(where.host).c_str());
+                return {{}, kEacces};
+            }
         }
         return {decrypted, 0};
     }
@@ -1153,12 +1176,16 @@ ContentFile find_content(const std::string& path) {
     std::FILE* file = open_host(where.host, "rb");
     if (!file) {
         const int failed = errno;  // (before anything else can change it)
-        fatal("the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
-              qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        note_left_out("%s can't be opened (%s): check that the file can be read, and that no other program has it locked",
+                      qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        return {{}, file_error(failed)};
     }
     const size_t got = std::fread(head, 1, sizeof head, file);
     std::fclose(file);
-    if (got == sizeof head && qilin::is_encrypted_edat(head)) fatal("%s", qilin::how_to_decrypt_content(where.host).c_str());
+    if (got == sizeof head && qilin::is_encrypted_edat(head)) {
+        note_left_out("%s", qilin::how_to_decrypt_content(where.host).c_str());
+        return {{}, kEacces};
+    }
     return {where.host, 0};
 }
 

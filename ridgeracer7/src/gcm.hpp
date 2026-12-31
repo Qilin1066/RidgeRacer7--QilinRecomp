@@ -23,6 +23,10 @@ const RsxSetup& rsx_setup();
 // The address of an offset in the memory the RSX reads commands and data
 // from (the game's mapped memory); 0 if nothing is mapped there.
 uint32_t rsx_io_address(uint32_t offset);
+// Whether `bytes` from guest address `address` on are all in the RSX's memory or all in its mapping of the game's; and whether
+// a draw can read them: also where they run past the mapping into other memory the game was given.
+bool rsx_has(uint32_t address, uint64_t bytes);
+bool rsx_can_read(uint32_t address, uint64_t bytes);
 
 // Starts the RSX (rsx.cpp): from now on commands between get and put are run.
 void start_rsx();
@@ -96,5 +100,10 @@ void rsx_report();
 // The RSX has moved `get` by a jump, call or return, or run out of commands: the command buffer's callback, if it waits
 // for the RSX to leave a piece of the buffer, looks again.
 void rsx_get_moved();
+
+// A test run's vertical blanks (RR7_VBLANK_SCALE) come `times` as often from now on, or for a negative one
+// so many times as seldom (a load then ends within fewer frames, as on a quicker computer); false outside a timed run. One thread's.
+inline constexpr int kBlankScaleMost = 8;
+bool set_vblank_scale(int times);
 
 }  // namespace rr7

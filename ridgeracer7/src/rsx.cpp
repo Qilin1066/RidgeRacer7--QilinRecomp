@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -33,10 +34,13 @@
 #include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
+#include "disturb.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
+#include "load_hold.hpp"
 #include "machine.hpp"
 #include "qilin/host/frame_times.hpp"
+#include "left_out.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
 #include "trace.hpp"
@@ -75,13 +79,17 @@ std::chrono::steady_clock::time_point g_survey_ends;
     fatal("the survey of RSX methods is over: %zu not provided", g_surveyed.size());
 }
 
-// The address of the label at this offset among the labels. (The game may point the RSX's semaphore
-// object elsewhere, SET_CONTEXT_DMA_SEMAPHORE; anything but the labels stops the game.)
+// The address of the label at this offset among the labels, 0 past them: nothing is written or waited for there. (The game may
+// point the RSX's semaphore object elsewhere, SET_CONTEXT_DMA_SEMAPHORE. Its library's objects are all the labels' here; any
+// other is taken for them too, and said: the game would wait for ever for one not written.)
 uint32_t label_address(uint32_t offset, uint32_t at) {
     constexpr uint32_t kLabelsObject = 0x66616661u, kLabelsSize = 256 * 16;
     if (const uint32_t object = r.s[0x01a4]; object != 0 && object != kLabelsObject)
-        fatal("the RSX is to write a label through object %08x, which isn't the labels (at offset %08x)", object, at);
-    if (offset > kLabelsSize - 4 || (offset & 3)) fatal("the RSX is to write a label at offset %#x, outside the labels (at offset %08x)", offset, at);
+        note_left_out("the RSX's semaphore object %08x, taken for the labels' (at offset %08x)", object, at);
+    if (offset > kLabelsSize - 4 || (offset & 3)) {
+        note_left_out("a label at offset %#x, outside the labels (at offset %08x)", offset, at);
+        return 0;
+    }
     return rsx_setup().labels + offset;
 }
 
@@ -314,7 +322,7 @@ void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
     Draw& d = g_render.on ? g_render.next_draw() : one;
     GuestView view = guest();
     if (g_render.on) {
-        gather_state(r.s, view, first, count, indexed, at, d);  // (what it reads of guest memory: the render thread, in turn)
+        if (!gather_state(r.s, view, first, count, indexed, at, d)) return;  // (what it reads of guest memory: the render thread, in turn)
     } else {
         if (!draw_logged()) view.kept_indices = renderer_kept_indices, view.fragment_in_place = true;
         if (!gather_draw(r.s, view, first, count, indexed, at, d)) return;
@@ -389,31 +397,46 @@ void clear_in_memory(uint32_t mask, uint32_t x0, uint32_t y0, uint32_t right, ui
 // stencil 2, red 0x10, green 0x20, blue 0x40, alpha 0x80. *The clear rectangle is taken in the surface's own coordinates, from its top-left corner, and
 // the colour write mask is not applied to a clear: stated choices, to be compared with the console. Whether the scissor limits
 // a clear isn't known here: the game's clears seen so far are under a scissor covering their surface.*
-void clear(uint32_t mask, uint32_t at) {
+void clear_surface(uint32_t mask, uint32_t at) {
     if (draw_logged())
         qilin::rt::log("(draw) clear %#x of surface offset %08x %ux%u, colour %08x, depth-stencil %08x at offset %08x | scissor %u,%u %ux%u", mask, state(0x0210),
                        state(0x0200) >> 16, state(0x0204) >> 16, state(0x1d90), state(0x1d8c), state(0x0214), state(0x08c0) & 0xffff, state(0x08c4) & 0xffff,
                        state(0x08c0) >> 16, state(0x08c4) >> 16);
-    if (mask & ~0xf3u) fatal("CLEAR_SURFACE with bits %#x, which this runtime doesn't know (at offset %08x)", mask, at);
+    if (mask & ~0xf3u) note_left_out("CLEAR_SURFACE's bits %#x, which this runtime doesn't know (at offset %08x)", mask & ~0xf3u, at);
+    mask &= 0xf3u;
     const uint32_t format = state(0x0208);
-    if (((format >> 8) & 0xf) != 1) fatal("a clear of a surface of type %u (not linear) (at offset %08x)", (format >> 8) & 0xf, at);
+    if (((format >> 8) & 0xf) != 1) leave_out("a clear of a surface of type %u (not linear) (at offset %08x)", (format >> 8) & 0xf, at);
     const uint32_t x0 = state(0x1d98) & 0xffff, x1 = x0 + (state(0x1d98) >> 16), y0 = state(0x1d9c) & 0xffff, y1 = y0 + (state(0x1d9c) >> 16);
     const uint32_t width = state(0x0200) >> 16, height = state(0x0204) >> 16;
     const uint32_t right = std::min(x1, width), bottom = std::min(y1, height);
-    if ((mask & 0xf0) && state(0x0220) != 1) fatal("a clear of colour targets %#x (only surface A is taken yet) (at offset %08x)", state(0x0220), at);
-    if ((mask & 0xf0) && (format & 0x1f) != 8) fatal("a clear of a colour surface of format %u, which this runtime doesn't clear yet (at offset %08x)", format & 0x1f, at);
-    if ((mask & 3) && ((format >> 5) & 7) != 2) fatal("a clear of a depth surface of format %u, which this runtime doesn't clear yet (at offset %08x)", (format >> 5) & 7, at);
+    // (One of the two that can't be cleared leaves the other to be.)
+    if ((mask & 0xf0) && !(state(0x0220) & 1)) {
+        note_left_out("the colour of a clear of colour targets %#x (only surface A is taken yet) (at offset %08x)", state(0x0220), at);
+        mask &= 3u;
+    }
+    if ((mask & 0xf0) && (format & 0x1f) != 8) {
+        note_left_out("the colour of a clear of a surface of format %u, which this runtime doesn't clear yet (at offset %08x)", format & 0x1f, at);
+        mask &= 3u;
+    }
+    if ((mask & 3) && ((format >> 5) & 7) != 2) {
+        note_left_out("the depth of a clear of a depth surface of format %u, which this runtime doesn't clear yet (at offset %08x)", (format >> 5) & 7, at);
+        mask &= 0xf0u;
+    }
+    if (!mask) return;
+    const auto rows = [&](uint32_t object, uint32_t offset, uint32_t pitch) { return surface_rows(surface_location(object), offset, pitch, height); };
     // All four colour channels or none: the renderer's.
     if ((mask & 0xf0) == 0xf0 || (mask & 0xf0) == 0) {
         Clear c;
         c.x0 = std::min(x0, width), c.y0 = std::min(y0, height), c.x1 = right, c.y1 = bottom;
         if (mask & 0xf0) {
             c.color = true, c.color_value = state(0x1d90);
-            c.color_surface = {guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface"), state(0x020c), format & 0x1f, width, height};
+            c.color_surface = {guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface"), state(0x020c), format & 0x1f, width,
+                               rows(state(0x0194), state(0x0210), state(0x020c))};
         }
         if (mask & 3) {
             c.depth = (mask & 1) != 0, c.stencil = (mask & 2) != 0, c.depth_value = state(0x1d8c);
-            c.depth_surface = {guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface"), state(0x022c), 2, width, height};
+            c.depth_surface = {guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface"), state(0x022c), 2, width,
+                               rows(state(0x0198), state(0x0214), state(0x022c))};
         }
         if (g_render.on) g_render.push_clear(c);
         else renderer_clear(c);
@@ -423,10 +446,10 @@ void clear(uint32_t mask, uint32_t at) {
     const uint32_t color_address = mask & 0xf0 ? guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface") : 0, color_pitch = state(0x020c);
     const uint32_t color_value = state(0x1d90), depth_value = state(0x1d8c), depth_pitch = state(0x022c);
     const uint32_t depth_address = mask & 3 ? guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface") : 0;
-    // (The rows written past the guest's 4 GiB wrapped round to its start, over whatever the game keeps there.)
+    // (Rows past the end of the memory they begin in went where there is none, or over the start of the game's.)
     for (const auto& [address, pitch, used] : {std::tuple{color_address, color_pitch, (mask & 0xf0) != 0}, std::tuple{depth_address, depth_pitch, (mask & 3) != 0}})
-        if (used && bottom > y0 && right > x0 && uint64_t{address} + uint64_t{bottom - 1} * pitch + uint64_t{right} * 4 > (uint64_t{1} << 32))
-            fatal("a clear of %ux%u pixels at %08x (pitch %u), which runs off the end of memory (at offset %08x)", right, bottom, address, pitch, at);
+        if (used && bottom > y0 && right > x0 && !rsx_has(address, uint64_t{bottom - 1} * pitch + uint64_t{right} * 4))
+            leave_out("a clear of %ux%u pixels at %08x (pitch %u), which runs off the end of memory (at offset %08x)", right, bottom, address, pitch, at);
     if (g_render.on) {
         // (Rare enough to wait for: the renderer's batch flushed in its turn, nothing left for the render thread to do while
         // this one writes, and what it writes seen by the render thread with the next item.)
@@ -436,6 +459,13 @@ void clear(uint32_t mask, uint32_t at) {
         renderer_flush("a clear");
     }
     clear_in_memory(mask, x0, y0, right, bottom, color_address, color_pitch, color_value, depth_address, depth_pitch, depth_value);
+}
+
+void clear(uint32_t mask, uint32_t at) {
+    try {
+        clear_surface(mask, at);
+    } catch (const LeftOut&) {
+    }
 }
 
 void clear_in_memory(uint32_t mask, uint32_t x0, uint32_t y0, uint32_t right, uint32_t bottom, uint32_t color_address, uint32_t color_pitch, uint32_t color_value,
@@ -481,6 +511,7 @@ void show(const DisplayBuffer& b, bool at_blank) {
     }
     timed(g_times.flip_ns, trace::kRsxFlip, [&] {
         ++g_flips;
+        load_hold::flipped();
         profile_flip(g_flips);
         profile_hitch_flip(g_flips);
         renderer_flush("a flip");
@@ -542,9 +573,13 @@ void flip(uint32_t id, bool at_blank, uint32_t at) {
     if (draw_log().enabled && !g_busy_frame && g_frame_draws > 300 && g_frame_main_memory) g_busy_frame = g_flips + 1;  // (the frame after this flip)
     g_frame_draws = 0, g_frame_main_memory = false;
     const DisplayBuffer b = display_buffer(id);
-    if (!b.set) fatal("the RSX is to show display buffer %u, which the game never set (at offset %08x)", id, at);
+    if (!b.set) {  // (what was shown stays)
+        note_left_out("a flip to display buffer %u, which the game never set (at offset %08x)", id, at);
+        g_flip_item = 0;
+        return;
+    }
     const VideoMode mode = video_mode();
-    if (!mode.configured || mode.format != 0) fatal("a flip with the video output in format %u, which this runtime doesn't show yet", mode.format);
+    if (!mode.configured || mode.format != 0) note_left_out("the video output's format %u: the picture is shown as X8R8G8B8", mode.format);
     if (!g_render.on) {
         show(b, at_blank);
         return;
@@ -562,21 +597,27 @@ void flip(uint32_t id, bool at_blank, uint32_t at) {
 // (Y32, A8R8G8B8) are taken: one word a pixel.
 void inline_word(uint32_t index, uint32_t word, uint32_t at) {
     const uint32_t format = state(0x6300);
-    if (format != 0xb && format != 0xa) fatal("an inline transfer to a surface of format %u, which this runtime doesn't take yet (at offset %08x)", format, at);
+    if (format != 0xb && format != 0xa) return void(note_left_out("an inline transfer to a surface of format %u, which this runtime doesn't take yet", format));
     const uint32_t point = state(0xa304), in_size = state(0xa30c), out_size = state(0xa308);
-    if (in_size != out_size) fatal("an inline transfer that scales (%08x to %08x) (at offset %08x)", in_size, out_size, at);
+    if (in_size != out_size) return void(note_left_out("an inline transfer that scales (%08x to %08x)", in_size, out_size));
     const uint32_t width = in_size & 0xffff, height = in_size >> 16;
     // The words come padded to an even count (PSL1GHT's padSizeInWords): the padding is no pixel.
     if (width && index >= width * height && index < ((width * height + 1) & ~1u)) return;
-    if (!width || index >= width * height) fatal("an inline transfer's word %u, past its %u by %u (at offset %08x)", index, width, height, at);
+    if (!width || index >= width * height) return void(note_left_out("an inline transfer's words past its %u by %u (at offset %08x)", width, height, at));
     const uint32_t x = (point & 0xffff) + index % width, y = (point >> 16) + index / width;
-    const uint32_t dest = guest_address(surface_location(state(0x6188)), state(0x630c), "an inline transfer's surface"), pitch = state(0x6304) >> 16;
+    uint32_t dest;
+    try {
+        dest = guest_address(surface_location(state(0x6188)), state(0x630c), "an inline transfer's surface");
+    } catch (const LeftOut&) {
+        return;
+    }
+    const uint32_t pitch = state(0x6304) >> 16;
     const uint64_t start = uint64_t{dest} + uint64_t{point >> 16} * pitch + uint64_t{point & 0xffff} * 4;
     const uint64_t bytes = uint64_t{height - 1} * pitch + uint64_t{width} * 4;
-    // (Each word's address wrapped round past the 4 GiB, written over the start of the game's memory.)
-    if (index == 0 && start + bytes > (uint64_t{1} << 32))
-        fatal("an inline transfer of %ux%u pixels at %08llx (pitch %u), which runs off the end of memory (at offset %08x)", width, height,
-              static_cast<unsigned long long>(start), pitch, at);
+    // (Every word of it, not its first alone: written past the memory the RSX has, they went where there is none, or over
+    // the start of the game's memory.)
+    if (start > UINT32_MAX || !rsx_has(static_cast<uint32_t>(start), bytes))
+        return void(note_left_out("an inline transfer of %ux%u pixels at %08llx (pitch %u), which runs off the end of memory", width, height, static_cast<unsigned long long>(start), pitch));
     if (g_render.on) {
         // (Written by the render thread in its turn: after the draws before have read what is there, and before those after.)
         g_render.inline_word(static_cast<uint32_t>(start), static_cast<uint32_t>(bytes), pitch, width, index, word);
@@ -584,6 +625,27 @@ void inline_word(uint32_t index, uint32_t word, uint32_t at) {
     }
     if (index == 0) renderer_guest_written(static_cast<uint32_t>(start), bytes, "an inline transfer");
     store32(dest + y * pitch + x * 4, word);
+}
+
+// A picture copied from one place in memory to another (the game's cellGcmSetTransferImage: what is on the screen, into a texture).
+// Rare: done in guest memory, after what is drawn is there.
+void copy_rows(const ImageCopy& c) {
+    renderer_flush("an image copied");
+    renderer_guest_written(c.to, uint64_t{c.rows - 1} * c.to_pitch + c.bytes, "an image copied");
+    renderer_guest_access(c.from, uint64_t{c.rows - 1} * c.from_pitch + c.bytes);
+    renderer_guest_access(c.to, uint64_t{c.rows - 1} * c.to_pitch + c.bytes);
+    for (uint32_t y = 0; y < c.rows; ++y)
+        std::memmove(guest_memory() + c.to + y * c.to_pitch, guest_memory() + c.from + y * c.from_pitch, c.bytes);
+}
+void copy_image(uint32_t place) {
+    try {
+        const ImageCopy c = image_copy(r.s, guest(), place);
+        if (!c.bytes || !c.rows) return;
+        if (!g_render.on) return copy_rows(c);
+        g_render.push_call([](RsxRenderThread&, const RsxRenderThread::Args& a, uint64_t) { copy_rows({a[0], a[1], a[2], a[3], a[4], a[5]}); },
+                           {c.from, c.from_pitch, c.to, c.to_pitch, c.bytes, c.rows});
+    } catch (const LeftOut&) {
+    }
 }
 
 // The RSX's last jumps, calls and returns (from, to), for the report of a stop.
@@ -641,8 +703,10 @@ void tell_game(uint32_t address, uint32_t value) {
 enum class Report : uint32_t { reference, release, back_end, texture_read };
 constexpr std::array<const char*, 4> kReports{"a reference", "a semaphore release", "a back-end semaphore", "a texture-read semaphore"};
 void report(Report what, uint32_t address, uint32_t value) {
+    if (!address) return;  // (label_address: outside the labels)
     const bool label = what != Report::reference;
     if (!g_render.on) {
+        disturb::at(disturb::Place::rsx);
         renderer_flush(kReports[static_cast<size_t>(what)]);
         show_get();
         rsx_reported();  // (before the word: the game may act on it at once)
@@ -652,6 +716,7 @@ void report(Report what, uint32_t address, uint32_t value) {
     }
     g_render.push_report(
         [](RsxRenderThread& thread, const RsxRenderThread::Args& a, uint64_t seq) {
+            disturb::at(disturb::Place::rsx);
             renderer_flush(kReports[a[0]]);
             // (Read on past it: no report outstanding, as the Hold has it. Else the commands' thread is asleep at a hold until
             // this is done, and the report is outstanding until it begins that.)
@@ -743,6 +808,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         report(Report::release, label_address(r.label, at), argument);
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
+        if (!label_address(r.label, at)) return;
         flush_before_hold();
         if (g_render.on) g_render.wait_reports();  // (the word may be one of them, and not yet written: rsx_render_thread.hpp)
         timed(g_times.wait_label_ns, trace::kRsxLabel, [&] {
@@ -778,9 +844,12 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
     case 0x1710:  // INVALIDATE_VERTEX_CACHE_FILE
     case 0x1714:  // INVALIDATE_VERTEX_FILE: the RSX's caches of vertices; this one reads guest memory at each draw
         return;
+    case 0xc40c:  // NV3089 IMAGE_IN: the copy its state describes
+        copy_image(argument);
+        return;
     case 0x1fd8:  // the texture cache's control (PSL1GHT's TEX_CACHE_CTL): 1 invalidates the fragment programs' textures, 2 the
                   // vertex programs'. Here textures are checked against guest memory once a batch (renderer.cpp: why that is enough).
-        if (argument != 1 && argument != 2) qilin::rt::fatal("the RSX's texture cache is given %08x", argument);
+        if (argument != 1 && argument != 2) note_left_out("the RSX's texture cache is given %08x", argument);
         return;
     default:
         if (g_survey) {
@@ -789,10 +858,15 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
             if (method == kMethodFlip || std::chrono::steady_clock::now() > g_survey_ends) end_survey();
             return;
         }
-        const uint32_t target = g_transfer_count ? g_transfers[(g_transfer_count - 1) % g_transfers.size()].second : 0;
-        fatal("the RSX is given method %04x (argument %08x, at offset %08x), which this runtime doesn't provide yet; its last jumps, newest first: %s; "
-              "now at the newest jump's target: %s; before the header: %s",
-              method, argument, at, recent_transfers().c_str(), words_at(target, 8).c_str(), words_at(at >= 32 ? at - 32 : 0, 8).c_str());
+        // (The chip skips a method it doesn't have. Commands read from the wrong place, which such a method may be the first
+        // sign of, soon come to a word that is no command: serve.)
+        static std::set<uint32_t> said;  // (only this thread reads commands)
+        if (said.size() < 100 && said.insert(method).second) {
+            const uint32_t target = g_transfer_count ? g_transfers[(g_transfer_count - 1) % g_transfers.size()].second : 0;
+            qilin::rt::log("left out: the RSX's method %04x (argument %08x, at offset %08x), which this runtime doesn't provide yet; its last jumps, newest first: %s; "
+                           "now at the newest jump's target: %s; before the header: %s",
+                           method, argument, at, recent_transfers().c_str(), words_at(target, 8).c_str(), words_at(at >= 32 ? at - 32 : 0, 8).c_str());
+        }
     }
 }
 
@@ -808,6 +882,10 @@ struct Acts {
 
 // The commands' thread in RR7_TRACE's record, when the render thread is the RSX's there.
 constexpr uint32_t kCommandsThread = 0xFFFF0002u;
+
+// (A macro, as a format's beginning. Going on is no use: what else the commands said is lost, and with it the labels the game
+// waits for.)
+#define RR7_LOST "The game's list of what to draw was damaged, and it can't go on. Your saves are safe: start the game again, and send its log. (The RSX: "
 
 void serve() {
     profile_host_thread("RSX");
@@ -906,7 +984,7 @@ void serve() {
         idle = 0;
         const uint32_t address = setup.io_address + r.get;
         if (r.get > io_bytes - 4 || !address)
-            fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
+            fatal(RR7_LOST "get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load_be32(memory + address);
         if (!may_hold(header, r.get)) {
             rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
@@ -930,6 +1008,16 @@ void serve() {
             }
             if (now != 0) continue;
         }
+        // What the RSX can't go on from: a word that is no command, a call or return out of place, arguments past the mapping. The
+        // game may be writing there this moment, as with a zero word: it is given the same while to become something else.
+        const auto becomes_another = [&] {
+            before_wait();
+            const auto from = std::chrono::steady_clock::now();
+            const uint32_t now = rsx_wait_word(address, header, false, from, from + std::chrono::milliseconds(250));
+            qilin::rt::log("(rsx) %08x at offset %08x (put %08x), which the RSX can't go on from: %08x after %lld us", header, r.get, put, now,
+                           static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count()));
+            return now != header;
+        };
         bool transferred = true;  // a jump, call or return: cleared for a command
         uint32_t next;
         if ((header & 0xe0000003u) == 0x20000000u) {  // a jump, as first made
@@ -948,20 +1036,23 @@ void serve() {
             next = header & 0xfffffffcu;
             note_transfer(r.get, next);
         } else if ((header & 3) == 2) {  // a call
-            if (r.in_call) fatal("the RSX is given a call inside a call, at offset %08x", r.get);
+            if (r.in_call && becomes_another()) continue;
+            if (r.in_call) fatal(RR7_LOST "a call inside a call, at offset %08x", r.get);
             r.in_call = true;
             r.return_to = r.get + 4;
             next = header & 0xfffffffcu;
             note_transfer(r.get, next);
         } else if (header == 0x00020000u) {  // a return
-            if (!r.in_call) fatal("the RSX is given a return with no call, at offset %08x", r.get);
+            if (!r.in_call && becomes_another()) continue;
+            if (!r.in_call) fatal(RR7_LOST "a return with no call, at offset %08x", r.get);
             r.in_call = false;
             next = r.return_to;
             note_transfer(r.get, next);
         } else {
             if (header & 0xa0030003u) {
+                if (becomes_another()) continue;
                 const uint32_t target = g_transfer_count ? g_transfers[(g_transfer_count - 1) % g_transfers.size()].second : 0;
-                fatal("the RSX is given a command it can't read: %08x at offset %08x (put %08x); its last jumps, newest first: %s; now at the newest jump's target: %s; "
+                fatal(RR7_LOST "a command that can't be read: %08x at offset %08x (put %08x); its last jumps, newest first: %s; now at the newest jump's target: %s; "
                       "before the header: %s",
                       header, r.get, put, recent_transfers().c_str(), words_at(target, 8).c_str(), words_at(r.get >= 32 ? r.get - 32 : 0, 8).c_str());
             }
@@ -969,8 +1060,10 @@ void serve() {
             const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
             const bool same = (header & 0x40000000u) != 0;  // every argument to the one method
             // (Its arguments inside the mapping, as its header is: a command at the mapping's end was read on past it.)
-            if (count >= (io_bytes - r.get) / 4)
-                fatal("the RSX is given a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
+            const bool past = count >= (io_bytes - r.get) / 4;
+            if (past && becomes_another()) continue;
+            if (past)
+                fatal(RR7_LOST "a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
             run_command(r.s, method, count, same, memory + address + 4, r.get, acts);
             next = r.get + 4 + 4 * count;
             ++r.commands;

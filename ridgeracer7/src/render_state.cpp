@@ -437,6 +437,35 @@ std::optional<uint32_t> logic_op(uint32_t gl) {
     return gl - 0x1500;
 }
 
+std::optional<std::string> refused_state(const Draw& d, BlendTaken& taken) {
+    const auto refuse = [](const char* what, uint32_t value) {
+        char text[96];
+        std::snprintf(text, sizeof text, "%s %#x", what, value);
+        return std::optional<std::string>(text);
+    };
+    // (renderer.cpp's surface_format, renderer_pipelines.cpp's blend_factor, blend_equation_op and stencil_op take these.)
+    if (d.color.format != 8 && d.color.format != 13) return refuse("a colour surface of format", d.color.format);
+    if (d.blend && d.color.format != 13 && !(taken.any && taken.source == d.blend_src && taken.destination == d.blend_dst && taken.equation == d.blend_equation)) {
+        const auto factor = [](uint32_t f) { return f <= 1 || (f >= 0x300 && f <= 0x308) || (f >= 0x8001 && f <= 0x8004); };
+        const auto equation = [](uint32_t e) { return (e >= 0x8006 && e <= 0x8008) || e == 0x800a || e == 0x800b || (e >= 0xf005 && e <= 0xf007); };
+        for (const uint32_t f : {d.blend_src & 0xffff, d.blend_src >> 16, d.blend_dst & 0xffff, d.blend_dst >> 16})
+            if (!factor(f)) return refuse("blend factor", f);
+        for (const uint32_t e : {d.blend_equation & 0xffff, d.blend_equation >> 16})
+            if (!equation(e)) return refuse("blend equation", e);
+        taken = {true, d.blend_src, d.blend_dst, d.blend_equation};
+    }
+    if (d.logic && !logic_op(d.logic_op)) return refuse("logic operation", d.logic_op);
+    if (d.cull && (d.cull_face != 0x404 && d.cull_face != 0x405 && d.cull_face != 0x408)) return refuse("the culling of face", d.cull_face);
+    if (d.cull && d.front_face != 0x900 && d.front_face != 0x901) return refuse("a front face of", d.front_face);
+    if (d.stencil_test) {
+        const auto operation = [](uint32_t op) { return op == 0 || (op >= 0x1e00 && op <= 0x1e03) || op == 0x150a || op == 0x8507 || op == 0x8508; };
+        for (const Draw::Stencil* side : {&d.stencil_front, &d.stencil_back})
+            for (const uint32_t op : {side->fail, side->zfail, side->zpass})
+                if (!operation(op)) return refuse("stencil operation", op);
+    }
+    return std::nullopt;
+}
+
 WindowMapping window_mapping(const Draw& d) {
     WindowMapping w;
     const float width = static_cast<float>(d.color.width), height = static_cast<float>(d.color.height);

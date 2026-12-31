@@ -32,28 +32,7 @@ void sys_tty_write(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
-    if (channel < g_lines.size()) {
-        if (length) renderer_guest_access(buffer, length);
-        const std::lock_guard lock(g_mutex);
-        auto& line = g_lines[channel];
-        for (uint32_t i = 0; i < length; ++i) {
-            const char ch = static_cast<char>(guest_memory()[buffer + i]);
-            if (ch == '\n') {
-                if (!line.continued || !line.text.empty()) qilin::rt::log("[the game] %s", line.text.c_str());
-                line.text.clear();
-                line.continued = false;
-            } else if (ch != '\r') {
-                if (ch == '\0') line.text += "\\0";
-                else line.text += ch;
-                // (Output with no line ends grew without bound, for the whole run, and was logged as one line.)
-                if (line.text.size() >= 4096) {
-                    qilin::rt::log("[the game] %s", line.text.c_str());
-                    line.text.clear();
-                    line.continued = true;
-                }
-            }
-        }
-    }
+    tty_text(channel, buffer, length);
     const RendererGuestWrite access(written, 4);
     store32(written, length);
     c.r[3] = kOk;
@@ -77,6 +56,30 @@ constexpr NativeSystemCall kCalls[] = {
 };
 
 }  // namespace
+
+void tty_text(uint32_t channel, uint32_t buffer, uint32_t length) {
+    if (channel >= g_lines.size()) return;
+    if (length) renderer_guest_access(buffer, length);
+    const std::lock_guard lock(g_mutex);
+    auto& line = g_lines[channel];
+    for (uint32_t i = 0; i < length; ++i) {
+        const char ch = static_cast<char>(guest_memory()[buffer + i]);
+        if (ch == '\n') {
+            if (!line.continued || !line.text.empty()) qilin::rt::log("[the game] %s", line.text.c_str());
+            line.text.clear();
+            line.continued = false;
+        } else if (ch != '\r') {
+            if (ch == '\0') line.text += "\\0";
+            else line.text += ch;
+            // (Output with no line ends grew without bound, for the whole run, and was logged as one line.)
+            if (line.text.size() >= 4096) {
+                qilin::rt::log("[the game] %s", line.text.c_str());
+                line.text.clear();
+                line.continued = true;
+            }
+        }
+    }
+}
 
 std::span<const NativeSystemCall> tty_system_calls() { return kCalls; }
 

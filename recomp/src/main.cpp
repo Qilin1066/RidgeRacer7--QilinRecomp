@@ -21,7 +21,7 @@
 //   qilin spu-insns   <game>                 every word of the SPU programs' code
 //   qilin spu-profile <game>                 how often the SPU programs use each instruction
 //   qilin spu-disasm  <file> [--base address] [--ignore-reserved]   a file of raw SPU words
-//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]
+//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers] [--coverage]
 //                                            lift the PPU code to C++: how many functions the lifter covers, and why not the
 //                                            rest; with --out, a file holds the functions of one range of addresses, at
 //                                            most N functions (4096 if not given) and K KiB of code (3072 if not given;
@@ -134,7 +134,7 @@ int usage(std::FILE* to = stderr) {
                "  qilin spu-insns   <game>\n"
                "  qilin spu-profile <game>\n"
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
-               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]\n"
+               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers] [--coverage]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
                "  qilin extract <disc image> --out <folder>\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
@@ -153,7 +153,7 @@ struct Args {
     uint32_t base = 0;
     size_t per_file = 4096;               // lift: functions to a file at most
     size_t file_bytes = size_t{3} << 20;  // lift: and this much code (docs/toolchain.md, "The lifted files")
-    bool list_files = false, ignore_reserved = false, keep_pc = false, keep_registers = false, disasm = false;
+    bool list_files = false, ignore_reserved = false, keep_pc = false, keep_registers = false, disasm = false, coverage = false;
 };
 
 uint32_t parse_address(std::string_view text) {
@@ -173,7 +173,7 @@ bool takes(std::string_view command, std::string_view option) {
     if (option == "--out") return command == "lift" || command == "shaders";
     if (option == "--base") return command == "disasm" || command == "spu-disasm";
     if (option == "--files") return command == "archive";
-    if (option == "--per-file" || option == "--file-kb" || option == "--pc" || option == "--registers") return command == "lift";
+    if (option == "--per-file" || option == "--file-kb" || option == "--pc" || option == "--registers" || option == "--coverage") return command == "lift";
     if (option == "--disasm") return command == "shaders";
     if (option == "--ignore-reserved") return command == "spu-disasm";
     return true;  // (not an option: said below)
@@ -212,6 +212,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--disasm") a.disasm = true;
         else if (arg == "--pc") a.keep_pc = true;
         else if (arg == "--registers") a.keep_pc = a.keep_registers = true;
+        else if (arg == "--coverage") a.coverage = true;
         else if (arg == "--ignore-reserved") a.ignore_reserved = true;
         else throw Failure{std::format("unknown argument {}", arg)};
     }
@@ -1063,11 +1064,21 @@ int cmd_spu_cfg(const Args& a) {
     return 0;
 }
 
+// `code` with `mark` at the start of the function whose first line is `head` (--coverage: which functions a run entered,
+// runtime/include/qilin/rt/coverage.hpp). A test build's: the game's own is lifted without.
+std::string mark_entered(std::string code, const std::string& head, const std::string& mark) {
+    const size_t at = code.find("\n" + head);
+    const size_t start = code.starts_with(head) ? 0 : at == std::string::npos ? at : at + 1;
+    if (start == std::string::npos) throw Failure{std::format("--coverage: {} isn't in its own code", head)};
+    return code.insert(start + head.size(), mark);
+}
+
 // Lifts every function the control-flow pass found. Says how many the
 // lifter's slice covers, and for the rest the reason, most frequent first.
 // With --out, writes the lifted code there (derived from the game: keep it
 // out of the repository), laid out in files as lift_files.hpp says.
 int cmd_lift(const Args& a) {
+    const std::string covers = a.coverage ? "#include \"qilin/rt/coverage.hpp\"\n" : "";
     // How long each part took, said at the end: the launcher's build log has it, from the player's own computer.
     using Clock = std::chrono::steady_clock;
     const Clock::time_point began = Clock::now();
@@ -1398,6 +1409,7 @@ int cmd_lift(const Args& a) {
             eh_returns += l.eh_returns;
             unwinders += l.eh_returns > 0;
             if (a.out) {
+                if (a.coverage) all[which - 1].code = mark_entered(std::move(all[which - 1].code), "void " + fn_name(start) + "(Cpu& c) {", std::format(" entered(0x{:08X}u);", start));
                 sizes.push_back({start, l.code.size()});
                 lifted_ones.push_back(which - 1);
             }
@@ -1468,6 +1480,7 @@ int cmd_lift(const Args& a) {
                 p.host_loops |= l.host_loops;
                 if (l.ok) {
                     ++p.lifted;
+                    if (a.coverage) l.code = mark_entered(std::move(l.code), "void " + spu_fn_name(start) + "(Spu& s) {", std::format(" entered_spu({}u, 0x{:05X}u);", index, start));
                     definitions += "\n" + l.code;
                     continue;
                 }
@@ -1509,7 +1522,7 @@ int cmd_lift(const Args& a) {
             spu_files.emplace_back(std::format("spu_p{:02}.cpp", file.first),
                                    std::format("// Lifted from the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\n{}"
                                                "using namespace qilin::rt;\n{}",
-                                               host_loops ? "#include \"qilin/rt/spu_loops.hpp\"\n" : "", body));
+                                               (host_loops ? std::string("#include \"qilin/rt/spu_loops.hpp\"\n") : std::string()) + covers, body));
         }
         std::ranges::sort(spu_reasons, [](const Reason& x, const Reason& y) { return x.functions > y.functions; });
         std::println("SPU: {} of {} functions lifted, in {} programs", spu_lifted, spu_functions, images->size());
@@ -1551,7 +1564,7 @@ int cmd_lift(const Args& a) {
                 body += code;
                 code = {};
             }
-            write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" +
+            write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\n" + covers + "using namespace qilin::rt;\n" +
                                                     declarations_for(body) + body);
         }, std::min<size_t>(4, std::thread::hardware_concurrency()));
         write("stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" + declarations_for(stubs) + "\n" + stubs);

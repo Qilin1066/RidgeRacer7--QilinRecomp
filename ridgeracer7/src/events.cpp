@@ -212,12 +212,11 @@ void sys_event_port_create(Cpu& c) {
         return;
     }
     // Type 1, a local port, is the one this runtime models. Type 3 (an IPC port, sending to another process's queue by
-    // its key) is valid on the console but not modelled: it stops the game, naming it. Anything else the console
-    // refuses (EINVAL), as here, logged.
+    // its key) is valid on the console, but there is no other process here for it to reach. Any other the console refuses
+    // (EINVAL), as here both, logged.
     const auto type = static_cast<uint32_t>(c.r[4]);
-    if (type == 3) qilin::rt::fatal("sys_event_port_create with type 3 (an IPC port), which this runtime doesn't model");
     if (type != 1) {
-        qilin::rt::log("sys_event_port_create: type %u, which the console refuses (EINVAL)", type);
+        qilin::rt::log("sys_event_port_create: type %u, which is refused (EINVAL)", type);
         c.r[3] = kEinval;
         return;
     }

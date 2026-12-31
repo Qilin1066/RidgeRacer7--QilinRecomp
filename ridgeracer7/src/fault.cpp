@@ -37,6 +37,7 @@
 #include "qilin/host/writes_under_way.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "stop_state.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -199,9 +200,15 @@ void begin_report() {
     std::_Exit(70);
 }
 
+// What the program knows of itself (stop_state.hpp), under the report's own lines.
+void say_stop_state() {
+    stop_state::report([](const char* line) { qilin::rt::crash_line("  %s", line); });
+}
+
 // What stopped the game, kept for the box shown at the end (report.hpp's show_stop).
 char g_stop_reason[512] = "";
 [[noreturn]] void end_report() {
+    say_stop_state();
     // (A save, the settings or a capture another thread is writing: two seconds at most, and never for this thread's own.)
     if (!qilin::host::settle_writes()) qilin::rt::crash_line("  (a file was still being written when the game ended)");
     qilin::rt::show_stop(g_stop_reason);
@@ -240,7 +247,8 @@ std::string module_place(uintptr_t address) {
 // The report's first lines: the build (report.hpp's build_line: a report pasted on its own says what produced it), then
 // what stopped the game.
 void describe(const char* what, uintptr_t address, bool has_address) {
-    std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.", what);
+    std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.%s", what,
+                  stop_state::computer_refused.load(std::memory_order_relaxed) ? " The computer had no memory left to give the game: close other programs, or let the system manage its page file." : "");
     if (const char* build = qilin::rt::build_line(); *build) qilin::rt::crash_line("%s", build);
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
         qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
@@ -482,6 +490,21 @@ void __cdecl on_abort(int) { report_from_here("an abort (std::abort: a check in 
 
 }  // namespace
 
+// The game ended itself with an error, its own abort() most often (a failed check, an exception its code catches nowhere). Its
+// window only went away, with nothing to say why.
+void report_game_ended(int code) {
+    if (!code) return;
+    begin_report();
+    char what[160];
+    std::snprintf(what, sizeof what, "the game ended itself with code %d (its own program found something wrong)", code);
+    describe(what, 0, false);
+    uintptr_t frames[62];
+    print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    say_stop_state();
+    if (!qilin::host::settle_writes()) qilin::rt::crash_line("  (a file was still being written when the game ended)");
+    qilin::rt::show_stop(g_stop_reason);
+}
+
 void report_uncaught() {
     std::set_terminate(on_terminate);
 #if defined(_WIN32)
@@ -505,6 +528,16 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions) {
     install();
     g_installed = true;
     start_write_watch();
+}
+
+// A stop the runtime decides on (report.hpp's fatal) said what was asked of it, and never which of the game's functions
+// asked: where the thread is, as for a fault.
+void say_where_and_state() {
+    if (g_installed && current_thread()) {
+        uintptr_t frames[62];
+        print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    }
+    say_stop_state();
 }
 
 bool faults_handled() { return g_installed; }

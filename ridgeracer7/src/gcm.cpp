@@ -10,6 +10,7 @@
 // RSX's memory at 0xC0000000, the game's mapped memory at offset 0, the
 // first 4 KiB of that kept back, and the command buffer cut in 32 KiB
 // pieces of which the context holds one at a time.
+#include "vblank_times.hpp"
 #include "gcm.hpp"
 
 #include <algorithm>
@@ -21,8 +22,10 @@
 #include <mutex>
 #include <thread>
 
+#include "disturb.hpp"
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "left_out.hpp"
 #include "machine.hpp"
 #include "pause.hpp"
 #include "renderer.hpp"
@@ -254,7 +257,7 @@ void cellGcmSetDisplayBuffer(Cpu& c) {
 // cellGcmSetFlipMode(mode): 1 shows a flip at once, 2 at the next vertical blank, 3 likewise (hsync, on a console).
 void cellGcmSetFlipMode(Cpu& c) {
     const uint32_t mode = static_cast<uint32_t>(c.r[3]);
-    if (mode < 1 || mode > 3) qilin::rt::fatal("cellGcmSetFlipMode: mode %u, which isn't one of the three", mode);
+    if (mode < 1 || mode > 3) return void(note_left_out("cellGcmSetFlipMode: mode %u, which isn't one of the three", mode));
     const std::lock_guard lock(g.mutex);
     g.flip_mode = mode;
 }
@@ -267,7 +270,7 @@ void cellGcmSetTile(Cpu& c) {
     const uint32_t index = static_cast<uint32_t>(c.r[3]);
     const Tile tile{static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]),
                     static_cast<uint32_t>(c.r[8]),  static_cast<uint32_t>(c.r[9]), static_cast<uint32_t>(c.r[10]), true};
-    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly;
+    // What the library refuses is not all known here, so anything out of the ordinary is let through and logged (a tile changes nothing here);
     // but an index past the tiles is its value error (as cellGcmSetInvalidateTile answers), and an offset, size or pitch off its
     // alignment its alignment error.
     if (index >= kTiles) {
@@ -279,7 +282,7 @@ void cellGcmSetTile(Cpu& c) {
         return;
     }
     if (tile.base >= 800 || tile.bank >= 4 || tile.location > 1 || tile.compression > 12)
-        qilin::rt::fatal("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters this runtime doesn't know the library's answer to",
+        note_left_out("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters out of the ordinary, taken as they are",
                          index, tile.location, tile.offset, tile.size, tile.pitch, tile.compression, tile.base, tile.bank);
     const std::lock_guard lock(g.mutex);
     g.tiles[index] = tile;
@@ -340,45 +343,69 @@ std::atomic<uint64_t> g_vblanks{0};
 std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
-// Three blanks take exactly 50,050,000 ns. Round each timestamp up so the clock reaches it
-// at the same nanosecond that next_vertical_blank() advances past it.
-constexpr int64_t kVblankCycleNs = 50'050'000;
-constexpr int64_t kBlanksPerCycle = 3;
-constexpr int64_t vblank_offset_ns(int64_t n, int64_t cycle = kVblankCycleNs) {
-    const int64_t cycles = n / kBlanksPerCycle;
-    const int64_t remainder = n % kBlanksPerCycle;
-    return cycles * cycle + (remainder * cycle + kBlanksPerCycle - 1) / kBlanksPerCycle;
-}
-constexpr uint64_t blank_after_ns(int64_t elapsed, int64_t cycle = kVblankCycleNs) {
-    const int64_t cycles = elapsed / cycle;
-    const int64_t remainder = elapsed % cycle;
-    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / cycle + 1);
-}
-static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
-static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
-static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);
-static_assert(blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2) - 1, kVblankCycleNs / 2) == 2 &&
-              blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2), kVblankCycleNs / 2) == 3);
 
-// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 4> makes the vertical
-// blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and races
-// that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
-// loads keep their own time. The scale is logged.
-int64_t vblank_cycle_ns() {
-    static const int64_t cycle = [] {
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<1 to 8>[@<seconds>[/<1 to 8>]] makes the
+// vertical blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and
+// races that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
+// loads keep their own time. With @<seconds>, only for the run's first so many seconds: what a load does within so many frames
+// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). With /<n> after
+// that, frames last n times as long from then on: to the game, a computer that loads n times as fast. The scale is logged.
+//
+// A driven run (test_driver.hpp) changes it as it goes. Each stretch of blanks of one length, in the order they came: written
+// once by the thread that adds it, before the count that shows it to the others.
+struct BlankScale {
+    int64_t cycle = kVblankCycleNs;
+    int64_t first = 0;   // the blank it begins after, and
+    int64_t begins = 0;  // when that was
+};
+struct BlankScales {
+    std::array<BlankScale, 256> all{};
+    std::atomic<size_t> count{1};
+};
+BlankScales& blank_scales() {
+    static BlankScales scales;
+    [[maybe_unused]] static const bool read = [] {
         const char* text = std::getenv("RR7_VBLANK_SCALE");
-        if (!text || !*text || !std::getenv("RR7_SECONDS")) return kVblankCycleNs;
+        if (!text || !*text || !std::getenv("RR7_SECONDS")) return false;
         char* end = nullptr;
-        const long scale = std::strtol(text, &end, 10);
-        if (*end || scale < 1 || scale > 4) qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 4", text);
-        qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", scale);
-        return static_cast<int64_t>(kVblankCycleNs / scale);
+        const long times = std::strtol(text, &end, 10);
+        long seconds = 0, slower = 1;
+        if (*end == '@') {
+            seconds = std::strtol(end + 1, &end, 10);
+            if (*end == '/') slower = std::strtol(end + 1, &end, 10);
+        }
+        if (*end || times < 1 || times > kBlankScaleMost || seconds < 0 || seconds > 86'400 || slower < 1 || slower > kBlankScaleMost)
+            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to %d, with or without @<seconds>, or that and /<1 to %d>", text, kBlankScaleMost, kBlankScaleMost);
+        scales.all[0].cycle = kVblankCycleNs / times;
+        if (seconds) {
+            const int64_t cycles = int64_t{seconds} * 1'000'000'000 / scales.all[0].cycle;
+            scales.all[1] = {kVblankCycleNs * slower, cycles * kBlanksPerCycle, cycles * scales.all[0].cycle};
+            scales.count = 2;
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up), then %ld times as far apart", times, seconds, slower);
+        } else {
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", times);
+        }
+        return true;
     }();
-    return cycle;
+    return scales;
 }
 
-std::chrono::steady_clock::time_point vblank_time(uint64_t n) {
-    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n), vblank_cycle_ns()));
+int64_t since_vblank_origin() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
+}
+uint64_t blank_after(int64_t since) {
+    const BlankScales& s = blank_scales();
+    size_t i = s.count.load(std::memory_order_acquire) - 1;
+    while (i && s.all[i].begins > since) --i;
+    return static_cast<uint64_t>(s.all[i].first) + blank_after_ns(since - s.all[i].begins, s.all[i].cycle);
+}
+
+std::chrono::steady_clock::time_point vblank_time(uint64_t blank) {
+    const BlankScales& s = blank_scales();
+    const auto n = static_cast<int64_t>(blank);
+    size_t i = s.count.load(std::memory_order_acquire) - 1;
+    while (i && s.all[i].first >= n) --i;
+    return g_vblank_origin + std::chrono::nanoseconds(s.all[i].begins + vblank_offset_ns(n - s.all[i].first, s.all[i].cycle));
 }
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
@@ -390,7 +417,7 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 // blank; the game's handler, and the thread it wakes, find that done. Here both threads wake at the same instant, and
 // the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
 // vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
-// (rsx_wait_word, or the next blank's), at most rsx_after_blank(): three eighths of a blank, 6 ms. (It was 1 ms, and a
+// (rsx_wait_word, or the next blank's), at most rsx_after_blank: three eighths of a blank, 6 ms. (It was 1 ms, and a
 // frame lost cost more than itself: the game then showed its next 15 at 30 a second (late_frame.hpp has what became of
 // that). On a busy computer the RSX's thread
 // woke 1.1 to 2.4 ms after one blank in a hundred, and seven of eight such stretches in 1,000 frames of a race began there.
@@ -401,7 +428,7 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 std::atomic<uint64_t> g_rsx_blank{0};       // the last blank the RSX's thread waited for (wait_for_vertical_blank)
 std::atomic<uint64_t> g_rsx_past_blank{0};  // the last such blank after which it has reached a wait again
 Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
-std::chrono::nanoseconds rsx_after_blank() { return std::chrono::nanoseconds(vblank_offset_ns(1, vblank_cycle_ns()) * 3 / 8); }
+std::chrono::nanoseconds rsx_after_blank(uint64_t n) { return (vblank_time(n + 1) - vblank_time(n)) * 3 / 8; }
 
 // The RSX's holds (a semaphore it acquires, a jump to itself) and reports (a label or reference it writes). The game lets
 // it go from a hold by a store, or acts on a report at once, and may then write over the commands after it
@@ -435,13 +462,13 @@ void vblank_thread() {
         const auto blank = vblank_time(n);
         const auto rsx_due = [n] { return g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n; };
         const auto rsx_past = [n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; };
-        Doorbell::Behind rsx = g_blank_bell.sleep_behind(rsx_due, rsx_past, blank, blank + rsx_after_blank());
+        Doorbell::Behind rsx = g_blank_bell.sleep_behind(rsx_due, rsx_past, blank, blank + rsx_after_blank(n));
         rsx_poke();  // (a RSX parked waiting for put, which the game moves by its own stores, looks at least once a blank)
         g_vblanks.store(n, std::memory_order_relaxed);
         // (The RSX's flip at this blank, and what follows it, first: see g_rsx_blank.)
         if (!rsx.followed && rsx_due()) {  // (it began to wait for this blank only just before it)
             rsx.followed = true;
-            rsx.came = g_blank_bell.wait(rsx_past, std::chrono::steady_clock::now(), blank + rsx_after_blank(), kRungEveryTime);
+            rsx.came = g_blank_bell.wait(rsx_past, std::chrono::steady_clock::now(), blank + rsx_after_blank(n), kRungEveryTime);
         }
         if (rsx.followed) {
             if (!rsx.came) g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
@@ -450,6 +477,7 @@ void vblank_thread() {
                                            std::memory_order_relaxed);
         }
         if (const uint32_t handler = g_vblank_handler.load()) {
+            disturb::at(disturb::Place::blank);
             cpu.r[3] = 1;
             call_descriptor(cpu, handler);
         }
@@ -468,7 +496,14 @@ void cellGcmSetVBlankHandler(Cpu& c) {
     std::call_once(g_vblank_started, [] { GuestThread(vblank_thread).detach(); });  // (it calls the game's handler)
 }
 
+// _cellGcmFunc15(context): linked in by the game's copy of the library, whose wrapper for it nothing calls. Left out.
+void cellGcmFunc15(Cpu& c) {
+    note_left_out("_cellGcmFunc15 (to %08x)", static_cast<uint32_t>(c.lr));
+    c.r[3] = kOk;
+}
+
 constexpr NativeImport kImports[] = {
+    {"cellGcmSys", "_cellGcmFunc15", cellGcmFunc15},
     {"cellGcmSys", "cellGcmSetVBlankHandler", cellGcmSetVBlankHandler},
     {"cellGcmSys", "_cellGcmInitBody", cellGcmInitBody},
     {"cellGcmSys", "cellGcmGetConfiguration", cellGcmGetConfiguration},
@@ -494,9 +529,18 @@ uint32_t flip_mode() {
     return g.flip_mode;
 }
 
-uint64_t next_vertical_blank() {
-    const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    return blank_after_ns(since, vblank_cycle_ns());
+uint64_t next_vertical_blank() { return blank_after(since_vblank_origin()); }
+
+// From the blank after the next on (those before it may be slept for already).
+bool set_vblank_scale(int times) {
+    BlankScales& s = blank_scales();
+    const size_t count = s.count.load(std::memory_order_relaxed);
+    if (!std::getenv("RR7_SECONDS") || !times || times < -kBlankScaleMost || times > kBlankScaleMost || count == s.all.size()) return false;
+    const uint64_t last = next_vertical_blank() + 1;
+    s.all[count] = {times < 0 ? kVblankCycleNs * -times : kVblankCycleNs / times, static_cast<int64_t>(last),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(vblank_time(last) - g_vblank_origin).count()};
+    s.count.store(count + 1, std::memory_order_release);
+    return true;
 }
 
 void wait_for_vertical_blank(uint64_t n) {
@@ -591,6 +635,16 @@ void rsx_report() {
 
 void rsx_get_moved() { g_get_bell.ring(); }
 
+bool rsx_has(uint32_t address, uint64_t bytes) {
+    if (address >= kRsxLocal) return address - kRsxLocal + bytes <= kRsxLocalSize;
+    return address >= g.setup.io_address && address - g.setup.io_address + bytes <= g.setup.io_size;
+}
+bool rsx_can_read(uint32_t address, uint64_t bytes) {
+    if (rsx_has(address, bytes)) return true;
+    // (Past the mapping, but in memory the game was given: nothing is lost by reading it.)
+    const uint64_t room = heap_room(address);
+    return room != UINT64_MAX && bytes <= room;
+}
 uint32_t rsx_io_address(uint32_t offset) { return offset < g.setup.io_size ? g.setup.io_address + offset : 0; }
 
 DisplayBuffer display_buffer(uint32_t id) {

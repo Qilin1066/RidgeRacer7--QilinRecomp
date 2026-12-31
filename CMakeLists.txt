@@ -187,6 +187,8 @@ add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
 target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
 set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
+add_test(NAME ridgeracer7_report_fatal COMMAND ridgeracer7_report_test fatal)
+set_tests_properties(ridgeracer7_report_fatal PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "stopped: the reason 7\r?\n  what is known")
 # The guest's clock: time the computer slept left out of it.
 add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
 target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
@@ -248,12 +250,32 @@ target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
 set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
+# Days of play on a clock of the test's own (long_play_test.cpp).
+add_executable(ridgeracer7_long_play_test ridgeracer7/tests/long_play_test.cpp)
+target_include_directories(ridgeracer7_long_play_test PRIVATE ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_long_play_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_long_play_test COMMAND ridgeracer7_long_play_test)
+set_tests_properties(ridgeracer7_long_play_test PROPERTIES TIMEOUT 60)
 # Its cars in the menus, the next put in before the last is destroyed (car_scene_test.cpp).
 add_executable(ridgeracer7_car_scene_test ridgeracer7/tests/car_scene_test.cpp ridgeracer7/src/car_scene.cpp)
 target_include_directories(ridgeracer7_car_scene_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_car_scene_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_car_scene_test COMMAND ridgeracer7_car_scene_test)
 set_tests_properties(ridgeracer7_car_scene_test PROPERTIES TIMEOUT 30)
+# The next car held back on a disc whose program isn't known (load_hold.hpp).
+add_executable(ridgeracer7_load_hold_test ridgeracer7/tests/load_hold_test.cpp)
+target_include_directories(ridgeracer7_load_hold_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_load_hold_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_load_hold_test COMMAND ridgeracer7_load_hold_test)
+set_tests_properties(ridgeracer7_load_hold_test PROPERTIES TIMEOUT 30)
+# The disturber of the game's timing, for test runs (disturb.hpp): off, though asked for, outside a timed run.
+add_executable(ridgeracer7_disturb_test ridgeracer7/tests/disturb_test.cpp)
+target_include_directories(ridgeracer7_disturb_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_disturb_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_disturb_test COMMAND ridgeracer7_disturb_test)
+add_test(NAME ridgeracer7_disturb_on_test COMMAND ridgeracer7_disturb_test on)
+set_tests_properties(ridgeracer7_disturb_test PROPERTIES ENVIRONMENT "RR7_DISTURB=7;RR7_DISK_SPEED=100" TIMEOUT 30)
+set_tests_properties(ridgeracer7_disturb_on_test PROPERTIES ENVIRONMENT "RR7_SECONDS=1;RR7_DISTURB=7:read;RR7_DISK_SPEED=100" TIMEOUT 30)
 # Which faults on a protected page are made again (fault_retry_test.cpp).
 add_executable(ridgeracer7_fault_retry_test ridgeracer7/tests/fault_retry_test.cpp)
 target_include_directories(ridgeracer7_fault_retry_test PRIVATE ridgeracer7/src)
@@ -280,6 +302,16 @@ add_executable(ridgeracer7_rtc_test ridgeracer7/tests/rtc_test.cpp ridgeracer7/s
 target_include_directories(ridgeracer7_rtc_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_rtc_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_rtc_test COMMAND ridgeracer7_rtc_test)
+# What the game asks only on its rarest ways (seldom.cpp), no game.
+add_executable(ridgeracer7_seldom_test ridgeracer7/tests/seldom_test.cpp ridgeracer7/src/seldom.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_seldom_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_seldom_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_seldom_test COMMAND ridgeracer7_seldom_test)
+# A test run's commands (RR7_DRIVER), no game.
+add_executable(ridgeracer7_test_driver_test ridgeracer7/tests/test_driver_test.cpp)
+target_include_directories(ridgeracer7_test_driver_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_test_driver_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_test_driver_test COMMAND ridgeracer7_test_driver_test)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.
@@ -309,7 +341,8 @@ add_executable(ridgeracer7_spurs_test ridgeracer7/tests/spurs_test.cpp ridgerace
 target_include_directories(ridgeracer7_spurs_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spurs_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_spurs_capacity COMMAND ridgeracer7_spurs_test)
-set_tests_properties(ridgeracer7_spurs_capacity PROPERTIES TIMEOUT 60)
+add_test(NAME ridgeracer7_spurs_marks COMMAND ridgeracer7_spurs_test marks)
+set_tests_properties(ridgeracer7_spurs_capacity ridgeracer7_spurs_marks PROPERTIES TIMEOUT 60)
 # The scheduler and the synchronisation objects' waking orders, with guest memory stood in.
 add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
     ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
@@ -648,6 +681,8 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # Every library function the game calls has a handler (one without ends the game when it is called).
+    add_test(NAME ridgeracer7_imports_provided COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/imports_provided_test.py)
     # The headers the downloads carry for the lifted code (tools/player-kit/check-kit-includes.py --copy), without their comments.
     add_test(NAME ridgeracer7_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/kit_headers_test.py)
 endif()
@@ -707,6 +742,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/mempool.cpp
     ridgeracer7/src/net.cpp
     ridgeracer7/src/np.cpp
+    ridgeracer7/src/seldom.cpp
     ridgeracer7/src/pad.cpp
     ridgeracer7/src/pause.cpp
     ridgeracer7/src/renderer.cpp
@@ -762,6 +798,18 @@ if(NOT TARGET qilin_host)
     message(FATAL_ERROR "the game's machine needs the host layer: configure with -DQILIN_HOST=ON")
 endif()
 target_link_libraries(ridgeracer7_machine PUBLIC qilin_game qilin_rt qilin_host PRIVATE qilin_warnings freetype qilin_ffmpeg)
+# The whole machine, a program made for the test in the game's place: what ended the game and no longer does, and the stops that
+# are left as a report has them.
+add_executable(ridgeracer7_machine_test ridgeracer7/tests/machine_test.cpp)
+target_link_libraries(ridgeracer7_machine_test PRIVATE ridgeracer7_machine qilin_warnings Threads::Threads)
+foreach(case calls commands lost exit)
+    add_test(NAME ridgeracer7_machine_${case} COMMAND ridgeracer7_machine_test ${case})
+    set_tests_properties(ridgeracer7_machine_${case} PROPERTIES TIMEOUT 60 ENVIRONMENT "RR7_QUIET=1")
+endforeach()
+set_tests_properties(ridgeracer7_machine_lost PROPERTIES PASS_REGULAR_EXPRESSION "stopped: The game's list of what to draw was damaged[^\n]*deadbeef")
+set_tests_properties(ridgeracer7_machine_exit PROPERTIES
+    PASS_REGULAR_EXPRESSION "stopped: the game ended itself with code 1[^\n]*\n.*  after 0:00:.*the computer had refused the game memory before"
+    FAIL_REGULAR_EXPRESSION "stopped: .*stopped: ;refused the game memory.*refused the game memory;after 0:00:.*after 0:00:")
 add_executable(ridgeracer7_audio_import_test ridgeracer7/tests/audio_import_test.cpp ridgeracer7/src/audio.cpp)
 target_include_directories(ridgeracer7_audio_import_test PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_audio_import_test PRIVATE qilin_rt qilin_host qilin_warnings Threads::Threads)
@@ -794,7 +842,7 @@ if(NOT QILIN_REAL_MSVC)
 endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
-add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
+add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp ridgeracer7/src/computer.cpp
     ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
     ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
@@ -854,6 +902,9 @@ add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost -
     --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_recovery_cache")
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
+# The same with draws that are left out among the others, before and after the device is made again: what is drawn is the same.
+add_test(NAME ridgeracer7_rsx_lost_left_out COMMAND ridgeracer7_rsx_bench --race --lost --left-out --repeat 3)
+set_tests_properties(ridgeracer7_rsx_lost_left_out PROPERTIES TIMEOUT 120)
 add_test(NAME ridgeracer7_rsx_cold COMMAND ridgeracer7_rsx_bench --cold)
 add_test(NAME ridgeracer7_rsx_cold_discrete COMMAND ridgeracer7_rsx_bench --cold --discrete)
 # The same with pages of 16 KB, as Macs with Apple's processors and some phones have: more of what is drawn shares a page.

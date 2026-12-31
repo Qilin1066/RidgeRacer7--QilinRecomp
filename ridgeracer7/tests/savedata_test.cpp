@@ -29,6 +29,7 @@
 
 #include "held_save.hpp"
 #include "kernel.hpp"
+#include "machine.hpp"
 #include "renderer.hpp"
 #include "save_files.hpp"
 
@@ -157,7 +158,7 @@ void game_function(rr7::Cpu& c, uint32_t target) {
     case kLoadFile:  // the file read back, then done
         if (file_calls++ == 1) {
             read_back = std::string(reinterpret_cast<const char*>(memory.data() + kFileData), get32(get + 0));
-            put32(result, 1);
+            put32(result, read_back.starts_with("bad") ? static_cast<uint32_t>(-2) : 1);  // (as 00018854: its check of what it read)
             break;
         }
         put32(set + 0, 0);
@@ -402,6 +403,77 @@ int main() {
               "a status callback can finish without creating a save");
         status_answer = 0;
         status_description = kParam;
+    }
+
+    // A damaged save of the game's: the newest copy it can read is what it goes on with, and takes the save's place.
+    {
+        const std::string name = "BLUS30001DAMAGED";
+        put_text(kFixedName, name);
+        const auto folder = saves() / name, history = hdd.parent_path() / "save-history" / name;
+        const auto save = [&](const char* what) {
+            payload = what;
+            check(call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}) == 0, "a save is written");
+        };
+        const auto load = [] {
+            read_back.clear();
+            return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0});
+        };
+        const auto spoil = [&](const char* what) { std::ofstream(folder / "DATA.BIN", std::ios::binary) << what; };
+        save("day one");
+        spoil("bad one");
+        check(load() == 0x8002b401u && file(folder / "DATA.BIN") == "bad one" && rr7::take_save_note().empty(), "damaged with no copy: the game's own answer");
+        spoil("day one");
+        save("day two"), save("day three");
+        check(load() == 0 && read_back == "day three" && rr7::take_save_note().empty(), "a good save is read as it is");
+        spoil("bad three");
+        check(load() == 0 && read_back == "day two" && file(folder / "DATA.BIN") == "day two", "the newest copy takes a damaged save's place");
+        check(file(history / "damaged" / "1" / "DATA.BIN") == "bad three" && file(history / "1" / "DATA.BIN") == "day two", "the damaged one and the copies are kept");
+        check(rr7::take_save_note().starts_with("The save " + name + " was damaged"), "the player is told");
+        check(load() == 0 && read_back == "day two" && rr7::take_save_note().empty(), "once");
+        // Its file gone, its description gone or no description: as damaged.
+        stdfs::remove(folder / "DATA.BIN");
+        check(load() == 0 && read_back == "day two" && file(folder / "DATA.BIN") == "day two", "a file gone");
+        stdfs::remove(folder / "PARAM.SFO");
+        check(load() == 0 && read_back == "day two" && stdfs::exists(folder / "PARAM.SFO"), "the description gone");
+        std::ofstream(folder / "PARAM.SFO", std::ios::binary | std::ios::trunc) << std::string(416, '\0');
+        check(load() == 0 && read_back == "day two" && file(folder / "PARAM.SFO") != std::string(416, '\0'), "the description all zeros, as a power cut leaves it");
+        // A damaged copy is passed over; none good: the game's own answer, and the save left alone.
+        spoil("bad four");
+        std::ofstream(history / "1" / "DATA.BIN", std::ios::binary) << "bad copy";
+        check(load() == 0 && read_back == "day one", "the next copy, where the newest is damaged too");
+        for (const auto& slot : {"1", "2"}) std::ofstream(history / slot / "DATA.BIN", std::ios::binary) << "bad copy";
+        spoil("bad five");
+        check(load() == 0x8002b401u && read_back == "bad five" && file(folder / "DATA.BIN") == "bad five", "no good copy: the save is left as it is");
+        rr7::take_save_note();
+        // The save's folder taken away by the player: a new game, not the copies.
+        stdfs::remove_all(folder);
+        std::ofstream(history / "1" / "DATA.BIN", std::ios::binary) << "day two";
+        check(load() != 0 && !stdfs::exists(folder), "a save taken away stays away");
+        put_text(kFixedName, "BLUS30001GAME");
+    }
+
+    // The game's own save: what it never wrote (zeros, a PS3's encryption) passes its own look, so it is judged here.
+    {
+        put_text(kFixedName, "BLJS10001GAME");
+        const auto folder = saves() / "BLJS10001GAME";
+        written_name = load_file = "GAME";
+        const auto save = [&](const std::string& what) {
+            payload = what;
+            check(call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}) == 0, "the game's save is written");
+        };
+        const auto load = [] { return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        const std::string good = "\x77 one", zeros(6, '\0');
+        save(good);
+        std::ofstream(folder / "GAME", std::ios::binary) << zeros;
+        check(load() == 0 && read_back == zeros && rr7::take_save_note().starts_with("The save BLJS10001GAME can't be used"), "zeros with no copy: the game begins anew, and the player is told");
+        save(good);
+        save("\x77 two");
+        std::ofstream(folder / "GAME", std::ios::binary) << zeros;
+        check(load() == 0 && read_back == good && file(folder / "GAME") == good && rr7::take_save_note().starts_with("The save BLJS10001GAME was damaged"),
+              "zeros with a copy: the copy");
+        written_name = load_file = "DATA.BIN";
+        std::filesystem::remove_all(folder);
+        std::filesystem::remove_all(saves().parent_path().parent_path().parent_path().parent_path() / "save-history" / "BLJS10001GAME");
     }
 
     // The game's controller configuration (its options), from its own save's GAME at 0x109: 1 to 5 for A to E.

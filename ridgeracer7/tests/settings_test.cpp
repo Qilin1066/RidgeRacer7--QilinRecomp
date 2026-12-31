@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,7 @@
 #include "pause.hpp"
 #include "qilin/host/pad.hpp"
 #include "settings.hpp"
+#include "stop_state.hpp"
 
 using namespace rr7;
 namespace host = qilin::host;
@@ -524,8 +526,41 @@ int main() {
         {
             { std::ofstream(dir / "a.log", std::ios::binary) << "0.1 s: started\nstopped: first\nstopped: the disc's gone\n  in here\n"; }
             { std::ofstream(dir / "b.log", std::ios::binary) << "0.1 s: stopped: a line of the log's\nthe process ended with code 0\n"; }
+            check(is_stop("stopped: the disc's gone") && !is_stop("stopped: RR7_SECONDS's 40 seconds are over") && !is_stop("  stopped: "), "a timed run's end is no stop");
             check(stop_in_log(dir / "a.log") == "the disc's gone" && stop_in_log(dir / "b.log").empty() && stop_in_log(dir / "none.log").empty(),
                   "what stopped the last run, from its log");
+            // The log of the last stop is kept past later runs, and its report is found in it whole.
+            keep_stop_log(dir / "a.log", dir / "crash.log");
+            keep_stop_log(dir / "b.log", dir / "crash.log");
+            check(stop_report(dir / "crash.log") == std::vector<std::string>{"stopped: the disc's gone", "  in here"} && stop_report(dir / "b.log").empty() &&
+                      stop_report(dir / "none.log").empty() && !std::filesystem::exists(dir / "crash.log.new"),
+                  "a run that ended as asked leaves the last stop's log");
+            check(std::filesystem::last_write_time(dir / "crash.log") == std::filesystem::last_write_time(dir / "a.log") && log_time(dir / "crash.log").starts_with("20"), "with its time");
+        }
+        {
+            // What a report says of the run: hours in, a clock and counts as large as they come, and only a line's room of each.
+            stop_state::Reads reads;
+            for (uint64_t i = 0; i < 100; ++i) reads.add("RR7.DAT", i * 0x10000, 0x10000);  // (read on: one place)
+            reads.add("intro.pam", 5, 7);
+            char places[480];
+            reads.write(places, sizeof places);
+            check(std::string(places) == "intro.pa 5+7, RR7.DAT 0+640000", "what was read last, the newest first");
+            for (uint64_t i = 0; i < 100; ++i) reads.add("RR7.DAT", UINT64_MAX - i * 1000, 1);
+            reads.write(places, sizeof places);
+            check(std::string(places).starts_with("RR7.DAT ") && std::ranges::count(std::string(places), '+') == 8, "eight places");
+            char small[10];
+            reads.write(small, sizeof small);
+            check(std::strlen(small) < sizeof small, "within its room");
+            stop_state::Line line;
+            line.set(std::string(398, 'x') + "\xc3\xa9");
+            check(std::string(line.text.data()) == std::string(398, 'x'), "cut at a whole letter");
+            stop_state::started = std::chrono::steady_clock::now() - std::chrono::hours(100);
+            stop_state::flips = 6000000000ull, stop_state::last_flip_ms = stop_state::now_ms();
+            stop_state::memory_now(200u << 20, 213u << 20), stop_state::memory_now(100u << 20, 213u << 20);
+            std::vector<std::string> said;
+            stop_state::report([&](const char* what) { said.emplace_back(what); });
+            check(said.size() == 2 && said[0].starts_with("after 100:00:00, at flip 6000000000 (0.0 s") && said[1] == "the game's memory: 100 of 213 MB given (200 at most), 0 requests refused",
+                  "a report's lines of the run");
         }
         std::vector<std::string> errors;
         const Settings going = parse_settings_keeping_going(broken, errors);

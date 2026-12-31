@@ -67,6 +67,7 @@
 #include <sys/mman.h>
 #endif
 
+#include "disturb.hpp"
 #include "events.hpp"
 #include "guest_thread.hpp"
 #include "kernel.hpp"
@@ -752,6 +753,7 @@ const qilin::rt::SpuHooks kHooks{read_channel, write_channel, channel_count, sto
 
 void finish(Thread& t, uint32_t cause, uint32_t status) {
     if (t.task) {
+        disturb::at(disturb::Place::end);
         spurs_task_exited(t.setup, status);
         // Its record goes with it: the game starts tasks every frame, each with its own local store.
         const std::lock_guard lock(g_mutex);
@@ -797,6 +799,7 @@ void run_thread(Thread& t) {
         // A task's program is loaded here, on the thread that runs it, as an SPU loads its own after the game has gone on:
         // the game's thread that started it needn't copy it, and the copy is in this processor's caches.
         const Clock::time_point loading = Clock::now();
+        disturb::at(disturb::Place::start);
         prepare(t);
         g_task_load_ns.fetch_add(since_ns(loading), std::memory_order_relaxed);
     }

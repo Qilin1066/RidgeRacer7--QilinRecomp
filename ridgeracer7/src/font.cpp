@@ -330,6 +330,14 @@ void cellFontCreateRenderer(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// cellFontEndLibrary(library): what cellFontInitLibraryFreeType made, given back; the game calls it as it ends, just
+// before cellFontEnd (which it stopped short of, this one not being there).
+void cellFontEndLibrary(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    c.r[3] = check_library(static_cast<uint32_t>(c.r[3]));
+    if (c.r[3] == kOk) g_library = 0;
+}
+
 // cellFontDestroyRenderer(renderer)
 void cellFontDestroyRenderer(Cpu& c) {
     const uint32_t structure = static_cast<uint32_t>(c.r[3]);
@@ -725,6 +733,7 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
 constexpr NativeImport kImports[] = {
     {"cellFont", "cellFontInitializeWithRevision", cellFontInitializeWithRevision},
     {"cellFont", "cellFontEnd", cellFontEnd},
+    {"cellFont", "cellFontEndLibrary", cellFontEndLibrary},
     {"cellFontFT", "cellFontInitLibraryFreeTypeWithRevision", cellFontInitLibraryFreeTypeWithRevision},
     {"cellFont", "cellFontCreateRenderer", cellFontCreateRenderer},
     {"cellFont", "cellFontDestroyRenderer", cellFontDestroyRenderer},

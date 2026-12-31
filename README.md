@@ -193,7 +193,7 @@ The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into 
 | What | Where in the data folder |
 |---|---|
 | Settings | `ridgeracer7.ini` (a file that doesn't read is kept as `ridgeracer7.ini.bad`, the lines that read kept; one edited while the game ran as `ridgeracer7.ini.edited`) |
-| The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there) |
+| The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there); the last log that ended with a stop is kept as `ridgeracer7.crash.log` |
 | Your saves | `dev_hdd0/home/00000001/savedata/` |
 | The five versions of each save before its latest, the most recent first | `save-history/<save>/1` to `5`: to go back, choose one under Save recovery on the menu's Game page, or close the game and copy one's files over the save's folder |
 | Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form. A replacement larger than the GPU's images is left out (said in the log); up to 1 GB of replacements is kept read, those drawn longest ago read again when next drawn; a texture the game keeps changing (a film, a reflection) stops being dumped after a few |

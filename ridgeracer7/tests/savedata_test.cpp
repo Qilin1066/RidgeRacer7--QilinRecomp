@@ -72,6 +72,7 @@ uint32_t files_listed_seen = 0, file_list_seen = 0;
 std::vector<std::pair<uint32_t, uint64_t>> guarded_writes;
 uint32_t guard_address = 0;
 uint64_t guard_bytes = 0;
+std::string refuses = "bad";  // what the game's check of a file it read says no to
 std::string payload = "replay one", read_back, load_file = "DATA.BIN";
 std::string written_name = "DATA.BIN";  // the file the game's file function writes
 uint32_t status_answer = 0;             // the status function's answer: 0 go on, 1 that's all (OK_LAST)
@@ -158,7 +159,7 @@ void game_function(rr7::Cpu& c, uint32_t target) {
     case kLoadFile:  // the file read back, then done
         if (file_calls++ == 1) {
             read_back = std::string(reinterpret_cast<const char*>(memory.data() + kFileData), get32(get + 0));
-            put32(result, read_back.starts_with("bad") ? static_cast<uint32_t>(-2) : 1);  // (as 00018854: its check of what it read)
+            put32(result, read_back.starts_with(refuses) ? static_cast<uint32_t>(-2) : 1);  // (as 00018854: its check of what it read)
             break;
         }
         put32(set + 0, 0);
@@ -445,10 +446,36 @@ int main() {
         spoil("bad five");
         check(load() == 0x8002b401u && read_back == "bad five" && file(folder / "DATA.BIN") == "bad five", "no good copy: the save is left as it is");
         rr7::take_save_note();
-        // The save's folder taken away by the player: a new game, not the copies.
+        // The save's folder taken away by the player: a new game, not the copies. Its files taken away, with what the system
+        // keeps of its own in a folder left there: the same.
         stdfs::remove_all(folder);
         std::ofstream(history / "1" / "DATA.BIN", std::ios::binary) << "day two";
         check(load() != 0 && !stdfs::exists(folder), "a save taken away stays away");
+        stdfs::create_directories(folder);
+        std::ofstream(folder / "desktop.ini") << "[.ShellClassInfo]";
+        check(load() != 0 && !stdfs::exists(folder / "DATA.BIN"), "a save's files taken away stay away");
+#if defined(_WIN32)
+        // A good save whose file opens and can't be read (a part of it locked, a cloud folder's file not here just now) isn't
+        // damaged: its copy doesn't take its place, and nothing is written over it.
+        save("day nine");
+        const HANDLE locked = CreateFileW((folder / "DATA.BIN").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(locked != INVALID_HANDLE_VALUE && LockFile(locked, 0, 0, 64, 0), "a file's bytes locked");
+        check(load() == 0x8002b402u && read_back.empty(), "a file that can't be read just now isn't taken for damaged");
+        payload = "a new game";
+        check(call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}) == 0x8002b402u, "nor written over");
+        CloseHandle(locked);
+        check(file(folder / "DATA.BIN") == "day nine" && load() == 0 && read_back == "day nine", "it is there the next time");
+#endif
+        rr7::take_save_note();
+        // Two discs' programs, each finding the other's save broken, with one folder: each goes on with its own newest.
+        stdfs::remove_all(folder), stdfs::remove_all(history);
+        for (const char* what : {"eu one", "eu two", "us one", "us two"}) save(what);
+        refuses = "us";
+        check(load() == 0 && read_back == "eu two", "the other disc's own copy");
+        refuses = "eu";
+        check(load() == 0 && read_back == "us two" && file(folder / "DATA.BIN") == "us two", "and back: the save set aside, not an older one");
+        refuses = "bad";
+        rr7::take_save_note();
         put_text(kFixedName, "BLUS30001GAME");
     }
 

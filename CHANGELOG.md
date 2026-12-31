@@ -68,6 +68,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Linux on ARM: the game is compiled for every 64-bit ARM processor, no longer for what the compiler takes yours to be. On some, such as the Snapdragon 8 Gen 2, that could end a game with "illegal instruction".
 - The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
 - A damaged save no longer costs you your progress: the game goes on with the newest good copy kept of it, and the damaged one stays in the folder `save-history`. That includes a save a power cut left full of zeros, which the game itself didn't notice: it began anew and saved over it.
+- A save whose file can't be read just then (a cloud folder's file that isn't on the computer at the moment, say) isn't taken for a damaged one: it stays as it is, and nothing is saved over it.
+- Saving waits a moment for a virus scanner that is looking at the last save's copy. It failed.
 - A save still encrypted by the PS3 it was copied from is recognised and kept, and a line on the screen says that it can't be used.
 - The log says what the game was doing when it stopped: where in its program it was, how long it had run, the last files it read, its memory, the graphics card and the settings. The last log that ended with a stop is kept as `ridgeracer7.crash.log`, and the next start's log repeats its last lines.
 

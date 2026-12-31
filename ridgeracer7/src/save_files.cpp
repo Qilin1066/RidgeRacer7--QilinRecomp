@@ -64,6 +64,18 @@ std::optional<std::string> read_file(const stdfs::path& path, uint32_t offset, s
     return bytes;
 }
 
+// A folder renamed, tried again for half a second where Windows refuses: a virus scanner or an indexer holds one of the files
+// just written or read.
+bool rename_folder(const stdfs::path& from, const stdfs::path& to, std::error_code& error) {
+    for (int k = 0;; ++k) {
+        stdfs::rename(from, to, error);
+        if (!error) return true;
+        std::error_code gone;
+        if (k == 10 || !stdfs::exists(from, gone)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 }  // namespace
 
 std::optional<std::string> read_whole_file(const stdfs::path& path) {
@@ -181,14 +193,15 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
             return refuse(why, bytes ? "can't copy " + filename + " into the history (a full disk?)" : "can't read " + filename);
         }
     }
-    if (present.back()) stdfs::rename(slots.back(), oldest, error);
+    // (Each tried again for a while: a save made as a scanner looked at the last one's copy was refused.)
+    if (present.back()) rename_folder(slots.back(), oldest, error);
     const bool moved_oldest = present.back() && !error;
     for (size_t i = count - 1; i > 0 && !error; --i) {
         if (!present[i - 1]) continue;
-        stdfs::rename(slots[i - 1], slots[i], error);
+        rename_folder(slots[i - 1], slots[i], error);
         moved[i - 1] = !error;
     }
-    if (!error) stdfs::rename(made, slots.front(), error);
+    if (!error) rename_folder(made, slots.front(), error);
     if (!error) {
         stdfs::remove_all(stage, error);
         return true;
@@ -196,8 +209,8 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
     const std::error_code rotate = error;
     std::error_code restore;
     for (size_t i = 0; i + 1 < count && !restore; ++i)
-        if (moved[i]) stdfs::rename(slots[i + 1], slots[i], restore);
-    if (!restore && moved_oldest) stdfs::rename(oldest, slots.back(), restore);
+        if (moved[i]) rename_folder(slots[i + 1], slots[i], restore);
+    if (!restore && moved_oldest) rename_folder(oldest, slots.back(), restore);
     if (restore) {
         // (Said where it is seen: the log, through the caller, or here.)
         const std::string kept = "the copies couldn't be put back in order either: " + qilin::utf8_path(stage) + " holds them (" + restore.message() + ")";
@@ -299,6 +312,25 @@ std::string when(stdfs::file_time_type time) {
 }
 }  // namespace
 
+bool same_files(const stdfs::path& a, const stdfs::path& b) {
+    std::error_code error;
+    const auto ours = files_of(a, error);
+    if (error) return false;
+    const auto theirs = files_of(b, error);
+    return !error && ours.size() == theirs.size() && std::ranges::all_of(ours, [&](const stdfs::path& file) {
+        const auto bytes = read_whole_file(file);
+        return bytes && read_whole_file(b / file.filename()) == bytes;
+    });
+}
+
+stdfs::file_time_type copy_time(const stdfs::path& copy) {
+    std::error_code error;
+    stdfs::file_time_type newest = stdfs::file_time_type::min();
+    for (const auto& file : files_of(copy, error))
+        if (const auto t = stdfs::last_write_time(file, error); !error) newest = std::max(newest, t);
+    return newest;
+}
+
 bool replace_damaged_save(const stdfs::path& folder, const stdfs::path& copy, const stdfs::path& damaged, std::string* why) {
     std::error_code error;
     auto files = files_of(copy, error);
@@ -311,7 +343,9 @@ bool replace_damaged_save(const stdfs::path& folder, const stdfs::path& copy, co
         if (!bytes) return refuse(why, "can't read " + qilin::utf8_path(file));
         contents.push_back(std::move(*bytes));
     }
-    if (!keep_save_history(folder, damaged, 3, why)) return false;
+    // (Kept already, where the write below failed at the last start, on a full disk say: kept again at each start, it pushed the
+    // others out.)
+    if (!same_files(folder, damaged / "1") && !keep_save_history(folder, damaged, 3, why)) return false;
     for (size_t i = 0; i < files.size(); ++i)
         if (!qilin::host::cache_file::write(folder / files[i].filename(), contents[i]))
             return refuse(why, "can't write " + qilin::utf8_path(folder / files[i].filename()));
@@ -326,9 +360,7 @@ std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
             std::error_code error;
             const auto files = files_of(folder, error);
             if (error || files.empty()) continue;
-            stdfs::file_time_type newest = stdfs::file_time_type::min();
-            for (const auto& file : files)
-                if (const auto t = stdfs::last_write_time(file, error); !error) newest = std::max(newest, t);
+            const stdfs::file_time_type newest = copy_time(folder);
             const std::string name = qilin::utf8_path(save.filename());
             // (A copy is written as the game saves over it: its files' time is when that was.)
             found.push_back({name, n, name + ", replaced " + (newest == stdfs::file_time_type::min() ? std::string("at an unknown time") : when(newest)), folder});
@@ -365,20 +397,6 @@ std::vector<std::string> save_restores_asked(const stdfs::path& histories) {
     }
     return names;
 }
-
-namespace {
-// A folder renamed, tried again for half a second where Windows refuses: a virus scanner or an indexer holds one of the files
-// just written or read.
-bool rename_folder(const stdfs::path& from, const stdfs::path& to, std::error_code& error) {
-    for (int k = 0;; ++k) {
-        stdfs::rename(from, to, error);
-        if (!error) return true;
-        std::error_code gone;
-        if (k == 10 || !stdfs::exists(from, gone)) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-}
-}  // namespace
 
 bool cancel_save_restore(const stdfs::path& histories, const std::string& save) {
     const stdfs::path folder = histories / qilin::native_path(save);

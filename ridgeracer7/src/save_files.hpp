@@ -63,6 +63,11 @@ bool keep_save_history(const std::filesystem::path& folder, const std::filesyste
 // leaves a save that is still damaged, to be found so at the next start. False with `why` if it can't be.
 bool replace_damaged_save(const std::filesystem::path& folder, const std::filesystem::path& copy, const std::filesystem::path& damaged, std::string* why = nullptr);
 
+// Whether two folders hold the same files, byte for byte (temporaries left out); false if one can't be read.
+bool same_files(const std::filesystem::path& a, const std::filesystem::path& b);
+// When a copy was made: its newest file's time.
+std::filesystem::file_time_type copy_time(const std::filesystem::path& copy);
+
 // ---- An older copy of a save put back (the settings menu's Save recovery) ----
 // `histories`: the data folder's save-history, which has a folder for each save (<name>/1 to 5).
 struct SaveCopy {

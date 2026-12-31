@@ -436,7 +436,7 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
     // A save that is there and can't be opened (another program holds it) is never one that isn't: told so, the game
     // made a new one, whose first save went over the player's.
     const auto cannot_read = [&](const std::string& file) {
-        qilin::rt::log("save data %s: %s is there but can't be opened (another program may have it open): the game is told so, "
+        qilin::rt::log("save data %s: %s is there but can't be read (another program may have it open): the game is told so, "
                        "and the save isn't written until it has been read", name.c_str(), file.c_str());
         if (saving) unread.not_written(folder);
         else unread.add(folder), unread_files()[folder].insert(file);
@@ -612,7 +612,9 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
                 held = !changes.has(file) && readable(folder / file) == Readable::no;
                 return held ? decltype(changes.read(file, offset, size)){} : changes.read(file, offset, size);
             }();
-            if (held) return cannot_read(file), false;
+            // (Opened, and still not read: part of it locked, or a cloud folder's file that isn't on this computer just now. It is
+            // there, so it is no damaged save, whose copy would take its place.)
+            if (held || (!bytes && !changes.has(file) && readable(folder / file, true) != Readable::missing)) return cannot_read(file), false;
             if (!bytes) {
                 // A save cut short (its PARAM.SFO there, a file of it not: a copy that stopped part way, a file moved away)
                 // is an error the game is given, as a write that fails is: it stopped the game at every start, with no way
@@ -743,11 +745,43 @@ bool description_lost(const stdfs::path& folder) {
         std::string why;
         return read_description(folder / "PARAM.SFO", sfo, why) && !sfo;
     }
+    // (Only a file such as the game writes: what the system leaves in a folder, a desktop.ini or a .DS_Store, brought back a save
+    // the player had deleted.)
     for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
         std::error_code kind;
-        if (stdfs::is_regular_file(it->symlink_status(kind)) && !SaveChanges::temporary(it->path().filename())) return true;
+        if (stdfs::is_regular_file(it->symlink_status(kind)) && good_file_name(guest_filename(it->path()))) return true;
     }
     return false;
+}
+
+// Whether every file of a copy can be opened (each waited for, as the save's own are).
+bool copy_readable(const stdfs::path& copy) {
+    std::error_code error;
+    for (stdfs::directory_iterator it(copy, error), end; !error && it != end; it.increment(error))
+        if (readable(it->path()) == Readable::no) return false;
+    return !error;
+}
+
+// What a damaged save of `history` may be followed by: its copies, the newest first, and among them, by when they were made, the
+// saves found damaged before. One of those may be another disc's or another version's of the game, good to that one only: played
+// again, it finds its own save there, not one older.
+std::vector<stdfs::path> copies_of(const stdfs::path& history) {
+    std::vector<stdfs::path> copies;
+    const auto there = [](const stdfs::path& copy) {
+        std::error_code error;
+        return stdfs::is_directory(copy, error);
+    };
+    for (int n = 1; n <= SaveChanges::kHistory; ++n)
+        if (stdfs::path copy = history / std::to_string(n); there(copy)) copies.push_back(std::move(copy));
+    auto place = copies.begin();
+    for (int n = 1; n <= 3; ++n) {
+        stdfs::path copy = history / "damaged" / std::to_string(n);
+        if (!there(copy)) continue;
+        const auto made = copy_time(copy);
+        while (place != copies.end() && copy_time(*place) >= made) ++place;
+        place = copies.insert(place, std::move(copy)) + 1;
+    }
+    return copies;
 }
 
 // The game's own save, loaded as it starts. One found damaged, by the game itself or for a file of it that is gone, is
@@ -766,21 +800,17 @@ void load_with_copies(Cpu& c, const std::string& name, uint32_t buffer, uint32_t
     bool lost = false;
     {
         const ScopedBlocking blocking;
-        for (int n = 1; n <= SaveChanges::kHistory; ++n) {
-            std::error_code error;
-            stdfs::path copy = history / std::to_string(n);
-            if (stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
-        }
+        copies = copies_of(history);
         lost = !copies.empty() && description_lost(folder);
     }
     judge = !copies.empty();
     if (!lost && !load(folder)) return;
     for (const stdfs::path& copy : copies) {
-        const std::string number = qilin::utf8_path(copy.filename());
+        const std::string number = qilin::utf8_path(copy.lexically_relative(history));
         {
             const ScopedBlocking blocking;
             // (One that can't be opened now, or is damaged too, isn't tried: nothing is said of a copy as of the save.)
-            if (readable(copy / "PARAM.SFO") != Readable::yes || description_lost(copy)) continue;
+            if (readable(copy / "PARAM.SFO") != Readable::yes || !copy_readable(copy) || description_lost(copy)) continue;
         }
         qilin::rt::log("save data %s: damaged; the game is given copy %s of it (save-history)", name.c_str(), number.c_str());
         if (load(copy) || c.r[3] != kOk) continue;

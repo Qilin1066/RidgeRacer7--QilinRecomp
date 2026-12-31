@@ -179,6 +179,16 @@ int main() {
                       "rollback restores each of the five original history slots");
         }
 
+        {
+            // Held for a moment only, as a virus scanner looks at the copy just made: the save is made after it.
+            const HANDLE moment = CreateFileW((history / "3").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            check(moment != INVALID_HANDLE_VALUE, "hold a middle history directory");
+            std::thread scanner([&] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); CloseHandle(moment); });
+            check(rr7::keep_save_history(folder, history, 5), "a history slot held for a moment is waited for");
+            scanner.join();
+        }
+
         { std::ofstream initial(folder / "Z_LOCK"); initial << "old locked"; }
         SaveChanges changes(folder);
         check(changes.write("DATA", 0, u8("new first"), 9, true) &&
@@ -282,6 +292,20 @@ int main() {
                   rr7::save_restores_asked(histories).empty(),
               "and is done once it can be");
 #endif
+    }
+
+    // A damaged save whose copy can't be put in its place, start after start: it is kept once, and what was kept before stays.
+    {
+        const stdfs::path save = root / "again" / "SAVE", copy = root / "again" / "copy", damaged = root / "again" / "damaged";
+        stdfs::create_directories(save / "SECOND"), stdfs::create_directories(copy), stdfs::create_directories(damaged / "1");
+        std::ofstream(damaged / "1" / "DATA") << "an earlier one";
+        std::ofstream(save / "DATA") << "broken";
+        std::ofstream(copy / "DATA") << "broken", std::ofstream(copy / "SECOND") << "good";  // (a folder is in its way)
+        std::string why;
+        for (int start = 0; start < 4; ++start) check(!rr7::replace_damaged_save(save, copy, damaged, &why), "a copy that can't be written");
+        check(text(rr7::read_whole_file(damaged / "1" / "DATA")) == "broken" && text(rr7::read_whole_file(damaged / "2" / "DATA")) == "an earlier one" &&
+                  !stdfs::exists(damaged / "3"),
+              "the damaged save is kept once");
     }
 
     std::error_code ignored;

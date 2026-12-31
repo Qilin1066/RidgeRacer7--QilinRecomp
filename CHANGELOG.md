@@ -24,6 +24,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Fixed
 
 - Choosing a car no longer ends the game with error code 1 (#49, #54). It happened when the next car was ready before the last one was gone: scrolling through the cars in Arcade mode, or taking the second car in the Grand Prix. The change in 0.19.1 didn't mend it.
+- On a disc whose program differs from the American and the Japanese one, so that the change above can't be made in it, each load begins a moment later instead, and the last car is gone before the next is there. The log says so.
 - A picture's part the renderer can't draw is left out and named in the log. It ended the game, as in #43.
 - The same goes for everything else the game can ask of the graphics chip: a surface, a blend or a vertex format the renderer has not, vertices or textures that run off the end of memory, a command it doesn't know.
 - The on-screen keyboard, everything that needs PlayStation Network, and a few text and font functions no longer end the game when it asks for them: the keyboard counts as closed, the network as not connected.

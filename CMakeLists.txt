@@ -262,6 +262,20 @@ target_include_directories(ridgeracer7_car_scene_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_car_scene_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_car_scene_test COMMAND ridgeracer7_car_scene_test)
 set_tests_properties(ridgeracer7_car_scene_test PROPERTIES TIMEOUT 30)
+# The next car held back on a disc whose program isn't known (load_hold.hpp).
+add_executable(ridgeracer7_load_hold_test ridgeracer7/tests/load_hold_test.cpp)
+target_include_directories(ridgeracer7_load_hold_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_load_hold_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_load_hold_test COMMAND ridgeracer7_load_hold_test)
+set_tests_properties(ridgeracer7_load_hold_test PROPERTIES TIMEOUT 30)
+# The disturber of the game's timing, for test runs (disturb.hpp): off, though asked for, outside a timed run.
+add_executable(ridgeracer7_disturb_test ridgeracer7/tests/disturb_test.cpp)
+target_include_directories(ridgeracer7_disturb_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_disturb_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_disturb_test COMMAND ridgeracer7_disturb_test)
+add_test(NAME ridgeracer7_disturb_on_test COMMAND ridgeracer7_disturb_test on)
+set_tests_properties(ridgeracer7_disturb_test PROPERTIES ENVIRONMENT "RR7_DISTURB=7;RR7_DISK_SPEED=100" TIMEOUT 30)
+set_tests_properties(ridgeracer7_disturb_on_test PROPERTIES ENVIRONMENT "RR7_SECONDS=1;RR7_DISTURB=7:read;RR7_DISK_SPEED=100" TIMEOUT 30)
 # Which faults on a protected page are made again (fault_retry_test.cpp).
 add_executable(ridgeracer7_fault_retry_test ridgeracer7/tests/fault_retry_test.cpp)
 target_include_directories(ridgeracer7_fault_retry_test PRIVATE ridgeracer7/src)
@@ -293,6 +307,11 @@ add_executable(ridgeracer7_seldom_test ridgeracer7/tests/seldom_test.cpp ridgera
 target_include_directories(ridgeracer7_seldom_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_seldom_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_seldom_test COMMAND ridgeracer7_seldom_test)
+# A test run's commands (RR7_DRIVER), no game.
+add_executable(ridgeracer7_test_driver_test ridgeracer7/tests/test_driver_test.cpp)
+target_include_directories(ridgeracer7_test_driver_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_test_driver_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_test_driver_test COMMAND ridgeracer7_test_driver_test)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.

@@ -34,8 +34,10 @@
 #include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
+#include "disturb.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
+#include "load_hold.hpp"
 #include "machine.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "left_out.hpp"
@@ -509,6 +511,7 @@ void show(const DisplayBuffer& b, bool at_blank) {
     }
     timed(g_times.flip_ns, trace::kRsxFlip, [&] {
         ++g_flips;
+        load_hold::flipped();
         profile_flip(g_flips);
         profile_hitch_flip(g_flips);
         renderer_flush("a flip");
@@ -703,6 +706,7 @@ void report(Report what, uint32_t address, uint32_t value) {
     if (!address) return;  // (label_address: outside the labels)
     const bool label = what != Report::reference;
     if (!g_render.on) {
+        disturb::at(disturb::Place::rsx);
         renderer_flush(kReports[static_cast<size_t>(what)]);
         show_get();
         rsx_reported();  // (before the word: the game may act on it at once)
@@ -712,6 +716,7 @@ void report(Report what, uint32_t address, uint32_t value) {
     }
     g_render.push_report(
         [](RsxRenderThread& thread, const RsxRenderThread::Args& a, uint64_t seq) {
+            disturb::at(disturb::Place::rsx);
             renderer_flush(kReports[a[0]]);
             // (Read on past it: no report outstanding, as the Hold has it. Else the commands' thread is asleep at a hold until
             // this is done, and the report is outstanding until it begins that.)

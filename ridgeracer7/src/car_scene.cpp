@@ -3,12 +3,15 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "disturb.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -33,14 +36,20 @@ constinit std::atomic<uint32_t> g_scene;   // where the game's scene is, and the
 constinit std::atomic<uint32_t> g_models;
 thread_local Scene* t_aside = nullptr;     // the scene set aside this thread runs the game's code on
 
-// A development aid: RR7_CAR_SCENE=0 leaves the game's own way, which ends it.
+// A development aid: RR7_CAR_SCENE=0 leaves the game's own way, which ends it, and =unknown too, with what is done for a
+// disc whose program isn't known (load_hold.hpp).
 bool off() {
     static const bool is = [] {
         const char* const v = std::getenv("RR7_CAR_SCENE");
-        return v && v[0] == '0' && !v[1];
+        return v && (std::string_view(v) == "0" || std::string_view(v) == "unknown");
     }();
     return is;
 }
+
+// For the log of a run with the timing disturbed: how many frames the game has counted since a car was let go of, and when.
+constinit std::atomic<int> g_since;
+constinit std::atomic<int64_t> g_let_go;  // (0: none was yet)
+int64_t ms_now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int32_t load(const uint8_t* p) {
     return static_cast<int32_t>(uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3]);
@@ -123,14 +132,21 @@ void car_scene_create(uint8_t* m, uint64_t scene) {
 }
 
 void car_viewer_create(uint8_t* m, uint64_t scene) {
-    if (off()) return;
     uint8_t* const at = m + static_cast<uint32_t>(scene);
+    if (disturb::g_on)
+        qilin::rt::log("(cars) a viewer puts its car in %d frames (%lld ms) after the last one was let go of: %d until that is destroyed, which has %d parts; %zu aside", g_since.load(),
+                       static_cast<long long>(g_let_go.load() ? ms_now() - g_let_go.load() : -1), load(at), parts(at), car_scenes_aside());
+    if (off()) return;
     if (load(at) > 0 || parts(at) <= 0) return;
     store(at, kCountdown);
     set_aside(m, at, false);
 }
 
 void car_scene_frame(Cpu& c, GuestFn lifted) {
+    if (disturb::g_on) {
+        g_since.fetch_add(1, std::memory_order_relaxed);
+        if (load(c.mem + static_cast<uint32_t>(c.r[3])) == static_cast<int32_t>(kCountdown)) g_since = 1, g_let_go = ms_now();
+    }
     if (off()) return lifted(c);
     // (Said once, so a player's log shows that this disc's functions were found.)
     static std::atomic_flag said;

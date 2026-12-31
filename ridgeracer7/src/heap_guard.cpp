@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <string_view>
 
+#include "load_hold.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -29,8 +31,11 @@ uint64_t heap_blocks_left() { return g_left.load(std::memory_order_relaxed); }
 
 void lifted_places(bool cars_mended, const char* found) {
     qilin::rt::log("the program's places known: %s", found);
-    if (!cars_mended)
-        qilin::rt::log("(cars) this disc's program is another one than those known: a car chosen quickly in the menus may not be shown. Please report this log.");
+    // (A development aid: RR7_CAR_SCENE=unknown runs a known disc as one whose places weren't found.)
+    const char* const v = std::getenv("RR7_CAR_SCENE");
+    if (cars_mended && !(v && std::string_view(v) == "unknown")) return;
+    load_hold::g_on.store(true, std::memory_order_relaxed);
+    qilin::rt::log("(cars) this disc's program is another one than those known: each load begins a tenth of a second later, so that the menus' last car is gone before the next is there. Please report this log.");
 }
 
 }  // namespace rr7

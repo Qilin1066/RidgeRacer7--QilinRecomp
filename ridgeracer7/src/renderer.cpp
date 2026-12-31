@@ -5022,6 +5022,10 @@ void fsr3_end_scene(Renderer& r) {
     SurfaceEntry& colour = colour_it->second;
     SurfaceEntry& depth = depth_it->second;
     if (colour.cube) return;  // (a cube map's face: no picture for the screen)
+    // (A development aid: RR7_FSR3_REJECT=<n> has every one of them rejected, as by a driver that gives another depth, for n
+    // scenes of every 2 n.)
+    static const uint64_t reject = [] { const char* n = std::getenv("RR7_FSR3_REJECT"); return n ? std::strtoull(n, nullptr, 10) : 0; }();
+    if (reject && f.scenes / reject % 2) f.moved.clear();
     if (!colour.image.image || !depth.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h || depth.image.width < f.render_w ||
         depth.image.height < f.render_h)
         return;

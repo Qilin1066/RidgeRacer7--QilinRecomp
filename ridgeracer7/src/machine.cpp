@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "camera_constants.hpp"
 #include "guest_clock.hpp"
 #include "import_names.hpp"
 #include "kernel.hpp"
@@ -68,7 +69,6 @@ bool g_log_errors = false;
 // error (the music's decoder failing, a save's, a game data check's) never was.
 bool library_error(uint64_t r3) { return (static_cast<uint32_t>(r3) >> 24) == 0x80u && ((r3 >> 32) == 0 || (r3 >> 32) == 0xffffffffu); }
 float g_aspect_patch = 1.0f;
-constexpr uint32_t kStockDistance = std::bit_cast<uint32_t>(10000.0f);
 std::atomic<unsigned> g_draw_distance_patch{1};
 std::atomic<bool> g_draw_distance_adjusted{false};
 std::atomic<bool> g_draw_distance_live{false};
@@ -215,11 +215,17 @@ namespace {
 // The 16:9 the game's cameras are made with (a float), and where each known build keeps it: the race's views' and a view's
 // defaults' (the USA's 01.02 below; Japan's 01.02 has the same functions 0xa4 bytes on, reading it from 004b17b0 and
 // 004b18dc: 000cbe4c, 000cc1b8, 000cff9c).
-constexpr uint32_t kAspect16By9 = 0x3FE38E39u;
-constexpr std::array<std::array<uint32_t, 2>, 2> kCameraAspects{{{0x004B17A8u, 0x004B18D4u}, {0x004B17B0u, 0x004B18DCu}}};
-// The scene depth limit (the race setup and its scene allocator), and the
-// far clip value read at camera construction. Both are 10,000 in these builds.
-constexpr std::array<std::array<uint32_t, 2>, 2> kCameraDistances{{{0x004B1788u, 0x004B18E4u}, {0x004B1790u, 0x004B18ECu}}};
+// The distances: the scene depth limit (the race setup and its scene allocator), 004b1788 in the USA's, and the far clip
+// value read at camera construction, 004b18e4: both 10,000.
+// Found in whatever program it is (camera_constants.hpp), Europe's among them: a table of the two builds' addresses held
+// that disc to 16:9 (#53).
+CameraConstants camera_constants(const qilin::Elf& elf) {
+    std::vector<ProgramPart> parts;
+    for (const qilin::ElfSegment& s : elf.segments())
+        if (s.type == qilin::kPtLoad && s.file_size)
+            if (const auto bytes = elf.bytes_at(s.address, s.file_size); !bytes.empty()) parts.push_back({static_cast<uint32_t>(s.address), bytes});
+    return find_camera_constants(parts);
+}
 }  // namespace
 
 // The lifted loads run on the PPU threads. Select the current value at each load without writing shared guest data.
@@ -250,12 +256,17 @@ void update_camera_draw_distance(uint8_t* memory, uint32_t camera) {
 }
 
 bool camera_aspect_known(const qilin::Elf& elf) {
-    return std::ranges::any_of(kCameraAspects, [&](const std::array<uint32_t, 2>& places) {
-        return std::ranges::all_of(places, [&](uint32_t at) {
-            const auto bytes = elf.bytes_at(at, 4);
-            return bytes.size() == 4 && (uint32_t{bytes[0]} << 24 | uint32_t{bytes[1]} << 16 | uint32_t{bytes[2]} << 8 | bytes[3]) == kAspect16By9;
-        });
-    });
+    const CameraConstants found = camera_constants(elf);
+    if (!found.known) {
+        std::string places;
+        for (const uint32_t at : found.candidates) {
+            char word[16];
+            std::snprintf(word, sizeof word, " %08x", at);
+            places += word;
+        }
+        qilin::rt::log("widescreen: none of the places where this program holds 16:9 is known to be its cameras':%s", places.empty() ? " it holds none" : places.c_str());
+    }
+    return found.known;
 }
 
 static std::atomic<bool> g_little_time{false};
@@ -400,15 +411,8 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     }
     g_draw_distance_live.store(false, std::memory_order_relaxed);
     g_draw_distance_addresses = {};
-    for (size_t i = 0; i < kCameraDistances.size(); ++i) {
-        const auto stock_word = [&](uint32_t address, uint32_t expected) {
-            return elf.bytes_at(address, 4).size() == 4 && load32(address) == expected;
-        };
-        if (!std::ranges::all_of(kCameraAspects[i], [&](uint32_t a) { return stock_word(a, kAspect16By9); }) ||
-            !std::ranges::all_of(kCameraDistances[i], [&](uint32_t a) { return stock_word(a, kStockDistance); })) continue;
-        g_draw_distance_addresses = kCameraDistances[i];
-        break;
-    }
+    const CameraConstants cameras = camera_constants(elf);
+    if (cameras.known) g_draw_distance_addresses = cameras.distances;
     const auto draw_distance = g_draw_distance_patch.load(std::memory_order_acquire);
     if (draw_distance > 1) {
         if (g_draw_distance_addresses[0]) {
@@ -422,18 +426,14 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     // Widescreen: the 16:9 the game's cameras are made with: the race's views (fn_000CBD08, fn_000CC078) and a view's
     // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,
     // x as cot(fov / 2) / aspect: a wider aspect sees wider, the height kept. Checked to be the game's own first.
-    // (Each build's place, Japan's too: the USA's alone stopped the Japanese disc with widescreen on. main.cpp keeps a build
-    // whose place isn't known at 16:9: camera_aspect_known.)
+    // (main.cpp keeps a program whose cameras aren't found at 16:9: camera_aspect_known.)
     if (g_aspect_patch > 1.0f) {
         const float aspect = 16.0f / 9.0f * g_aspect_patch;
         uint32_t bits = 0;
         std::memcpy(&bits, &aspect, 4);
-        const auto places = std::ranges::find_if(kCameraAspects, [](const std::array<uint32_t, 2>& at) {
-            return std::ranges::all_of(at, [](uint32_t a) { return load32(a) == kAspect16By9; });
-        });
-        if (places == kCameraAspects.end()) fatal("the game's camera aspect isn't where widescreen looks for it: widescreen can't be had");
-        for (const uint32_t at : *places) store32(at, bits);
-        qilin::rt::log("widescreen: the game's cameras made with an aspect of %.4f", static_cast<double>(aspect));
+        if (!cameras.known) fatal("the game's camera aspect isn't where widescreen looks for it: widescreen can't be had");
+        for (const uint32_t at : cameras.aspects) store32(at, bits);
+        qilin::rt::log("widescreen: the game's cameras made with an aspect of %.4f (at %08x and %08x)", static_cast<double>(aspect), cameras.aspects[0], cameras.aspects[1]);
     }
 
     // The imports: each slot is given a descriptor whose code address is the import's own, in a

@@ -222,8 +222,7 @@ void set_audio_extra_latency(unsigned ms);
 void set_aspect_patch(float wide);
 void set_draw_distance_patch(unsigned multiplier);
 bool draw_distance_live();
-// Whether this program's cameras' 16:9 is where widescreen looks for it (each known build's place: the USA's and Japan's
-// 01.02, Asia's being Japan's program). Another build is played at 16:9 rather than stopped.
+// Whether this program's cameras' 16:9 is found (camera_constants.hpp). One whose isn't is played at 16:9 rather than stopped.
 bool camera_aspect_known(const qilin::Elf& elf);
 void audio_report();
 // The console's time zone and summer time, in minutes (sysutil.cpp's settings).

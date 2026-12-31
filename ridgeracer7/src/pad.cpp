@@ -142,7 +142,7 @@ bool valid_port(Cpu& c, uint32_t port, bool arguments_valid = true) {
 
 bool connected(Cpu& c, uint32_t port, bool arguments_valid = true) {
     if (!valid_port(c, port, arguments_valid)) return false;
-    if (port != 0) {
+    if (port != 0 || g_hidden) {
         c.r[3] = kNoDevice;
         return false;
     }
@@ -295,6 +295,7 @@ void hide_pad(bool hidden) {
     const std::lock_guard lock(g_mutex);
     if (g_hidden == hidden) return;
     g_hidden = hidden;
+    g_tapped1 = g_tapped2 = 0;  // (what was pressed on the wheel meanwhile isn't pressed again, all at once, as it goes)
     g_changed_assignment = true;
     g_report_again = true;
 }

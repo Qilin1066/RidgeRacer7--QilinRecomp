@@ -14,7 +14,8 @@ namespace {
 SDL_Haptic device;
 int references = 0, opened = 0, runs = 0, updates = 0, next = 0;
 Uint32 features = SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SPRING | SDL_HAPTIC_DAMPER;
-bool update_ok = true, create_ok = true;
+bool update_ok = true, create_ok = true, run_ok = true;
+size_t room = 16;  // how many effects the wheel holds
 struct Made {
     SDL_HapticEffect effect;
     bool playing;
@@ -34,6 +35,8 @@ const Made* of(Uint16 type) {
 }  // namespace
 
 bool SDLCALL SDL_ClearError() { return true; }
+bool SDLCALL SDL_SetError(const char*, ...) { return false; }
+Uint16 SDLCALL SDL_GetJoystickVendor(SDL_Joystick*) { return 0x0eb7; }
 Uint64 SDLCALL SDL_GetTicks() { return 0; }
 bool SDLCALL SDL_JoystickConnected(SDL_Joystick*) { return true; }
 SDL_JoystickType SDLCALL SDL_GetJoystickType(SDL_Joystick*) { return SDL_JOYSTICK_TYPE_WHEEL; }
@@ -44,7 +47,7 @@ SDL_Haptic* SDLCALL SDL_OpenHapticFromJoystick(SDL_Joystick*) { ++opened; return
 void SDLCALL SDL_CloseHaptic(SDL_Haptic*) { expect(made.empty(), "effects given back first"); --opened; }
 Uint32 SDLCALL SDL_GetHapticFeatures(SDL_Haptic*) { return features; }
 SDL_HapticEffectID SDLCALL SDL_CreateHapticEffect(SDL_Haptic*, const SDL_HapticEffect* e) {
-    if (!create_ok) return -1;
+    if ((!create_ok && e->type == SDL_HAPTIC_CONSTANT) || made.size() >= room) return -1;
     made[next] = {*e, false};
     return next++;
 }
@@ -56,6 +59,7 @@ bool SDLCALL SDL_UpdateHapticEffect(SDL_Haptic*, SDL_HapticEffectID id, const SD
 }
 bool SDLCALL SDL_RunHapticEffect(SDL_Haptic*, SDL_HapticEffectID id, Uint32 times) {
     expect(times == 1, "never for ever");
+    if (!run_ok) return false;
     ++runs;
     return made.at(id).playing = true;
 }
@@ -117,5 +121,61 @@ int main() {
     expect(player.is_open(), "another device unplugged");
     player.unplug(7);
     expect(!player.is_open() && made.empty() && !opened && !references, "all given back");
+
+    // A wheel that holds one effect, and has the spring already as the first push comes.
+    update_ok = create_ok = true;
+    room = 1;
+    expect(player.open(&wheel), "opened again");
+    f = {};
+    f.spring = {true, 0, 0, 1, 1, 1, 1};
+    player.play(f, 1, false, 2000);
+    expect(of(SDL_HAPTIC_SPRING)->playing, "the spring in the one place");
+    f.push = 0.5f;
+    for (Uint64 now = 2010; now < 9000; now += 10) player.play(f, 1, false, now);
+    expect(of(SDL_HAPTIC_CONSTANT) && of(SDL_HAPTIC_CONSTANT)->playing, "makes room for the push");
+    room = 16;
+    for (Uint64 now = 9000; now < 15000; now += 10) player.play(f, 1, false, now);
+    expect(of(SDL_HAPTIC_SPRING) && of(SDL_HAPTIC_SPRING)->playing, "what was refused is asked for again, seconds later");
+    // Another program had the wheel for a while: SDL takes it back at an update, not at a run.
+    run_ok = false;
+    const int before = updates;
+    player.play(f, 1, false, 15600);
+    player.play(f, 1, false, 15610);
+    expect(updates > before, "sent whole after a run that failed");
+    run_ok = true;
+    for (Uint64 now = 15620; now < 22000; now += 10) player.play(f, 1, false, now);
+    expect(of(SDL_HAPTIC_CONSTANT)->playing && of(SDL_HAPTIC_SPRING)->playing, "and it plays on");
+    f.damper = {true, 0, 0, -1, 0.5f, 1, 1};
+    player.play(f, 1, false, 22010);
+    expect(of(SDL_HAPTIC_DAMPER)->effect.condition.left_coeff[0] == 0 && of(SDL_HAPTIC_DAMPER)->effect.condition.right_coeff[0] == 16384,
+           "a damper never drives the wheel on");
+    player.close();
+    expect(made.empty() && !opened && !references, "all given back again");
+    expect(WheelForcePlayer::ends_with_program(0x046d, false) && !WheelForcePlayer::ends_with_program(0x046d, true) &&
+           WheelForcePlayer::ends_with_program(0x0eb7, true), "no force that would outlive the program");
+
+    // When they are played, and how much of them.
+    qilin::host::WheelForceGate gate;
+    uint64_t pictures = 1, now = 100000;
+    const auto look = [&](float push, bool held = false) {
+        WheelForces asked;
+        asked.push = push, asked.spring.on = true;
+        const float part = gate.look(asked, held, pictures, now);
+        return part * asked.push;
+    };
+    const auto drive = [&](int frames) {
+        float last = 0;
+        for (int i = 0; i < frames; ++i) ++pictures, now += 16, last = look(i & 1 ? 1.0f : 0.99f);
+        return last;
+    };
+    expect(look(1) == 0 && drive(10) < 0.2f && drive(80) > 0.98f, "from nothing up to all of it in a second");
+    now += 400;
+    expect(look(1) > 0.98f, "a late picture");
+    now += 200;
+    expect(look(1) == 0, "no new picture: the game loads or hangs, and nothing pushes");
+    expect(drive(5) < 0.2f && drive(80) > 0.98f, "gently again");
+    expect(look(1, true) == 0 && drive(5) < 0.2f && drive(80) > 0.98f, "and after the menu, the pause and another window");
+    for (int i = 0; i < 250; ++i) ++pictures, now += 16, look(0.7f);
+    expect(look(0.7f) == 0 && look(0.6f) > 0.5f, "a push nobody takes back ends, the next one plays");
     std::puts("ok");
 }

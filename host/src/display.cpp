@@ -1019,6 +1019,11 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#if !defined(__APPLE__)
+        // Logitech's wheels by the system's driver, not by SDL's own: that one ends a force on a thread of this program's,
+        // so a wheel would go on pushing after a crash (wheel_force.hpp). (Windows' build of SDL has it off by itself.)
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "0");
+#endif
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) use_controller_db(SDL_GetBasePath());  // (the caller's folder first)

@@ -88,7 +88,9 @@ private:
 };
 
 // Plays a game's forces (wheel_effects.hpp) on a wheel, on the window's thread. Every effect sent ends by itself within a
-// second unless it is sent again, so a program that hangs or dies never leaves the wheel pushing.
+// second unless it is sent again, by the system's or the wheel's own driver, so a program that hangs or dies never leaves
+// the wheel pushing. (SDL's own driver for Logitech's wheels ends them on a thread of the program's, which dies with it:
+// display.cpp has it off, and where it is all there is, on a Mac, those wheels are given no forces.)
 class WheelForcePlayer {
 public:
     WheelForcePlayer() = default;
@@ -98,11 +100,22 @@ public:
 
     static constexpr Uint32 kPushLength = 500, kConditionLength = 1000;  // ms; each is played again at half of it
     static constexpr Uint64 kBetween = 8;                                // ms between two changes of one effect
+    static constexpr Uint64 kAskAgain = 5000;                            // ms until an effect refused three times is tried again
+    static constexpr bool ends_with_program(Uint16 vendor, bool mac) { return !mac || vendor != 0x046d; }
 
     // False (closed again) if the wheel can't be given a constant force: SDL_GetError says why, or is empty.
     bool open(SDL_Joystick* wheel) {
         close();
         SDL_ClearError();
+#if defined(__APPLE__)
+        constexpr bool mac = true;
+#else
+        constexpr bool mac = false;
+#endif
+        if (wheel && !ends_with_program(SDL_GetJoystickVendor(wheel), mac)) {
+            SDL_SetError("on a Mac a Logitech wheel would go on pushing if the game stopped");
+            return false;
+        }
         if (!wheel || !SDL_InitSubSystem(SDL_INIT_HAPTIC)) return false;
         haptic_ = SDL_OpenHapticFromJoystick(wheel);
         if (!haptic_) {
@@ -172,6 +185,7 @@ private:
         bool playing = false;
         Uint64 started = 0, changed = 0;
         unsigned refused = 0;  // in a row
+        Uint64 refused_at = 0;
     };
 
     static Sint16 level(float v) { return std::isfinite(v) ? static_cast<Sint16>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)) : Sint16{0}; }
@@ -186,8 +200,10 @@ private:
         const auto saturation = [&](float most) { return static_cast<Uint16>(std::lround(std::clamp(most * strength, 0.0f, 1.0f) * 65535.0f)); };
         e.condition.right_sat[0] = saturation(c.most_right);
         e.condition.left_sat[0] = saturation(c.most_left);
-        e.condition.right_coeff[0] = level(c.right * strength);
-        e.condition.left_coeff[0] = level(c.left * strength);
+        // (A damper or friction below 0 would drive the wheel on, faster and faster: none instead.)
+        const float least = type == SDL_HAPTIC_SPRING ? -1.0f : 0.0f;
+        e.condition.right_coeff[0] = level(std::max(c.right, least) * strength);
+        e.condition.left_coeff[0] = level(std::max(c.left, least) * strength);
         // (The dead band's whole width, 65535 the whole turn, and its middle.)
         e.condition.deadband[0] = static_cast<Uint16>(std::lround(std::clamp((c.to - c.from) / 2, 0.0f, 1.0f) * 65535.0f));
         e.condition.center[0] = level((c.from + c.to) / 2);
@@ -200,10 +216,18 @@ private:
             effect.playing = false;
             return;
         }
-        if (effect.refused >= 3) return;  // the driver won't have it: not asked for ever
+        if (effect.refused >= 3) {  // the driver won't have it: asked only now and then
+            if (now - effect.refused_at < kAskAgain) return;
+            effect.refused = 2;
+        }
         if (effect.id < 0) {
             effect.id = SDL_CreateHapticEffect(haptic_, &e);
-            if (effect.id < 0) return refuse(effect);
+            // (A wheel that holds one effect or two: the push is what a race is felt by, so the others make room for it.)
+            if (effect.id < 0 && &effect == &push_ && make_room(now)) {
+                effect.id = SDL_CreateHapticEffect(haptic_, &e);
+                if (effect.id < 0) friction_.refused = damper_.refused = spring_.refused = 0;  // (room wasn't it: they come back at once)
+            }
+            if (effect.id < 0) return refuse(effect, now);
             effect.sent = e;
             effect.changed = now;
         } else if (std::memcmp(&e, &effect.sent, sizeof e) != 0) {
@@ -212,7 +236,7 @@ private:
                 SDL_DestroyHapticEffect(haptic_, effect.id);  // (made anew at the next call, stopped meanwhile)
                 effect.id = -1;
                 effect.playing = false;
-                return refuse(effect);
+                return refuse(effect, now);
             }
             effect.sent = e;
             effect.changed = now;
@@ -220,14 +244,28 @@ private:
         if (effect.playing && now - effect.started < length / 2) return;
         if (!SDL_RunHapticEffect(haptic_, effect.id, 1)) {
             effect.playing = false;
-            return refuse(effect);
+            std::memset(&effect.sent, 0, sizeof effect.sent);  // (sent whole at the next call: SDL takes a lost wheel back only then)
+            return refuse(effect, now);
         }
         effect.playing = true;
         effect.started = now;
         effect.refused = 0;
     }
-    void refuse(Effect& effect) {
+    // The effects that aren't the push given back, and not asked for again for a while. False if there were none.
+    bool make_room(Uint64 now) {
+        bool any = false;
+        for (Effect* e : {&friction_, &damper_, &spring_}) {
+            if (e->id < 0) continue;
+            SDL_DestroyHapticEffect(haptic_, e->id);
+            *e = {};
+            e->refused = 3, e->refused_at = now;
+            any = true;
+        }
+        return any;
+    }
+    void refuse(Effect& effect, Uint64 now) {
         ++effect.refused;
+        effect.refused_at = now;
         ++refused_;
     }
 

@@ -951,6 +951,8 @@ int main(int argc, char** argv) {
     };
     // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
     const auto hide_window = [&] {
+        display.stop_wheel_force_test();
+        display.use_wheel_forces(false);  // (no push goes on while the last things are written)
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
         if (auto* const window = static_cast<SDL_Window*>(display.sdl_window())) SDL_HideWindow(window);
 #endif
@@ -1261,9 +1263,11 @@ int main(int argc, char** argv) {
                 wheel.digital1 = current.digital1, wheel.digital2 = current.digital2;  // (let_go's and RR7_PRESS's)
                 rr7::set_wheel_state(wheel);
             }
+            static qilin::host::WheelForceGate gate;
+            qilin::host::WheelForces asked = rr7::wheel_forces();
+            const float part = gate.look(asked, !forces || menu.is_open() || rr7::pause_requested() || !display.focused(), flips, SDL_GetTicks());
             if (forces)
-                display.play_wheel_forces(menu.is_open() || rr7::pause_requested() ? qilin::host::WheelForces{} : rr7::wheel_forces(),
-                                          static_cast<float>(settings.wheel_force_strength) / 100.0f, settings.wheel_force_reverse);
+                display.play_wheel_forces(asked, part * static_cast<float>(settings.wheel_force_strength) / 100.0f, settings.wheel_force_reverse);
             if (current != published_pad) {
                 rr7::set_pad_state(current);
                 published_pad = current;

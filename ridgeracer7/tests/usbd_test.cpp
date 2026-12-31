@@ -136,7 +136,7 @@ void steering_wheel() {
     constexpr uint8_t push[8] = {0x11, 0x08, 0xff, 0x80};
     std::copy(std::begin(push), std::end(push), memory.begin() + output);
     expect(usb("cellUsbdInterruptTransfer", out_pipe, output, 8, sent, 9) == 0 && soon([&] { return writes == 1; }) &&
-           rr7::wheel_forces().push == 1.0f, "What the game sends to the motor is read");
+           rr7::wheel_forces().push == -1.0f, "What the game sends to the motor is read");
     const uint32_t first = device;
     rr7::set_wheel(false);
     expect(soon([&] { return detached == 1 && !pad_hidden; }) && !rr7::wheel_read() && rr7::wheel_forces() == qilin::host::WheelForces{} &&

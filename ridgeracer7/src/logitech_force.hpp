@@ -2,6 +2,10 @@
 // forces they ask for. Seven bytes each: the first has the force slots it is for in its high half (four slots, a bit
 // each) and what to do in its low half; a force's kind and its numbers follow.
 //
+// What is read here is what the game's own library writes, from its code (the USA program's from 0x3A0308 on: the
+// start and the stops, pushes of kind 8, springs of kinds 1 and 11, dampers of kinds 2 and 12), and nothing else: a
+// command it hasn't is left out and said in the log.
+//
 // No SDL and no guest memory here: logitech_force_test.cpp checks it.
 #pragma once
 
@@ -28,28 +32,14 @@ public:
                 if (slots >> i & 1u) change(forces_[i]);
         };
         switch (b[0] & 0x0f) {
-        case 0x0:  // loaded, not started
-        case 0x1:  // loaded and started
-        case 0xc:  // its numbers changed
+        case 0x1:  // loaded and started, or its numbers changed as it plays
             if (!known(b[1])) return false;
-            each([&](Force& f) {
-                f.bytes = b;
-                if ((b[0] & 0x0f) == 0x1) f.playing = true;
-            });
+            each([&](Force& f) { f.bytes = b, f.playing = true; });
             return true;
-        case 0x2: each([](Force& f) { f.playing = true; }); return true;
         case 0x3: each([](Force& f) { f.playing = false; }); return true;
         case 0x4: centring_ = true; return true;
         case 0x5: centring_ = false; return true;
-        case 0xe:  // the wheel's own centring: how steep each way, and the most
-            centring_bytes_ = b;
-            return true;
-        case 0x8:  // the wheel's mode and range
-        case 0x9:  // its lights
-        case 0xa:  // its watchdog
-        case 0xd:  // its loop's pace
-        case 0xf:  // its dead band
-            return true;
+        case 0x8: return true;  // the wheel's range
         default: return false;
         }
     }
@@ -76,7 +66,6 @@ public:
             Condition c;
             c.on = true;
             switch (b[1]) {
-            case 0x00: out.push += push(b[2 + i]); break;                // a level for each slot
             case 0x08: out.push += push(b[i & 1u ? 3 : 2]); break;       // two levels: slots 1 and 3, slots 2 and 4
             case 0x01:  // a spring between two places, 8 bits each
                 c.from = place(b[2], 255), c.to = place(b[3], 255);
@@ -84,8 +73,8 @@ public:
                 c.most_left = c.most_right = part(b[6]);
                 put(out.spring, c);
                 break;
-            case 0x0b:  // the same, 11 bits
-                c.from = place(b[2] * 8u + (b[5] >> 1 & 7u), 2047), c.to = place(b[3] * 8u + (b[5] >> 5 & 7u), 2047);
+            case 0x0b:  // the same with sixteen steps of steepness
+                c.from = place(b[2], 255), c.to = place(b[3], 255);
                 c.left = steep(b[4] & 15u, 15, b[5] & 1u), c.right = steep(b[4] >> 4, 15, b[5] >> 4 & 1u);
                 c.most_left = c.most_right = part(b[6]);
                 put(out.spring, c);
@@ -99,19 +88,10 @@ public:
                 c.most_left = c.most_right = part(b[6]);
                 put(out.damper, c);
                 break;
-            case 0x0e:
-                c.left = part(b[2]), c.right = part(b[3]);
-                c.most_left = c.most_right = part(b[4]);
-                if (b[5] & 0x01u) c.left = -c.left;
-                if (b[5] & 0x10u) c.right = -c.right;
-                put(out.friction, c);
-                break;
-            case 0x03: put(out.spring, centring(b, 7)); break;
-            case 0x0d: put(out.spring, centring(b, 15)); break;
             default: break;
             }
         }
-        if (centring_ && !out.spring.on) out.spring = centring(centring_bytes_, centring_bytes_[1] == 0x0d ? 15 : 7);
+        if (centring_ && !out.spring.on) out.spring = {true, 0, 0, 0.5f, 0.5f, 1, 1};  // (a gentle one: *a stated choice*)
         out.push = std::clamp(out.push, -1.0f, 1.0f);
         return out;
     }
@@ -124,25 +104,17 @@ private:
 
     static bool known(uint8_t kind) {
         switch (kind) {
-        case 0x00: case 0x01: case 0x02: case 0x03: case 0x08: case 0x0b: case 0x0c: case 0x0d: case 0x0e: return true;
+        case 0x01: case 0x02: case 0x08: case 0x0b: case 0x0c: return true;
         default: return false;
         }
     }
-    // 0x80 is no force; above it to the right.
-    static float push(uint8_t level) { return std::clamp((static_cast<float>(level) - 128.0f) / 127.0f, -1.0f, 1.0f); }
-    // A spring about the middle: each way's steepness and the most of both.
-    static qilin::host::WheelForces::Condition centring(const std::array<uint8_t, 7>& b, unsigned most) {
-        qilin::host::WheelForces::Condition c;
-        c.on = true;
-        c.left = static_cast<float>(std::min<unsigned>(b[2], most)) / static_cast<float>(most);
-        c.right = static_cast<float>(std::min<unsigned>(b[3], most)) / static_cast<float>(most);
-        c.most_left = c.most_right = static_cast<float>(b[4]) / 255.0f;
-        return c;
-    }
+    // 0x80 is no force, below it is to the right, above it to the left: so the wheel's bytes are described in public
+    // (wiibrew.org, Logitech USB steering wheel), and so the game knocks the wheel away from a wall: above 0x80 as the car
+    // runs into the one on its right, below as into the one on its left (tried with RR7_WHEEL=1).
+    static float push(uint8_t level) { return std::clamp((128.0f - static_cast<float>(level)) / 127.0f, -1.0f, 1.0f); }
 
     std::array<Force, 4> forces_{};
     bool centring_ = false;
-    std::array<uint8_t, 7> centring_bytes_{0xfe, 0x03, 0x04, 0x04, 0xff, 0, 0};  // (until the game sets it: a gentle one)
 };
 
 }  // namespace rr7

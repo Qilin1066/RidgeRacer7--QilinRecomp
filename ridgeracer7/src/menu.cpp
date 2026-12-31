@@ -31,6 +31,7 @@
 #include "pause.hpp"
 #include "phone.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/path.hpp"
@@ -318,7 +319,7 @@ void save_settings_later(const std::filesystem::path& folder, const Settings& s,
 }
 
 void Menu::save() {
-    s_.fullscreen = display_.fullscreen();
+    if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
     if (!s_.save_allowed) return notify("Settings changes won't be saved this run: a copy of the damaged settings file couldn't be kept.");
     // On screen too, when it fails: a full disk, or the file held by a sync client or a virus scanner, and the player
     // thought the changes kept (as Toy Commander's).
@@ -1546,9 +1547,9 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_MENU_HANDHELD)
     ImGui::SeparatorText("Window");
-    bool full = display_.fullscreen();
+    bool full = qilin::host::steam_game_mode() ? s_.fullscreen : display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        display_.set_fullscreen(full);
+        if (!qilin::host::steam_game_mode()) display_.set_fullscreen(full);  // (there for the desktop only: a window would be blurred)
         s_.fullscreen = full;
     }
     {

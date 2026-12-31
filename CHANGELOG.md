@@ -38,6 +38,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The button that closes the menu no longer counts in the game as well.
 - Android: turning the phone's bold text on or off no longer ends the game, and Android offers to keep your saves when the app is uninstalled.
 - Android: the game also opens full screen after an update straight from 0.19.1 or an earlier version (#51).
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
 
 ## [0.19.2] - 2026-12-29
 

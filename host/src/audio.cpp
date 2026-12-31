@@ -35,6 +35,7 @@ struct AudioOut::Pulls {
     // (Counted without a lock: the card's thread never waits for the mixer's.)
     std::atomic<uint32_t> pulls{0}, underruns{0};
     std::atomic<uint64_t> short_frames{0};
+    PlayingDevice card;  // its format, as its requests last had it
 };
 
 // A stream being opened. The system can take half a second and more over it (a Bluetooth headset, a driver waking up), so
@@ -100,11 +101,17 @@ struct StreamLock {
     ~StreamLock() { if (locked) SDL_UnlockAudioStream(stream); }
 };
 
-size_t buffer_frames_at_rate(SDL_AudioDeviceID device, unsigned rate) {
-    SDL_AudioSpec card{};
+// The device `stream` plays on, as it is now. While playing only from its own callback, which has the device
+// (playing_device.hpp).
+PlayingDevice::Format device_of(SDL_AudioStream* stream) {
+    SDL_AudioSpec spec{};
     int frames = 0;
-    if (!SDL_GetAudioDeviceFormat(device, &card, &frames) || card.freq <= 0 || frames <= 0) return 0;
-    return static_cast<size_t>(std::llround(double(frames) * double(rate) / double(card.freq)));
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &spec, &frames)) return {};
+    return {spec.freq, frames, spec.channels};
+}
+size_t buffer_frames_at_rate(const PlayingDevice::Format& card, unsigned rate) {
+    if (!card.known()) return 0;
+    return static_cast<size_t>(std::llround(double(card.frames) * double(rate) / double(card.rate)));
 }
 
 // Called by SDL on the card's thread before it takes from the stream, with the stream locked (SDL's locks are
@@ -114,6 +121,7 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     auto& p = *static_cast<AudioOut::Pulls*>(userdata);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
     p.alive.fetch_add(1, std::memory_order_relaxed);
+    p.card.set(device_of(stream));
     p.last_frames.store(static_cast<uint32_t>(std::max(total, 0) / kFrameBytes), std::memory_order_relaxed);
     int short_bytes = 0;
     if (p.expecting.load(std::memory_order_relaxed)) {
@@ -258,8 +266,9 @@ bool AudioOut::adopt(Opening& opening) {
     const SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream_);
     device_state_.store(opened, std::memory_order_release);
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
-    device_frames_ = buffer_frames_at_rate(opened, rate_);
-    limit_band(opened);
+    device_frames_ = 0;
+    pulls_->card.set(device_of(stream_));  // (just opened)
+    take_card();
     pulls_->last_frames.store(0, std::memory_order_relaxed);
     pulls_->expecting.store(false, std::memory_order_relaxed);
     started_ = false;
@@ -327,18 +336,16 @@ bool AudioOut::ready() {
             uint64_t was = device_state_.load(std::memory_order_relaxed);
             const bool moved_on = !(was & kDeviceRemoved) && static_cast<uint32_t>(was) != on;
             if (moved_on) device_state_.compare_exchange_strong(was, on, std::memory_order_relaxed);
-            limit_band(on);
-            if (const size_t frames = buffer_frames_at_rate(on, rate_); frames && (moved_on || frames != device_frames_)) {
-                device_frames_ = frames;
-                pulls_->last_frames.store(0, std::memory_order_relaxed);  // (until the new one has asked)
-            }
+            const size_t before = device_frames_;
+            take_card();
+            if (moved_on || before != device_frames_) pulls_->last_frames.store(0, std::memory_order_relaxed);  // (until the new one has asked)
         }
         const uint32_t alive = pulls_->alive.load(std::memory_order_relaxed);
         const bool moved = alive != alive_seen_;
         alive_seen_ = alive;
         // (A long time since the last look: this thread didn't run either, the game paused or the PC asleep: not the card's fault.)
         if (moved || since > seconds(2)) silent_ = 0;
-        else if (++silent_ >= 2) lost("stopped taking sound (unplugged?)", false);
+        else if (++silent_ >= (device_.empty() ? kSilentLooksOnDefault : kSilentLooks)) lost("stopped taking sound (unplugged?)", false);
     }
     // On the default while the device chosen by name is away (lost, or not there at the start): looked for every three
     // seconds and gone back to once it is there again, where the default was kept until the game was restarted.
@@ -383,10 +390,12 @@ const int16_t* AudioOut::gained(const int16_t* lr, size_t frames) {
     return gained_.data();
 }
 
-// The band the card can play (AudioBandLimit), for the rate it is given sound at now.
-void AudioOut::limit_band(uint32_t device) {
-    SDL_AudioSpec card{};
-    if (SDL_GetAudioDeviceFormat(device, &card, nullptr) && card.freq > 0) band_limit_.set(rate_, static_cast<unsigned>(card.freq));
+// The card as its own thread last had it, for the rate it is given sound at now: its buffer, in this stream's frames, and
+// the band it can play (AudioBandLimit).
+void AudioOut::take_card() {
+    const PlayingDevice::Format card = pulls_->card.get();
+    if (const size_t frames = buffer_frames_at_rate(card, rate_)) device_frames_ = frames;
+    if (card.rate > 0) band_limit_.set(rate_, static_cast<unsigned>(card.rate));
 }
 bool AudioOut::send(const int16_t* lr, size_t frames) {
     return SDL_PutAudioStreamData(stream_, band_limit_.process(lr, frames, 2), static_cast<int>(frames * 4));
@@ -413,7 +422,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
                         !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f))) {
             lost("can't change its rate");
         }
-        if (stream_) device_frames_ = buffer_frames_at_rate(SDL_GetAudioStreamDevice(stream_), rate_), limit_band(SDL_GetAudioStreamDevice(stream_));
+        if (stream_) take_card();
         smoothed_ms_ = kTargetMs;
         ratio_ = 1.0;
         ratio_ppm_.store(1000000, std::memory_order_relaxed);

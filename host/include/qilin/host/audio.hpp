@@ -34,6 +34,7 @@
 
 #include "qilin/host/audio_band_limit.hpp"
 #include "qilin/host/audio_shape.hpp"
+#include "qilin/host/playing_device.hpp"
 
 struct SDL_AudioStream;
 
@@ -114,7 +115,7 @@ private:
     bool ready();
     const int16_t* gained(const int16_t* lr, size_t frames);
     bool send(const int16_t* lr, size_t frames);
-    void limit_band(uint32_t device);
+    void take_card();  // its buffer in this stream's frames, and the band it can play
 
     std::string wanted_;  // the device asked for by name ("": the default)
     std::string device_;  // the device asked for by name and found ("": the default)

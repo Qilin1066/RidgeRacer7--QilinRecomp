@@ -4,6 +4,7 @@
 // and plays it to nowhere), so no sound card is needed and nothing is heard.
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -282,6 +283,33 @@ int main() {
             out.put(block.data(), kBlock);
             check(out.playing() && out.take_notes().empty(), "a late removal event leaves the replacement device alone");
         }
+    }
+    {
+        // SDL opens a new default device with the old one held, for as long as that takes (a Bluetooth headset): the mixer
+        // mustn't wait for it, nor take the output for lost. (Here a second stream on the same device whose mix takes 1.8 s:
+        // SDL holds the device meanwhile.)
+        AudioOut out(48000);
+        const auto play_for = [&](Uint64 ms) {  // the longest put
+            Uint64 longest = 0;
+            for (const Uint64 end = SDL_GetTicks() + ms; SDL_GetTicks() < end; SDL_DelayPrecise(5'000'000)) {
+                const Uint64 from = SDL_GetTicks();
+                out.put(block.data(), kBlock);
+                longest = std::max(longest, SDL_GetTicks() - from);
+            }
+            return longest;
+        };
+        play_for(400);
+        out.take_notes();
+        static std::atomic<bool> held{false};
+        SDL_AudioStream* other = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr, nullptr, nullptr);
+        check(other && SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(other), [](void*, const SDL_AudioSpec*, float*, int) {
+                  if (!held.exchange(true)) SDL_Delay(1800);
+              }, nullptr) && SDL_ResumeAudioStreamDevice(other), "a second stream on the device");
+        const Uint64 longest = play_for(2100);
+        std::printf("     a device held for 1.8 s: the longest put %d ms\n", static_cast<int>(longest));
+        check(held.load() && longest <= 700, "a put doesn't wait for a device SDL holds");
+        check(out.playing() && out.take_notes().empty(), "and the device isn't taken for lost");
+        SDL_DestroyAudioStream(other);
     }
     std::printf("audio_out_test: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

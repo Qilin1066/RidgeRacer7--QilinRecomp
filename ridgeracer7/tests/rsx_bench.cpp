@@ -14,6 +14,7 @@
 //     --native-write  checks that native output holds off page changes until its guard is released
 //     --float-textures  checks X32_FLOAT image formats, remapped views and exact upload bytes
 //     --depth-bounds or --depth-bounds-fallback  checks draws on GPUs with or without depth bounds
+//     --left-out  checks that a draw the renderer can't do is left out and the next one drawn
 //     --optional-features or --optional-features-fallback  checks logic operations and sampler limits
 //     --discrete   the GPU's own memory is out of the CPU's reach: kept vertices are copied into it by the command buffer
 //     --groups     draws come in groups of eight with the same textures and fragment constants, as a car's or the track's do
@@ -2566,6 +2567,59 @@ bool verify_surfaces(rr7::RsxState& state) {
     return true;
 }
 
+// Draws the renderer can't do, one of each kind between two it can (issue 43): each is left out, the game goes on, and the
+// next is drawn as ever, with the pictures between the game's on too (which draw all of them again).
+uint64_t g_drawn;
+bool verify_left_out(rr7::RsxState& state, uint32_t bytes) {
+    static const auto draw_was = vkCmdDraw;
+    static const auto indexed_was = vkCmdDrawIndexed;
+    vkCmdDraw = [](VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { ++g_drawn, draw_was(c, a, b, d, e); };
+    vkCmdDrawIndexed = [](VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t g) { ++g_drawn, indexed_was(c, a, b, d, e, g); };
+    Acts acts;
+    acts.s = &state;
+    run_frame(state, acts, bytes);  // (all the state a draw needs; a draw of one texture)
+    const auto set = [&](uint32_t method, std::initializer_list<uint32_t> values) {
+        for (const uint32_t v : values) rr7::run_method(state, method, v, 0, acts), method += 4;
+    };
+    const auto draws = [&] {
+        const uint64_t before = g_drawn;
+        set(0x1808, {5}), set(0x1814, {2u << 24}), set(0x1808, {0});
+        return g_drawn - before;
+    };
+    const auto registers = [&](uint32_t method) { return state.state[method / 4]; };
+    // A fragment program that isn't among the translated ones, in place of one no draw here uses.
+    constexpr uint32_t kUnknown = kFragment + (kDraws - 1) * 128;
+    const std::vector<uint8_t> unknown = fragment_microcode(kFragmentPrograms + 1, 0);
+    std::memcpy(rr7::guest_memory() + rr7::kRsxLocal + kUnknown, unknown.data(), unknown.size());
+    const uint32_t format = registers(0x1a04);
+    struct Case {
+        const char* what;
+        uint32_t method, value;
+        uint64_t drawn;
+    };
+    const Case cases[] = {
+        {"a texture that isn't enabled", 0x1a0c, 0, 0},
+        {"a texture of three dimensions", 0x1a04, (format & ~0xf0u) | 3u << 4, 0},
+        {"a program not translated", 0x08e4, kUnknown | 1u, 0},
+        {"a cube map where the program has no form for one (its first face)", 0x1a04, format | 4u, 1},
+    };
+    for (const bool between : {false, true}) {
+        rr7::renderer_set_interpolation(between);
+        for (const Case& c : cases) {
+            if (draws() != 1) return std::fprintf(stderr, "a plain draw before %s isn't drawn\n", c.what), false;
+            const uint32_t was = registers(c.method);
+            set(c.method, {c.value});
+            if (const uint64_t n = draws(); n != c.drawn)
+                return std::fprintf(stderr, "%s: %llu draws, not %llu\n", c.what, static_cast<unsigned long long>(n), static_cast<unsigned long long>(c.drawn)), false;
+            set(c.method, {was});
+            if (draws() != 1) return std::fprintf(stderr, "the draw after %s isn't drawn\n", c.what), false;
+        }
+        rr7::renderer_flush("a flip");
+    }
+    std::puts("draws left out: ok");
+    return true;
+}
+
 // Draws gathered one after another into the same one, which takes only what the methods changed between them, against each
 // gathered anew: whatever is written, with new values or the ones it had, they must be the same.
 bool verify_kept_state(rr7::RsxState state) {
@@ -2692,7 +2746,7 @@ int main(int argc, char** argv) {
     bool touch = false, expect_ahead = false, native_write = false, flip_readback = false, surfaces = false;
     std::string pipelines;
     std::filesystem::path pack_toggle;
-    bool race = false;
+    bool race = false, left_out = false;
     bool timing_only = false, session = false, lost = false;
     uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
@@ -2710,6 +2764,7 @@ int main(int argc, char** argv) {
         else if (a == "--sampler-reuse") g_verify_sampler_reuse = true;
         else if (a == "--cube-shader") g_verify_cube_shader = true;
         else if (a == "--discrete") g_discrete = true;
+        else if (a == "--left-out") left_out = true;
         else if (a == "--groups") g_groups = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
@@ -2743,7 +2798,7 @@ int main(int argc, char** argv) {
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, g_cold ? kColdBytes : race ? 48u << 20 : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1;
+    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() && !left_out ? kDraws : 1;
     const std::vector<uint32_t> words = frame_commands(draws);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
@@ -2782,6 +2837,7 @@ int main(int argc, char** argv) {
     if (!verify_kept_state(s)) return 1;
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
+    if (left_out) return verify_left_out(s, bytes) ? 0 : 1;
     if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {

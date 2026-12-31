@@ -846,6 +846,7 @@ add_test(NAME ridgeracer7_rsx_session_16k COMMAND ridgeracer7_rsx_bench --sessio
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
 add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)
+add_test(NAME ridgeracer7_draws_left_out COMMAND ridgeracer7_rsx_bench --frames 1 --left-out)
 add_test(NAME ridgeracer7_optional_features COMMAND ridgeracer7_rsx_bench --frames 1 --optional-features)
 add_test(NAME ridgeracer7_optional_features_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --optional-features-fallback)
 add_test(NAME ridgeracer7_float_texture COMMAND ridgeracer7_rsx_bench --frames 2 --float-texture)

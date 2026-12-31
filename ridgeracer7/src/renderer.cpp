@@ -1225,6 +1225,8 @@ struct Renderer {
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     bool depth_sampled = false;                   // and the GPU samples it (FSR 3 reads the scene's depth)
     bool reported_missing_depth_bounds = false;
+    uint32_t bounds_logged = 0;  // the depth bounds the game asks for, the first few said in the log
+    std::array<float, 2> logged_bounds{-1.0f, -1.0f};
     // The depth ranges (SET_CLIP_MIN, MAX) and SET_ZMIN_MAX_CONTROL words logged as they changed from [0, 1] and 1: the first 8.
     unsigned depth_ranges_logged = 0;
     std::array<uint32_t, 3> logged_depth_range{0, 0x3f800000u, 1};
@@ -1861,9 +1863,14 @@ struct DrawLeftOut {};
 const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>& microcode, bool vertex) {
     const uint64_t key = shader_program_key(microcode, vertex);
     const auto it = g_renderer->shaders.find(key);
-    if (it == g_renderer->shaders.end() || it->second->vertex != vertex)
-        leave_out("the game draws with a %s program (key %016llx, %zu bytes) that is not among the %zu translated: every program must be known when the game is built",
-              vertex ? "vertex" : "fragment", static_cast<unsigned long long>(key), microcode.size(), qilin::rt::kTranslatedShaderCount);
+    static bool any_known = false;
+    if (it == g_renderer->shaders.end() || it->second->vertex != vertex) {
+        constexpr const char* kUnknown = "the game draws with a %s program (key %016llx, %zu bytes) that is not among the %zu translated: every program must be known when the game is built";
+        // (Not even the first: the game was built with another one's programs, and every draw left out would be a black picture.)
+        if (!any_known) fatal(kUnknown, vertex ? "vertex" : "fragment", static_cast<unsigned long long>(key), microcode.size(), qilin::rt::kTranslatedShaderCount);
+        leave_out(kUnknown, vertex ? "vertex" : "fragment", static_cast<unsigned long long>(key), microcode.size(), qilin::rt::kTranslatedShaderCount);
+    }
+    any_known = true;
     return *it->second;
 }
 
@@ -6103,6 +6110,11 @@ static void draw_now(const Draw& d) {
     const VkBool32 list_restarts = assembly->restart ? VK_TRUE : VK_FALSE;
     const bool same_dynamic = d.state_version && bound.have_dynamic && bound.dynamic_of == d.state_version && bound.dynamic.topology == topology && bound.dynamic.restart == list_restarts &&
                               bound.dynamic.bias == (raster->depth_bias ? VK_TRUE : VK_FALSE);
+    if (!same_dynamic && d.depth_bounds && r.bounds_logged < 4 && std::array{d.bounds_min, d.bounds_max} != r.logged_bounds) {
+        ++r.bounds_logged, r.logged_bounds = {d.bounds_min, d.bounds_max};
+        qilin::rt::log("renderer: a draw with the depth bounds test: %g to %g (surface %08x, depth at %08x)", static_cast<double>(d.bounds_min), static_cast<double>(d.bounds_max),
+                       d.color.address, d.depth.address);
+    }
     if (!same_dynamic || draws_timed()) {
         DynamicState dynamic = same_dynamic ? bound.dynamic : dynamic_state(d, topology, *raster, bounds_dynamic);
         if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {

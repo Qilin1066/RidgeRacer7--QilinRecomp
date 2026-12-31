@@ -330,6 +330,7 @@ void default_picture(Settings& s) {
     s.render_resolution = d.render_resolution, s.aspect_ratio = d.aspect_ratio;
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
     s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.interpolate = d.interpolate;
+    s.motion_blur = d.motion_blur;
     s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
     s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation, s.colour_aid = d.colour_aid;
@@ -358,6 +359,7 @@ void set_original_display(Settings& s, bool original) {
     if (original) {
         s.enhanced_display = std::make_shared<Settings>(s);
         s.anisotropy = 1;
+        s.motion_blur = true;
         s.smaa = false;
         s.fsr = false;
         s.smooth = false;
@@ -376,6 +378,7 @@ void set_original_display(Settings& s, bool original) {
     }
     const auto enhanced = std::move(s.enhanced_display);
     s.anisotropy = enhanced->anisotropy;
+    s.motion_blur = enhanced->motion_blur;
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
     s.smooth = enhanced->smooth;
@@ -602,6 +605,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.dump_textures)) return false;
             } else if (name == "interpolate") {
                 if (!boolean(s.interpolate)) return false;
+            } else if (name == "motion_blur") {
+                if (!boolean(s.motion_blur)) return false;
             } else if (name == "smaa") {
                 if (!boolean(s.smaa)) return false;
             } else if (name == "fsr") {
@@ -658,7 +663,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate motion_blur smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu menu_scale menu_language "
                             "performance_overlay)");
             }
@@ -860,8 +865,8 @@ std::string settings_text(const Settings& s) {
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
         "smooth = " + b(s.smooth) + "\n"
-        "# render_resolution: the game drawn 1 to 4 times its own resolution each way (2: 3840 by 2160), from the next\n"
-        "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
+        "# render_resolution: the game drawn 1 to 4 times its own resolution each way (2: 3840 by 2160).\n"
+        "# anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"  // (under its comment: it was four settings and two comments on)
         "# draw_distance: 1 (original), 2, 4, 8 or 16. The camera updates on resume and scene depth when a race loads.\n"
@@ -886,6 +891,8 @@ std::string settings_text(const Settings& s) {
         "# interpolate: draw the game's geometry at intermediate phases for high-refresh displays (up to 240 frames a\n"
         "# second). Higher refresh rates replay more geometry and add GPU work.\n"
         "interpolate = " + b(s.interpolate) + "\n"
+        "# motion_blur: the game's own, which draws the cars' lights as trails at night; false leaves it out.\n"
+        "motion_blur = " + b(s.motion_blur) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
         "smaa = " + b(s.smaa) + "\n"

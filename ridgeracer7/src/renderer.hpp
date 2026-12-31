@@ -212,11 +212,17 @@ void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation);
 // Whether this GPU can run FSR 3 (storage images without a format); false before renderer_start.
 bool renderer_fsr3_available();
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
-// that many times larger in each direction. Before renderer_start, which takes the most that fits where the GPU's images
-// can't be that large.
+// that many times larger in each direction. Any thread; from the next flip, at the most that fits where the GPU's images or its
+// memory can't be that large.
 void renderer_set_render_scale(uint32_t scale);
-uint32_t renderer_render_scale();
+uint32_t renderer_render_scale();  // as it is drawn now
+// What the graphics card takes of that many times (its images' size; the memory shows only once it is drawn).
+uint32_t renderer_scale_for(uint32_t scale);
+// The render resolution the renderer went down to since this was last asked, as the graphics memory didn't hold more; else 0.
+uint32_t renderer_take_lowered_scale();
 void renderer_set_original_display(bool original);
+// The game's own motion blur (settings' motion_blur): false leaves its passes out. Any thread; from the next draw.
+void renderer_set_motion_blur(bool on);
 // A development aid, to compare pictures: textures that are a surface's picture copied from it rather than sampled from the
 // surface itself. (RR7_COPY_SURFACES=1 at renderer_start.) The RSX's thread, between batches.
 void renderer_set_copy_surfaces(bool copy);

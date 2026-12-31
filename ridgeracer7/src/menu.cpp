@@ -1550,8 +1550,8 @@ void Menu::display_page() {
         set_draw_distance_patch(s_.draw_distance);  // (live, as the menu's own choice of it is)
     }
     if (original) {
-        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The render resolution and the "
-                           "widescreen shape stay as the game started with them; Original isn't kept: the next start is "
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The widescreen "
+                           "shape stays as the game started with it; Original isn't kept: the next start is "
                            "with your settings.)");
         return;
     }
@@ -1599,7 +1599,7 @@ void Menu::display_page() {
         if (ImGui::Button("Best")) picture_level(s_, Level::best), chosen();
         ImGui::SameLine();
         if (ImGui::Button("Least delay")) least_delay(s_), chosen();
-        ImGui::TextDisabled("Light: as the game draws it. Balanced: smoother edges and a sharper road. Best: twice the resolution too, from the next start. "
+        ImGui::TextDisabled("Light: as the game draws it. Balanced: smoother edges and a sharper road. Best: twice the resolution too. "
                             "All three: the game's own 60 pictures a second. "
                             "Least delay: no pictures between the game's, no vsync (the picture may tear) and no extra sound latency.");
     }
@@ -1652,6 +1652,9 @@ void Menu::display_page() {
         ImGui::TextDisabled(!renderer_fsr3_available() ? "(this graphics device lacks storage images without a format)"
                                                        : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
     }
+    ImGui::Checkbox("The game's motion blur", &s_.motion_blur);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(the trails of the cars' lights at night)");
     ImGui::BeginDisabled(fsr3_ratio(s_) > 0.0f);
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::EndDisabled();
@@ -1741,10 +1744,10 @@ void Menu::display_page() {
         static const char* const kScales[] = {"1x (the game's own, 1920 by 1080)", "2x (3840 by 2160)", "3x (5760 by 3240)", "4x (7680 by 4320)"};
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
         if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
-        ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
+        ImGui::TextDisabled("Sharper edges and detail; each step asks a lot more of the graphics card.");
         // (Said for as long as it is so: the notice at the start is gone before a player looks for it here, #53.)
-        if (!draw_as_usual_ && s_.render_resolution == started_resolution_ && renderer_render_scale() != started_resolution_)
-            ImGui::TextWrapped("This graphics device cannot use the requested render resolution. Using %ux.", renderer_render_scale());
+        if (!draw_as_usual_ && renderer_scale_for(s_.render_resolution) != s_.render_resolution)
+            ImGui::TextWrapped("This graphics device cannot use the requested render resolution. Using %ux.", renderer_scale_for(s_.render_resolution));
         if (draw_as_usual_) {
             ImGui::TextWrapped("The graphics driver stopped again and again, so the game draws more carefully for now.");
             if (ImGui::Button("Draw as usual from the next start")) std::exchange(draw_as_usual_, nullptr)();

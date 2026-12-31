@@ -59,10 +59,11 @@ public:
     // memory older than the last work submitted just after buffers were allocated in the GPU's memory that the CPU writes,
     // lost all that was drawn into it for as long as it lived. (One only copied to, a texture's, doesn't.) It costs about a
     // millisecond an image; a surface's is kept for good.
-    void bind_own(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own, const std::function<void()>& give_back) {
+    // `or_not`: where there is none after a tenth of a second, false, for one that can be made smaller.
+    bool bind_own(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own, const std::function<void()>& give_back, bool or_not = false) {
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(gpu.device, image, &req);
-        own_memory(gpu, image, req, own, give_back);
+        return own_memory(gpu, image, req, own, give_back, or_not);
     }
     // The place a slot held, free again (its image destroyed first, and no batch in flight using it).
     void release(const Slot& s) {
@@ -76,20 +77,22 @@ public:
     }
 
 private:
-    void own_memory(const host::Gpu& gpu, VkImage image, const VkMemoryRequirements& req, VkDeviceMemory& own, const std::function<void()>& give_back) {
+    static bool own_memory(const host::Gpu& gpu, VkImage image, const VkMemoryRequirements& req, VkDeviceMemory& own, const std::function<void()>& give_back, bool or_not = false) {
         // (Where the GPU's own memory is full, the computer's: slower, but the game goes on.)
         VkResult r = host::image_memory(gpu, req, own);
-        for (int tried = 0; tried < 60 && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
+        for (int tried = 0; tried < (or_not ? 3 : 60) && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
             if (tried == 0) {
-                qilin::rt::log("the graphics memory is full: %llu MB more is asked for again for some three seconds", static_cast<unsigned long long>(req.size >> 20));
+                qilin::rt::log("the graphics memory is full: %llu MB more is asked for again", static_cast<unsigned long long>(req.size >> 20));
                 give_back();
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             r = host::image_memory(gpu, req, own);
         }
+        if (or_not && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)) return false;
         host::check(r, "vkAllocateMemory");
         host::check(vkBindImageMemory(gpu.device, image, own, 0), "vkBindImageMemory");
+        return true;
     }
     struct Block {
         VkDeviceMemory memory;

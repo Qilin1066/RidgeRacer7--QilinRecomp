@@ -35,6 +35,8 @@
 
 #include "fault_retry.hpp"
 #include "texture_forms.hpp"
+#include "camera_motion.hpp"
+#include "hud_groups.hpp"
 #include "image_pool.hpp"
 #include "interpolation_cadence.hpp"
 #include "kernel.hpp"
@@ -829,6 +831,16 @@ struct Fsr3State {
         std::array<uint32_t, 2> constants;  // this frame's and the last's, in the arena
     };
     std::vector<Moved> moved;
+    // Still things' matrices, this frame's and the last's (their places in now_values and before_values), and how each goes to
+    // the picture: the camera's own movement comes of them (camera_motion.hpp), for every pixel no moved draw covers.
+    struct Still {
+        size_t before, now;
+        ClipToPicture to;
+    };
+    static constexpr size_t kMostStill = 16;
+    std::vector<Still> still;
+    uint32_t kept = 0, unmatched = 0;            // this frame's draws of the scene, and those the last frame didn't have
+    uint64_t all_unmatched = 0, all_kept = 0, cameras = 0, cuts = 0;
     uint64_t moved_batch = UINT64_MAX;  // the batch they were drawn in (a flush in the scene's middle drops them)
     VkDescriptorSetLayout motion_set_layout = VK_NULL_HANDLE;
     VkPipelineLayout motion_layout = VK_NULL_HANDLE;
@@ -1294,6 +1306,10 @@ struct Renderer {
     unsigned biases_logged = 0;
     std::array<float, 2> logged_bias{0.0f, 0.0f};
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
+    uint32_t scale_asked = 1;  // the setting it comes of (take_scale)
+    uint32_t scale_most = 4;   // the most the GPU's memory was found to hold since the setting was last changed
+    bool scale_short = false;  // an image at `scale` found no memory: one step less from the next flip
+    uint32_t image_most = 0;   // the GPU's largest image side
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
     float area_xk = 1.0f;  // the rendering instance's image pixels across to the game's
     // Interpolated frames (renderer_set_interpolation): the surfaces a frame between two of the game's is drawn on, by the
@@ -2163,6 +2179,8 @@ std::string renderer_vulkan_calls(double flips) {
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
+std::atomic<uint32_t> g_scale_now{1};     // ...and as it is drawn (Renderer::scale, for any thread)
+std::atomic<uint32_t> g_scale_lowered{0};  // renderer_take_lowered_scale
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) {
     if (g_renderer) g_renderer->copy_sampled_surfaces = copy;
@@ -2174,13 +2192,24 @@ void renderer_reload_texture_packs() {
     if (g_renderer) g_renderer->packs.reload();
 }
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
-uint32_t renderer_render_scale() { return g_renderer ? g_renderer->scale : 1; }
+uint32_t renderer_render_scale() { return g_scale_now.load(std::memory_order_relaxed); }
+uint32_t renderer_scale_for(uint32_t scale) {
+    // (Nothing here changes after renderer_start.)
+    return !g_renderer ? scale : g_renderer->care > 1 ? 1 : fitting_picture(scale, g_renderer->wide, g_renderer->image_most).scale;
+}
+uint32_t renderer_take_lowered_scale() { return g_scale_lowered.exchange(0, std::memory_order_relaxed); }
+std::atomic<bool> g_motion_blur{true};
+void renderer_set_motion_blur(bool on) { g_motion_blur.store(on, std::memory_order_relaxed); }
 void renderer_set_original_display(bool original) { g_original_display.store(original, std::memory_order_relaxed); }
 std::atomic<float> g_widescreen{1.0f};
 std::atomic<uint64_t> g_display_size{0};
 constexpr uint64_t display_size(uint32_t width, uint32_t height) { return (uint64_t{width} << 32) | height; }
 bool is_display_size(const Surface& surface) {
     return g_display_size.load(std::memory_order_relaxed) == display_size(surface.width, surface.height);
+}
+bool fsr3_may_be_scene(const Surface& surface) {
+    const uint64_t display = g_display_size.load(std::memory_order_relaxed);
+    return may_be_scene(surface.width, surface.height, static_cast<uint32_t>(display >> 32), static_cast<uint32_t>(display));
 }
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
 float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
@@ -2220,10 +2249,6 @@ namespace {
 // The HUD's groups (renderer_set_hud). A 2D draw's place on a display-sized surface, from its positions: the rectangle
 // they span in the viewport's coordinates (-1 to 1 each way, y down); false where they can't be read (not floats, not the
 // clip space `push` maps: the draw is left where it is).
-struct HudRect {
-    float x0, x1, y0, y1;
-    int across = 0, down = 0;  // its group's side: -1 left (top), 0 the middle, 1 right (bottom)
-};
 bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out) {
     const uint32_t format = d.attribute_format[0], type = format & 0xf, size = (format >> 4) & 0xf, stride = (format >> 8) & 0xff;
     if (type != 2 || size < 2 || stride < 4 * size || d.count == 0 || d.count > 4096) return false;  // (2: 32-bit floats)
@@ -2241,87 +2266,7 @@ bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out) {
     }
     return true;
 }
-constexpr float kHudMiddle = 0.2f;  // (a group reaching into the middle fifth is the middle's: a message, a menu)
-constexpr float kHudNear = 0.02f;   // (draws this near each other, or nearer, are one group)
-bool hud_touch(const HudRect& a, const HudRect& b) {
-    return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;
-}
-// The last frame's 2D, in groups (touching draws, by way of each other), and this one's so far. The RSX's thread's alone.
-std::vector<HudRect> g_hud_last, g_hud_now;
-// At a flip: this frame's draws grouped, each given its group's side, for the next frame's to be placed by.
-void hud_turn() {
-    std::vector<HudRect>& rects = g_hud_now;
-    const size_t n = rects.size();
-    if (n == 0) {
-        g_hud_last.clear();
-        return;
-    }
-    static std::vector<size_t> root;
-    root.resize(n);
-    std::iota(root.begin(), root.end(), size_t{0});
-    const auto find = [&](size_t i) {
-        while (root[i] != i) i = root[i] = root[root[i]];
-        return i;
-    };
-    const auto join = [&](size_t i, size_t j, size_t component) {
-        if (root[j] != component && hud_touch(rects[i], rects[j])) root[find(j)] = component;
-    };
-    bool sweep = false;
-    if (n >= 32) {
-        // If every rectangle spans the same column, sorting by the left edge cannot skip any pairs.
-        float latest_left = rects.front().x0, earliest_right = rects.front().x1;
-        for (const HudRect& rect : rects) {
-            latest_left = std::max(latest_left, rect.x0);
-            earliest_right = std::min(earliest_right, rect.x1);
-        }
-        sweep = latest_left > earliest_right + kHudNear;
-    }
-    if (!sweep) {
-        for (size_t i = 0; i < n; ++i) {
-            const size_t component = find(i);
-            for (size_t j = i + 1; j < n; ++j) join(i, j, component);
-        }
-    } else {
-        // Large HUDs include many rectangles that are too far apart to share a group.
-        static std::vector<size_t> by_left;
-        by_left.resize(n);
-        std::iota(by_left.begin(), by_left.end(), size_t{0});
-        std::ranges::sort(by_left, [&](size_t a, size_t b) { return rects[a].x0 < rects[b].x0; });
-        for (size_t i = 0; i < n; ++i) {
-            const size_t first = by_left[i];
-            const size_t component = find(first);
-            const float right = rects[first].x1 + kHudNear;
-            for (size_t j = i + 1; j < n && rects[by_left[j]].x0 <= right; ++j) join(first, by_left[j], component);
-        }
-    }
-    static std::vector<HudRect> group;
-    group.assign(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
-    for (size_t i = 0; i < n; ++i) {
-        HudRect& g = group[find(i)];
-        g.x0 = std::min(g.x0, rects[i].x0), g.x1 = std::max(g.x1, rects[i].x1), g.y0 = std::min(g.y0, rects[i].y0), g.y1 = std::max(g.y1, rects[i].y1);
-    }
-    for (size_t i = 0; i < n; ++i) {
-        const HudRect& g = group[find(i)];
-        rects[i].across = g.x1 <= -kHudMiddle ? -1 : g.x0 >= kHudMiddle ? 1 : 0;
-        rects[i].down = g.y1 <= -kHudMiddle ? -1 : g.y0 >= kHudMiddle ? 1 : 0;
-    }
-    std::swap(g_hud_last, g_hud_now);
-    g_hud_now.clear();
-}
-// A draw's side, by the groups of the last frame's draws it touches: one side if they all have it, else the middle (and
-// the middle where it touches none, a draw new this frame: placed from the next).
-void hud_side(const HudRect& r, int& across, int& down) {
-    bool any = false;
-    across = down = 0;
-    for (const HudRect& last : g_hud_last) {
-        if (!hud_touch(r, last)) continue;
-        if (!any) across = last.across, down = last.down, any = true;
-        else if (last.across != across || last.down != down) {
-            across = down = 0;
-            return;
-        }
-    }
-}
+HudGroups g_hud;  // (the RSX's thread's alone)
 }  // namespace
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
@@ -2467,7 +2412,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         host::check(vkAllocateDescriptorSets(gpu.device, &ds, &b.constants), "vkAllocateDescriptorSets");
         give_arena(*r, b, kArenaBytes);
     }
-    uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
+    uint32_t asked = r->scale_asked = g_render_scale.load(std::memory_order_relaxed);
     const float wide = g_widescreen.load(std::memory_order_relaxed);
     const uint32_t max_image_side = std::min(gpu.properties.limits.maxImageDimension2D, gpu.properties.limits.maxFramebufferWidth);
     const auto features = [&](VkFormat format) {
@@ -2491,7 +2436,8 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     // RR7_DEPTH_BY_BUFFER=1: as where the GPU doesn't blit it (a development aid, to compare).
     const char* by_buffer = std::getenv("RR7_DEPTH_BY_BUFFER");
     r->depth_blits = (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures && !(by_buffer && *by_buffer && *by_buffer != '0');
-    r->scale = fits.scale, r->wide = fits.wide;
+    r->scale = fits.scale, r->wide = fits.wide, r->image_most = max_image_side;
+    g_scale_now.store(r->scale, std::memory_order_relaxed);
     if (asked > 1 || wide > 1.0f)
         qilin::rt::log("the renderer draws at %ux the game's resolution and %.3f times as wide (asked: %ux, %.3f; the GPU's images go to %u across; depth %s, blits 0x%x)",
                        r->scale, static_cast<double>(r->wide), asked, static_cast<double>(wide), max_image_side,
@@ -3111,9 +3057,16 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
     ici.mipLevels = 1, ici.arrayLayers = cube ? 6u : 1u, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage, ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
-        r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
-    else
+    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        // (At a larger render resolution than the game's there is always a smaller one: the draw is left out, and the next frame
+        // drawn a step smaller. The game ended here, and only its next start asked for less.)
+        const bool can_shrink = r.scale > 1;
+        if ((can_shrink && r.scale_short) || !r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); }, can_shrink)) {
+            im.destroy(gpu);
+            r.scale_short = true;
+            leave_out("no graphics memory for a %ux%u picture at %ux the game's resolution", width, height, r.scale);
+        }
+    } else
         r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     // (One only copied to and from, SurfaceEntry::native, has no view: Vulkan allows none.)
     if (!(usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) return im;
@@ -3235,6 +3188,59 @@ void group_cube(Renderer& r) {
                    side, static_cast<double>(since(start)) / 1e6);
 }
 
+// All that a surface has on the GPU let go of, as if it had never been drawn: made again at its next use, from guest memory (where
+// what it held is written back already). Nothing on the GPU using it.
+void drop_images(Renderer& r, SurfaceEntry& e) {
+    const host::Gpu& gpu = *r.gpu;
+    if (e.attachment_view) vkDestroyImageView(gpu.device, e.attachment_view, nullptr), e.attachment_view = VK_NULL_HANDLE;
+    if (e.image.image) let_go_of_image(r, e);
+    if (e.native.image) destroy_surface_image(r, e.native);
+    if (e.staging.buffer) e.staging.destroy(gpu);
+    e.staging = {};
+    e.by_buffer = false;
+    e.resident = false, e.written_hash = 0, e.one_colour = false, e.staging_batch = UINT64_MAX;
+    e.layout = e.submitted = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;  // (a new image's: SurfaceEntry::layout)
+    ++e.version;
+    e.clean();
+    e.drawn_x0 = e.drawn_y0 = UINT32_MAX, e.drawn_x1 = e.drawn_y1 = 0;
+}
+
+// Between frames: the render resolution as the settings have it now, or a step less where the GPU's memory didn't hold it. What
+// the surfaces hold goes to guest memory, and their images are made again at the new size as each is next used; so the picture
+// goes on, and what the game drew once and keeps is a little softer until it draws it again.
+void take_scale(Renderer& r) {
+    const uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
+    if (asked != r.scale_asked) r.scale_asked = asked, r.scale_most = 4;
+    if (r.scale_short) r.scale_most = std::max(r.scale - 1, 1u);
+    // (A driver that stopped again and again is drawn for as carefully as can be: renderer_start.)
+    const uint32_t wanted = renderer_scale_for(std::min(asked, r.scale_most));
+    if (wanted == r.scale) {
+        r.scale_short = false;
+        return;
+    }
+    const Clock::time_point start = Clock::now();
+    renderer_flush("another render resolution");
+    for (Renderer::Batch& b : r.batches) finish_batch(r, b);
+    {
+        const std::lock_guard lock(g_pending_mutex);
+        write_back_pages(0, uint64_t{1} << 32);
+        {
+            const std::lock_guard queue_lock(*r.queue);
+            host::check(vkQueueWaitIdle(r.gpu->queue), "vkQueueWaitIdle");
+        }
+        for (auto& [key, e] : r.surfaces) drop_images(r, e);
+        for (auto& [key, e] : r.shadows) drop_images(r, e), e.shadow_replay = 0;
+        r.cube_wanted = {}, r.cubes_made.clear();
+        r.surface_pool.let_go(*r.gpu);
+    }
+    r.replay_matched = false;
+    if (r.scale_short) g_scale_lowered.store(wanted, std::memory_order_relaxed);
+    qilin::rt::log("renderer: %ux the game's resolution from here on, %ux before (asked: %ux%s; %.1f ms)", wanted, r.scale, asked,
+                   r.scale_short ? ", which the graphics memory doesn't hold" : "", static_cast<double>(since(start)) / 1e6);
+    r.scale = wanted, r.scale_short = false;
+    g_scale_now.store(wanted, std::memory_order_relaxed);
+}
+
 // A surface drawn larger than its image so far: the batch flushed, everything on the GPU finished (the image may be in
 // use), what the image holds written back, and the image dropped, to be made again at the larger size (from guest
 // memory, at its next use).
@@ -3252,17 +3258,8 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
         const std::lock_guard lock(*r.queue);
         host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
     }
-    if (e.attachment_view) vkDestroyImageView(gpu.device, e.attachment_view, nullptr), e.attachment_view = VK_NULL_HANDLE;
-    let_go_of_image(r, e);
-    if (e.native.image) destroy_surface_image(r, e.native);
-    e.staging.destroy(gpu);
-    e.staging = {};
+    drop_images(r, e);
     e.desc.width = std::max(e.desc.width, width), e.desc.height = std::max(e.desc.height, height);
-    e.resident = false, e.written_hash = 0, e.one_colour = false, e.staging_batch = UINT64_MAX;
-    e.layout = e.submitted = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;  // (a new image's: SurfaceEntry::layout)
-    ++e.version;
-    e.clean();
-    e.drawn_x0 = e.drawn_y0 = UINT32_MAX, e.drawn_x1 = e.drawn_y1 = 0;
     g_stats.surface_grow_ns += since(grow_start);
 }
 
@@ -3327,7 +3324,7 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
         const Clock::time_point made_start = Clock::now();
         e.image = surface_image(r, e.hx(width), height * r.scale, format,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);  // (the game's size: it finds room, or nothing does)
         e.staging_bytes = VkDeviceSize{width} * height * 4, e.fresh = true;
         note_surface_made(e, "colour", made_start);
     }
@@ -4290,9 +4287,11 @@ void renderer_report() {
     if (g_renderer && g_renderer->fsr3.ready == 1) {
         const Fsr3State& f = g_renderer->fsr3;
         qilin::rt::log("renderer: FSR 3 ran on %llu scenes (%llu with its history started afresh), %ux%u to %ux%u; %llu draws moved on their own drawn again "
-                       "into its motion (%llu left out, drawn in a batch before the scene's end); frame generation made %llu frames",
+                       "into its motion (%llu left out, drawn in a batch before the scene's end); %llu of its %llu draws the frame before didn't have, "
+                       "the camera's movement known in %llu scenes, %llu cuts; frame generation made %llu frames",
                        static_cast<unsigned long long>(f.scenes), static_cast<unsigned long long>(f.resets), f.render_w, f.render_h, f.out_w, f.out_h,
-                       static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.frames_made));
+                       static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.all_unmatched),
+                       static_cast<unsigned long long>(f.all_kept), static_cast<unsigned long long>(f.cameras), static_cast<unsigned long long>(f.cuts), static_cast<unsigned long long>(f.frames_made));
     }
     if (g_renderer && g_renderer->replays)
         qilin::rt::log("renderer: %llu interpolated frames from %llu matched frame pairs (%llu flips too unlike the last for one); "
@@ -4693,6 +4692,7 @@ void fsr3_turn(Renderer& r) {
     f.moved.clear();
     std::swap(f.before, f.now), std::swap(f.before_values, f.now_values);
     f.now.clear(), f.now_values.clear(), f.seen.clear();
+    f.still.clear(), f.kept = f.unmatched = 0;
     uint32_t most = 0;
     for (const auto& [pair, n] : f.counts)
         if (n > most) most = n, f.colour = pair.first, f.depth = pair.second;
@@ -4713,6 +4713,9 @@ void fsr3_turn(Renderer& r) {
     const auto colour = r.surfaces.find(f.colour);
     if (colour == r.surfaces.end() || !colour->second.image.image) return;
     const uint32_t out_w = colour->second.image.width, out_h = colour->second.image.height;
+    // (Its depth must be there and as large, or the scene, drawn smaller, would find nothing to make it larger at its end.)
+    const auto depth = r.surfaces.find(f.depth);
+    if (depth == r.surfaces.end() || depth->second.image.width < out_w || depth->second.image.height < out_h) return;
     const float ratio = std::clamp(f.ratio, 1.0f, 2.0f);
     const uint32_t w = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_w) / ratio)), h = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_h) / ratio));
     if (!was || w != f.render_w || h != f.render_h || out_w != f.out_w || out_h != f.out_h) {
@@ -4878,8 +4881,24 @@ void fsr3_keep(Renderer& r, const Draw& d, const qilin::rt::TranslatedShader& vs
     f.now_values.insert(f.now_values.end(), values, values + 4 * size_t{end - first});
     f.now[key] = {at, first, end};
     const auto was = f.before.find(key);
-    if (was == f.before.end() || was->second.first != first || was->second.end != end) return;
+    ++f.kept;
+    if (was == f.before.end() || was->second.first != first || was->second.end != end) {
+        ++f.unmatched;
+        return;
+    }
     const float* before = f.before_values.data() + was->second.at;
+    // (A thing that has its place in the world of its own, mWorld, constants 8 to 11, and stands where it did.)
+    if (constexpr uint32_t kPlaced = 4, kWorld = 8, kWorldEnd = 12; f.still.size() < Fsr3State::kMostStill && first <= kPlaced && end >= kWorldEnd) {
+        const ConstantsRead& read = *r.last_constants_read;
+        constexpr uint64_t kBoth = 0xff0;
+        uint32_t reads = 0;
+        for (const uint64_t word : read.mask) reads += static_cast<uint32_t>(std::popcount(word));
+        if ((read.mask[0] & kBoth) == kBoth && reads < end - first &&
+            std::memcmp(before + 4 * (kWorld - first), values + 4 * (kWorld - first), 16 * sizeof(float)) == 0)
+            f.still.push_back({was->second.at + 4 * size_t{kPlaced - first}, at + 4 * size_t{kPlaced - first},
+                               {double{m.push[0]}, double{m.push[1]}, double{m.push[2]}, double{m.push[3]}, double{m.push[4]}, double{m.push[5]},
+                                double{m.viewport.width}, double{m.viewport.height}, double{m.viewport.minDepth}, double{m.viewport.maxDepth}}});
+    }
     if (std::memcmp(before, values, 4 * sizeof(float) * (end - first)) == 0) return;
     // Moved: the last frame's constants beside this frame's in the arena, at their places in a block of 468.
     if (!vs.variant_spirv[2] || (d.blend && !d.depth_write) || f.motion_off) return;
@@ -4927,6 +4946,7 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
     VkPipeline bound = VK_NULL_HANDLE;
     VkBuffer index_buffer = VK_NULL_HANDLE;  // (none bound yet)
     VkIndexType index_type = VK_INDEX_TYPE_MAX_ENUM;
+    std::array<float, 2> bias_set{};
     const Fsr3State::Moved* last = nullptr;           // (the draw before: only what differs from it is set)
     for (const Fsr3State::Moved& m : f.moved) {
         const VkPipeline p = fsr3_motion_pipeline(r, m);
@@ -4945,9 +4965,12 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
         if (!had || had->restart != m.dynamic.restart) vkCmdSetPrimitiveRestartEnable(cmd, m.dynamic.restart);
         if (!had || had->cull != m.dynamic.cull) vkCmdSetCullMode(cmd, m.dynamic.cull);
         if (!had || had->front != m.dynamic.front) vkCmdSetFrontFace(cmd, m.dynamic.front);
-        if (!had || had->bias != m.dynamic.bias) vkCmdSetDepthBiasEnable(cmd, m.dynamic.bias);
-        if (!had || had->bias_constant != m.dynamic.bias_constant || had->bias_slope != m.dynamic.bias_slope)
-            set_depth_bias(cmd, m.dynamic.bias_constant, m.dynamic.bias_slope, DepthBiasForm{r.gpu->depth_bias_unorm, r.gpu->depth_bias_exact});
+        // (A little nearer than it was drawn: another program of the same arithmetic, which a driver may round otherwise, and
+        // a depth a hair behind the scene's own left the thing without its motion, in stripes and specks.)
+        if (!had) vkCmdSetDepthBiasEnable(cmd, VK_TRUE);
+        const float constant = (m.dynamic.bias ? m.dynamic.bias_constant : 0.0f) - 32.0f, slope = (m.dynamic.bias ? m.dynamic.bias_slope : 0.0f) - 0.5f;
+        if (!had || constant != bias_set[0] || slope != bias_set[1])
+            set_depth_bias(cmd, constant, slope, DepthBiasForm{r.gpu->depth_bias_unorm, r.gpu->depth_bias_exact}), bias_set = {constant, slope};
         last = &m;
         if (m.indexed) {
             if (m.index_buffer != index_buffer || m.index_type != index_type)
@@ -4961,6 +4984,31 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
     vkCmdEndRendering(cmd);
     f.moved.clear();
     r.bound = {};  // (its pipeline, sets, buffers and state are the motion pass's now)
+}
+
+// The camera's movement since the last frame, as the most of the still things have it (one whose place is given another way, a
+// sky's, can differ). False where none tells it.
+bool fsr3_camera(const Fsr3State& f, std::array<float, 16>& rows) {
+    std::array<std::array<float, 16>, Fsr3State::kMostStill> all;
+    size_t n = 0;
+    for (const Fsr3State::Still& s : f.still)
+        if (camera_rows(f.before_values.data() + s.before, f.now_values.data() + s.now, s.to, all[n])) ++n;
+    const double w = f.render_w, h = f.render_h;
+    const auto alike = [&](const std::array<float, 16>& a, const std::array<float, 16>& b) {
+        for (const auto& [x, y, z] : {std::array{0.2, 0.3, 1.0}, std::array{0.8, 0.4, 0.999}, std::array{0.5, 0.8, 0.99}}) {
+            const auto p = moved_to(a, x * w, y * h, z), q = moved_to(b, x * w, y * h, z);
+            if (!(std::hypot(p[0] - q[0], p[1] - q[1]) < 1.0)) return false;
+        }
+        return true;
+    };
+    size_t best = 0, most = 0;
+    for (size_t i = 0; i < n; ++i) {
+        size_t agree = 0;
+        for (size_t j = 0; j < n; ++j) agree += alike(all[i], all[j]) ? 1 : 0;
+        if (agree > most) most = agree, best = i;
+    }
+    if (most) rows = all[best];
+    return most != 0;
 }
 
 // The scene's end: FSR 3 run on it (its colour, depth and motion) into the image of its surface's size, which replaces
@@ -4996,9 +5044,16 @@ void fsr3_end_scene(Renderer& r) {
     const VkCommandBuffer cmd = r.cmd;
     host::transition(cmd, colour.image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     host::transition(cmd, depth.image.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, aspects(depth));
-    // The motion: none where nothing moved (the game's matrices place everything, the camera's view among them: what
-    // stayed put on the screen kept its constants), and each moved draw's own.
-    f.inputs.motion(cmd, static_cast<uint32_t>(r.flushes % kBatchesInFlight), depth.image.view, VK_IMAGE_LAYOUT_GENERAL, nullptr, f.jitter_x, f.jitter_y);
+    // The motion: each moved draw's own (the game's matrices place everything, the camera's view among them: what stayed put
+    // on the screen kept its constants).
+    // Under them the camera's own movement, for what the last frame didn't have at the same draw: the road, the walls and the
+    // trees come into sight as other draws all the time at speed, and with no motion they were smeared over each other.
+    std::array<float, 16> rows{};
+    const bool camera = fsr3_camera(f, rows);
+    f.all_kept += f.kept, f.all_unmatched += f.unmatched, f.cameras += camera ? 1 : 0;
+    // (Another view from one frame to the next, or hardly a draw in common and no camera to tell: the history is of something else.)
+    if (camera ? camera_cut(rows, f.render_w, f.render_h) : f.unmatched * 2 > f.kept) f.reset = true, ++f.cuts;
+    f.inputs.motion(cmd, static_cast<uint32_t>(r.flushes % kBatchesInFlight), depth.image.view, VK_IMAGE_LAYOUT_GENERAL, camera ? rows.data() : nullptr, f.jitter_x, f.jitter_y);
     fsr3_draw_moved(r, depth.attachment_view);
     {
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -5160,6 +5215,9 @@ bool fsr3_make_between(Renderer& r, const SurfaceEntry& display, uint32_t width,
 }
 }  // namespace
 
+// The game's programs that make its motion blur (renderer_set_motion_blur), by their keys (shaders.hpp).
+constexpr uint64_t kLightTrails = 0x6433cfb568fd74d1ull, kBlurredPicture = 0x4303f7e33239f15bull, kBlurredPictureToo = 0x7f6d0491ccad0971ull;
+constexpr uint32_t kBlendOne = 1;
 static void draw_now(const Draw& d) {
     if (!g_renderer) fatal("the game draws, and there is no renderer (no window)");
     const Clock::time_point draw_start = timed_now();
@@ -5175,6 +5233,11 @@ static void draw_now(const Draw& d) {
     static TextureUnits flat_textures;
     const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes, textures, flat_textures);
     check_textures(*textures, fs.textures & 0xffffu);
+    // The settings' motion blur off: the trails of the cars' lights (view-space strips added to the scene, which the game makes
+    // at night), and a blurred picture blended over the scene. Known by their programs' own bytes, the same on every disc.
+    if (!g_motion_blur.load(std::memory_order_relaxed) && d.blend &&
+        ((vs.key == kLightTrails && (d.blend_dst & 0xffff) == kBlendOne) || fs.key == kBlurredPicture || fs.key == kBlurredPictureToo))
+        return;
     if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
@@ -5182,7 +5245,9 @@ static void draw_now(const Draw& d) {
     if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
         const Fsr3State::Key draw_colour = colour_key(d.color);
-        if (three_d && d.depth_surface) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
+        // (Only a picture the size of the screen: the shadows are drawn with the scene's depth surface too, in a corner of the
+        // display buffer, and wherever a frame had more of those than of the scene, FSR 3 took the display buffer for the scene.)
+        if (three_d && d.depth_surface && fsr3_may_be_scene(d.color)) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
         if (f.active && f.drawn && !f.ended) {
             bool ends = draw_colour != f.colour;
             const uint32_t scene_address = std::get<0>(f.colour);
@@ -5407,6 +5472,7 @@ static void draw_now(const Draw& d) {
         uint32_t first_row = 0;
         bool film = false;  // a film's plane, decoded unhashed: hashed as it is decoded, on a worker (Job::hash)
         bool unhashed = false;  // likewise a new texture, watched from here on
+        bool large = false;     // of a surface: as large as it was drawn, not the game's size
         // The next two are the last draw's to need them otherwise (0.8 KB each, cleared for every texture of every draw before).
         TextureLayout texels;  // when decoded: its layout (decoded into the arena below); copied from surfaces: its sides and faces
         TextureLayout part;    // with from_shadow
@@ -5424,7 +5490,13 @@ static void draw_now(const Draw& d) {
         std::array<TextureUnit, 16> state{};
     };
     static SameTextures before;
-    const uint32_t texture_units = fs.textures & 0xffffu, anisotropy = g_anisotropy.load(std::memory_order_relaxed);
+    // FSR 3's scene drawn smaller than it is shown: its textures as sharp as at the size shown, or they stayed blurred after the
+    // upscaling (in 64ths of a mipmap level; beside the anisotropy in what is remembered of a texture unit).
+    const uint32_t sharper = fsr3_scene(r, d.color) && r.fsr3.render_w < r.fsr3.out_w
+                                 ? static_cast<uint32_t>(std::lround(64.0f * std::log2(static_cast<float>(r.fsr3.out_w) / static_cast<float>(r.fsr3.render_w))))
+                                 : 0;
+    const uint32_t least_anisotropy = g_anisotropy.load(std::memory_order_relaxed);
+    const uint32_t texture_units = fs.textures & 0xffffu, anisotropy = least_anisotropy | sharper << 8;
     const auto same_as_before = [&] {
         if (!r.recording || before.batch != r.flushes || before.units != texture_units || before.cubes != fs.cube_textures || before.anisotropy != anisotropy ||
             before.surfaces != r.touched.size() || before.written != r.textures_written)
@@ -5466,7 +5538,7 @@ static void draw_now(const Draw& d) {
                 seen.cube == ((fs.cube_textures >> u) & 1) && seen.anisotropy == anisotropy && std::memcmp(&seen.state, &t, sizeof t) == 0) {
                 Upload& up = upload_room[upload_count++];
                 up.unit = u, up.cached = seen.cached, up.sampler = seen.sampler, up.faces = 0, up.replacement = nullptr;
-                up.decode = up.ahead = up.copy = up.direct = up.dump = up.changed = up.packs = up.from_shadow = up.film = up.unhashed = false, up.first_row = 0;
+                up.decode = up.ahead = up.copy = up.direct = up.dump = up.changed = up.packs = up.from_shadow = up.film = up.unhashed = up.large = false, up.first_row = 0;
                 continue;
             }
             const std::array<uint32_t, 6> texture_key{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1};
@@ -5493,7 +5565,7 @@ static void draw_now(const Draw& d) {
                 log_conflict(r, "texture", t.address, t.format, t.rect >> 16, t.rect & 0xffff, t.control3 & 0xfffff);
             }
             Upload& up = upload_room[upload_count++];
-            up.replacement = nullptr, up.dump = up.direct = false;
+            up.replacement = nullptr, up.dump = up.direct = up.large = false;
             up.changed = up.packs = up.from_shadow = up.film = up.unhashed = false, up.first_row = 0;
             up.unit = u;
             up.key = texture_key;
@@ -5515,10 +5587,17 @@ static void draw_now(const Draw& d) {
                 // for this draw's samples, move_surface. An interpolated frame's surface takes its picture from the game's
                 // own as it is first drawn on: a draw on the one can't sample the other as it is either.)
                 const std::span<SurfaceEntry* const> all(surfaces.data(), held);
-                const bool as_they_are = !r.copy_sampled_surfaces && r.scale == 1 && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
-                    return s != &target && s != target.real && !s->wide && s->image.width == up.texels.width && s->image.height == up.texels.height;
+                // (At a larger render resolution, or wide, its picture as large as it was drawn: the race's scene, which the
+                // game draws apart and then lays on the screen with its glow, was made the game's 1920 by 1080 again on the way.)
+                // (Not for a pass that makes it much smaller, the glow's first: its few samples a pixel would miss most of it, and
+                // the glow would flicker.)
+                const bool larger = r.scale > 1 || surfaces[0]->wide;
+                up.large = larger && held == 1 && d.color.width * 2 > (t.rect >> 16);
+                if (up.large) up.texels.width = surfaces[0]->hx(up.texels.width), up.texels.height *= r.scale;
+                const bool as_they_are = !r.copy_sampled_surfaces && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
+                    return s != &target && s != target.real && s->image.width == up.texels.width && s->image.height == up.texels.height;
                 });
-                if (as_they_are && held == 6 && !r.copy_reflection_cubes && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
+                if (as_they_are && !larger && held == 6 && !r.copy_reflection_cubes && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
                     r.cube_wanted = surfaces;
                 if (as_they_are && (held == 1 || (!r.copy_reflection_cubes && is_cube(all)))) {
                     up.direct = true;
@@ -5526,15 +5605,15 @@ static void draw_now(const Draw& d) {
                     if (parts_timed()) ++g_frame_counts.sampled;
                 }
                 // (Copied again only if a face has changed since its image was copied from it: a texture sampled by many
-                // draws, the surface unchanged between them, is copied once.)
+                // draws, the surface unchanged between them, is copied once; at another size, for the glow or the screen, again.)
                 for (uint32_t k = 0; k < held && !up.direct; ++k)
-                    up.copy = up.copy || !up.cached->image.image || up.cached->copied[k] != surfaces[k] || up.cached->copied_version[k] != surfaces[k]->version;
+                    up.copy = up.copy || !up.cached->image.image || up.cached->image.width != up.texels.width || up.cached->image.height != up.texels.height || up.cached->copied[k] != surfaces[k] || up.cached->copied_version[k] != surfaces[k]->version;
                 if (up.copy) ++g_stats.surface_textures;
                 if (up.copy && parts_timed())
                     up.why = r.copy_sampled_surfaces                                                                  ? kCopyAsked
                              : std::ranges::find(all, &target) != all.end()                                           ? kCopyOwnTarget
                              : target.real && std::ranges::find(all, target.real) != all.end()                        ? kCopyBetween
-                             : r.scale > 1 || std::ranges::any_of(all, [](const SurfaceEntry* s) { return s->wide; }) ? kCopyScaled
+                             : larger && !up.large                                                                    ? kCopyScaled
                              : !as_they_are                                                                           ? kCopyPart
                                                                                                                       : kCopyFaces;
             } else if (up.cached->image.image && up.cached->checked != r.flushes && texture_watched) {
@@ -5624,7 +5703,8 @@ static void draw_now(const Draw& d) {
                 sampled.mag = sampled.min = 0, sampled.anisotropy = 1;
                 if (sampled.mip == 2) sampled.mip = 1;
             }
-            if (anisotropy > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip) sampled.anisotropy = anisotropy;
+            if (least_anisotropy > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip) sampled.anisotropy = least_anisotropy;
+            if (levels > 1 && sampled.mip) sampled.bias -= static_cast<float>(sharper) / 64.0f;
             up.sampler = decoded.sampler = r.cache.sampler(u, sampled);
             decoded.beside = beside;
             note_unit(up, t);
@@ -6001,9 +6081,9 @@ static void draw_now(const Draw& d) {
                 ready.give();
                 for (uint32_t k = 0; k < up.faces; ++k) {
                     SurfaceEntry& from = *up.surfaces[k];
-                    if (r.scale > 1 || from.wide) {
-                        // (At a larger render resolution, or wide: the texture is the game's size, the surface's picture
-                        // filtered down.)
+                    if (!up.large && (r.scale > 1 || from.wide)) {
+                        // (The texture the game's size, the surfaces' pictures filtered down. A cube map's faces always: it is
+                        // looked up without mipmaps, and larger ones would only shimmer on the cars.)
                         VkImageBlit blit{};
                         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, from.layer, 1};
                         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
@@ -6187,9 +6267,9 @@ static void draw_now(const Draw& d) {
             // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
             // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
             // menu on it together in the middle.)
-            if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
+            if (!r.replaying && g_hud.now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud.now.push_back(place);
             int side = 0, end = 0;
-            if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
+            if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) g_hud.side(place, side, end);
             if (side != 0) {
                 const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
                 const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
@@ -6486,7 +6566,8 @@ void ready_for_flip(Renderer& r, SurfaceEntry& s) {
     s.layout = s.submitted = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 }
 // A flip's picture: an image (a surface's in TRANSFER_SRC_OPTIMAL: ready_for_flip; or FSR 3's frame made, in GENERAL)
-// copied into the next of the frames' images, in the flip's command buffer (begun). Its number. g_pending_mutex held.
+// copied into the next of the frames' images, in the flip's command buffer (begun). Its number; -1 where there is no memory for it
+// at this render resolution, which is then lowered. g_pending_mutex held.
 int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage from, VkImageLayout layout,
                uint32_t width, uint32_t height, float aspect, uint32_t lines, uint32_t decimate = 1, uint32_t layer = 0) {
     const uint32_t source_width = width, source_height = height;
@@ -6512,8 +6593,13 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
         f = {};
     }
     if (!f.image.image) {
-        f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM,
-                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        constexpr VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (r.scale == 1) {
+            f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use);
+        } else if (!host::Image::try_create(f.image, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) {
+            r.scale_short = true;
+            return -1;
+        }
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = f.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = VK_FORMAT_R8G8B8A8_UNORM;
         vci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ONE};
@@ -6549,12 +6635,17 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
 }  // namespace
 
 void renderer_clear(const Clear& c) {
-    on_card([&] { clear_now(c); });
+    on_card([&] {
+        try {
+            clear_now(c);
+        } catch (const DrawLeftOut&) {  // (no memory for the surface at this render resolution)
+        }
+    });
 }
 
 static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
     if (!g_renderer) return false;
-    hud_turn();  // (the HUD's groups: this frame's 2D places the next frame's)
+    g_hud.turn();  // (the HUD's groups: this frame's 2D places the next frame's)
     Renderer& r = *g_renderer;
     // (However it is shown, this frame's draws are kept for the next frame's interpolated frame, and the next recorded;
     // and FSR 3's next scene chosen.)
@@ -6565,6 +6656,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
             if (g_let_go.load() != let_go) return;  // (the game was held at this flip, and the Renderer let go of meanwhile)
             g_record_now ^= 1, g_records[g_record_now].reset();
             try {
+                take_scale(r);
                 fsr3_turn(r);
             } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
             }
@@ -6576,12 +6668,17 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         fsr3_end_scene(r);
         renderer_flush("FSR 3's scene at the flip");
     }
-    if (!lazy_writeback()) return false;
     const auto found = r.surfaces.find({address, 8u, pitch, 0u});
     if (found == r.surfaces.end() || !found->second.image.image || width > found->second.desc.width || height > found->second.desc.height) return false;
     SurfaceEntry& surface = found->second;
-    // (Only one still to be written back: then the image is newer than guest memory, and nothing has written there.)
-    if (!surface.pending.load(std::memory_order_acquire)) return false;
+    // Its image is the picture while it is still to be written back (newer than guest memory, and nothing has written there), and
+    // after that for as long as guest memory holds what was written back. (Then the picture was taken from guest memory, which
+    // holds it at the game's own size alone: any thread that looked at a byte of it had the frame shown at 1x and 16:9 whatever
+    // the settings, a wide one squeezed.)
+    const auto still_the_picture = [&] {
+        return surface.pending.load(std::memory_order_acquire) || (surface.resident && !surface.one_colour && surface_hash(surface.desc) == surface.written_hash);
+    };
+    if (!still_the_picture()) return false;
     // (Shown as drawn: at a larger render resolution, the picture that many times larger; wider when made wide.)
     const float aspect = (16.0f / 9.0f) * (surface.wide ? r.wide : 1.0f);
     const uint32_t lines = height;
@@ -6610,22 +6707,24 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         ready_for_flip(r, between);
         const int next_index = frame_from(r, frames_lock, between.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
         submit_flip_commands(r);
+        if (next_index < 0) break;
         extra[extra_count++] = Frame{nullptr, next_index, width, height, true, phase, lead};
     }
     int index = -1;
     {
         const std::lock_guard lock(g_pending_mutex);
-        if (!surface.pending) return false;
+        if (!surface.pending && !surface.resident) return false;
         std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
         begin_flip_commands(r);
         ready_for_flip(r, surface);
         if (generating && fsr3_make_between(r, surface, width, height)) {
             const int next_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
-            extra[extra_count++] = Frame{nullptr, next_index, width, height, true};
+            if (next_index >= 0) extra[extra_count++] = Frame{nullptr, next_index, width, height, true};
         }
         index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines, decimate, surface.layer);
         submit_flip_commands(r);
     }
+    if (index < 0) return false;  // (from guest memory this once, and the next at a size there is memory for)
     for (size_t i = 0; i < extra_count; ++i) present_frame(extra[i]);
     if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
     Frame native{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)};

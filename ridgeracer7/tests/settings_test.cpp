@@ -119,6 +119,7 @@ int main() {
     changed.smooth = false;
     changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3, changed.draw_distance = 16;
     changed.texture_packs = false, changed.dump_textures = true, changed.aspect_ratio = "21:9", changed.interpolate = true;
+    changed.motion_blur = false;
     changed.fsr3 = "balanced", changed.fsr3_frame_generation = true;
     changed.hud = "stretched", changed.hud_placement = "custom", changed.hud_inset_x = 12, changed.hud_inset_y = 25;
     changed.look = host::Look::crt;
@@ -144,6 +145,7 @@ int main() {
               back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
               back.draw_distance == 16 && back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,
           "the window and the picture");
+    check(!back.motion_blur && d.motion_blur, "the game's motion blur can be left out, and is as the game has it by default");
     check(back.fsr3 == "balanced" && back.fsr3_frame_generation && fsr3_ratio(back) == 1.7f && fsr3_ratio(d) == 0.0f && d.fsr3 == "off" &&
               !d.fsr3_frame_generation,
           "FSR 3, off by default");

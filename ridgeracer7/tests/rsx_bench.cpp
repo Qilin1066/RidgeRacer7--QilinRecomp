@@ -1902,6 +1902,7 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
 // and the width are as asked (they were refused, #53), and a depth surface goes from guest memory into its image and back
 // unchanged, no blit asked for.
 std::map<VkImage, std::array<std::vector<uint8_t>, 2>> g_depth_images;  // the depth aspect's bytes and the stencil's
+uint64_t g_made_smaller = 0;  // blits to a smaller picture
 void stub_depth_images() {
     vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat format, VkFormatProperties* p) {
         p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
@@ -1909,6 +1910,8 @@ void stub_depth_images() {
         if (format == VK_FORMAT_D24_UNORM_S8_UINT) *p = {};
     };
     vkCmdBlitImage = [](VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t count, const VkImageBlit* blits, VkFilter) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (blits[i].srcOffsets[1].x - blits[i].srcOffsets[0].x > blits[i].dstOffsets[1].x - blits[i].dstOffsets[0].x) ++g_made_smaller;
         for (uint32_t i = 0; i < count; ++i)
             if (blits[i].dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) qilin::rt::fatal("a blit to a depth format the GPU can't blit to");
     };
@@ -1953,6 +1956,50 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     for (size_t i = 0; i < before.size(); ++i) wrong += before[i] != depth[i];
     if (wrong) return std::fprintf(stderr, "%zu bytes of a depth surface changed on their way through a larger image\n", wrong), false;
     std::printf("2x and widescreen without depth blits: a depth surface in and out of its image, the same\n");
+
+    // The picture just drawn laid on another surface as large, as the game lays the race's scene on the screen: at the size it
+    // was drawn, never made the game's own size on the way.
+    const auto set = [&](uint32_t method, std::initializer_list<uint32_t> values) {
+        for (const uint32_t v : values) rr7::run_method(s, method, v, 0, acts), method += 4;
+    };
+    const auto draw = [&] { set(0x1808, {5}), set(0x1814, {2u << 24}), set(0x1808, {0}); };
+    run_frame(s, acts, bytes);
+    set(0x0210, {28u << 20});
+    set(0x1a00, {kColour, 1u | 2u << 4 | 0xa5u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, kWidth << 16 | kHeight, 0});
+    set(0x1840, {1u << 20 | kPitch});
+    const uint64_t copied = rr7::renderer_times().surface_textures;
+    g_made_smaller = 0;
+    draw();
+    if (g_made_smaller || rr7::renderer_times().surface_textures != copied)
+        return std::fprintf(stderr, "the scene was copied, or made the game's size, on its way to the screen\n"), false;
+
+    // Another render resolution while the game runs, from the next flip; what the surfaces hold stays.
+    rr7::set_present_sink([](const rr7::Frame&) {});
+    const auto flip = [&] { rr7::renderer_flush("a flip"), static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight)); };
+    const auto turn = [&](uint32_t asked, uint32_t got) {
+        rr7::renderer_set_render_scale(asked);
+        flip();
+        run_frame(s, acts, bytes);
+        flip();
+        return rr7::renderer_render_scale() == got ? true : (std::fprintf(stderr, "%ux asked while playing: %ux drawn, not %ux\n", asked, rr7::renderer_render_scale(), got), false);
+    };
+    for (const uint32_t scale : {1u, 3u, 1u, 4u, 2u, 3u, 1u, 2u})
+        if (!turn(scale, scale)) return false;
+    // No memory for a larger picture: a step less, told once, and the game goes on.
+    static const auto allocate = vkAllocateMemory;
+    vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
+        return info->allocationSize <= g_image_bytes && rr7::renderer_render_scale() > 2 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : allocate(device, info, with, out);
+    };
+    static_cast<void>(rr7::renderer_take_lowered_scale());
+    rr7::renderer_set_render_scale(4);
+    for (int i = 0; i < 4; ++i) flip(), run_frame(s, acts, bytes);
+    flip();
+    if (rr7::renderer_render_scale() != 2 || rr7::renderer_take_lowered_scale() != 2 || rr7::renderer_take_lowered_scale() != 0)
+        return std::fprintf(stderr, "without the memory for 4x: drawn at %ux\n", rr7::renderer_render_scale()), false;
+    vkAllocateMemory = allocate;
+    rr7::renderer_flush("the end");
+    rr7::renderer_guest_access(rr7::kRsxLocal + kDepth, uint64_t{kPitch} * kHeight);
+    std::printf("the render resolution changed while playing, and lowered without the memory for it\n");
     return true;
 }
 

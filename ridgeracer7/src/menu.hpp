@@ -157,7 +157,6 @@ private:
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
     std::string width_refused_;
     // What the settings asked for as the game started, which is what the picture shows.
-    unsigned started_resolution_ = s_.render_resolution;
     std::string started_aspect_ = s_.aspect_ratio;
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.

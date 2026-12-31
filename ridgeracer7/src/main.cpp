@@ -33,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -274,6 +275,38 @@ rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::
         }
     }
     return t;
+}
+
+// A development aid: RR7_SET=<setting>=<value>@<flip>[,...] changes a setting from that flip on as the menu does while the game
+// runs, so that one run can go through several (docs/runtime.md). Nothing is saved.
+void change_settings_when_asked(rr7::Settings& settings, uint64_t flips) {
+    static std::vector<std::pair<uint64_t, std::string>> asked = [] {
+        std::vector<std::pair<uint64_t, std::string>> out;
+        const char* const list = std::getenv("RR7_SET");
+        std::istringstream items(list ? list : "");
+        for (std::string item; std::getline(items, item, ',');) {
+            const size_t at = item.rfind('@');
+            uint64_t flip = 0;
+            const char* const end = item.data() + item.size();
+            if (at == item.npos || std::from_chars(item.data() + at + 1, end, flip).ptr != end) qilin::rt::fatal("RR7_SET: \"%s\" is not <setting>=<value>@<flip>", item.c_str());
+            out.emplace_back(flip, item.substr(0, at));
+        }
+        return out;
+    }();
+    for (auto at = asked.begin(); at != asked.end();) {
+        if (flips < at->first) {
+            ++at;
+            continue;
+        }
+        // (The settings as their file would have them, with this line in its own's place.)
+        const std::string name = at->second.substr(0, at->second.find('=')) + " =";
+        std::istringstream lines(rr7::settings_text(settings));
+        std::string text, error;
+        for (std::string line; std::getline(lines, line);) text += (line.starts_with(name) ? at->second : line) + "\n";
+        if (!rr7::parse_settings(text, settings, error)) qilin::rt::fatal("RR7_SET: %s", error.c_str());
+        qilin::rt::log("RR7_SET: %s at flip %llu", at->second.c_str(), static_cast<unsigned long long>(flips));
+        at = asked.erase(at);
+    }
 }
 
 // A development aid: RR7_PRESS=<button>@<flip>[,...] holds a button for six flips from that flip (cross, circle, square,
@@ -1228,7 +1261,16 @@ int main(int argc, char** argv) {
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
+        change_settings_when_asked(settings, flips);
+        rr7::renderer_set_render_scale(settings.render_resolution);
+        // The graphics memory didn't hold the render resolution asked for: what is drawn now is what is asked for from here on.
+        if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) {
+            settings.render_resolution = lowered;
+            rr7::save_settings_later(data_folder, settings);
+            menu.notify("The graphics card's memory doesn't hold that render resolution. The game draws at " + std::to_string(lowered) + "x now.");
+        }
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
+        rr7::renderer_set_motion_blur(settings.motion_blur);
         // A phone or tablet that is hot or saves its battery draws the game's own pictures only, until it is itself again.
         static bool sparing = false;
         static auto next_heat = std::chrono::steady_clock::time_point{};

@@ -97,6 +97,9 @@ struct LiftInput {
     // way on), and `declarations` goes before the function.
     std::vector<std::pair<uint32_t, std::string>> host_before;
     std::string declarations;
+    // The host's function called in this one's place with the lifted body to run (void (Cpu&, void (*)(Cpu&))), by its name:
+    // for one that may have to run it for other arguments first. It leaves the registers as that body does.
+    std::string around;
 };
 
 struct Lifted {

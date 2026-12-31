@@ -77,6 +77,7 @@
 #include "archive.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
+#include "code_shape.hpp"
 #include "content.hpp"
 #include "elf.hpp"
 #include "disc_image.hpp"
@@ -890,8 +891,11 @@ int cmd_shaders(const Args& a) {
         if (!a.out || p->vertex) continue;
         // The RSX takes sampler dimensions from texture state. Prepare forms for a sampled unit whose dimension
         // differs from the Cg declaration. A combination that reads an invalid register view is not emitted.
-        for (uint32_t units = t->textures; units; units &= units - 1) {
-            const uint32_t cubes = t->cube_textures ^ (1u << std::countr_zero(units));
+        // (And one with every unit 2D: a draw whose kinds have no form takes the nearest without a cube too many, texture_forms.hpp.)
+        std::vector<uint32_t> kinds;
+        for (uint32_t units = t->textures; units; units &= units - 1) kinds.push_back(t->cube_textures ^ (1u << std::countr_zero(units)));
+        if (std::popcount(t->cube_textures) > 1) kinds.push_back(0);
+        for (const uint32_t cubes : kinds) {
             if (texture_forms.contains({key, cubes})) continue;
             const auto alternate = rsx::translate(*p, rsx::Variant{.cube_textures = cubes});
             if (!alternate) continue;
@@ -1105,7 +1109,8 @@ int cmd_lift(const Args& a) {
     // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
     // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
     // instead (lift.hpp's NativeBody). The same goes for memmove and memset, the last called from 261 places.
-    // Keep the game's archive unpacker lifted: its native replacement causes a heap abort when changing cars (#49).
+    // (The game's archive unpacker is lifted like the rest. qilin/rt/native_unpack.hpp has a host's version, taken out for
+    // the abort of issue 49; that abort was the car scene's, below, and came without it too.)
     struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
     constexpr KnownBody kKnownBodies[] = {
         {0x7D5753C11D755AEEull, 485, {"#include \"qilin/rt/native_calls.hpp\"", "native_copy"}, "the C library's memcpy"},
@@ -1118,7 +1123,7 @@ int cmd_lift(const Args& a) {
         for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ull;
         return h;
     };
-    // (A development aid: a function's hash and count, to add one above or below; addresses split by commas.)
+    // (A development aid: a function's hash, shape and count, to add one above or below; addresses split by commas.)
     std::vector<uint32_t> hash_of;
     if (const char* const list = std::getenv("QILIN_LIFT_HASH"))
         for (const char* p = list; *p;) {
@@ -1127,26 +1132,28 @@ int cmd_lift(const Args& a) {
             p = end == p ? p + 1 : end;
             while (*p == ',' || *p == ' ') ++p;
         }
+    // The functions below are known by their shape (code_shape.hpp), which leaves out where their calls go and what the linker
+    // put in: one hash for the USA's and Japan's programs (each is there once in both, December 2026), and for any other
+    // region's that the same source was compiled into the same way.
+    const auto shape_of = [&](const Function& f) { return code_shape(elf.bytes_at(f.start, uint64_t{f.end} - f.start)); };
     // The game's heap of 128-byte-rounded blocks (its nodes, from the C library's malloc, are next, previous, size and
     // address, each a big-endian word; a heap holds the free list's sentinel at +0 and the used list's at +16). Its
     // allocation and its free find a block's place in the used list, kept in address order, by walking it from the
     // start: in a course's load the list is thousands long, and that walk (at 000C1B50) was 14 of the main thread's
     // 33 samples in its longest gap. rr7::heap_* (ridgeracer7/src/heap_index.cpp) keep an index of each list beside
     // it and start the walk at the node just before the place, so the lifted code still does the walk's last step
-    // and its compares, and every register and memory write is the walk's own. Known by a hash of the instructions,
-    // as memcpy is; `at` is from the function's start. Japan's program has the same three 0xA4 further on, instruction for
-    // instruction but for where their calls go: two hashes each.
+    // and its compares, and every register and memory write is the walk's own. `at` is from the function's start.
     struct HostBefore { uint32_t at; const char* code; };
-    struct HeapFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
+    struct HeapFunction { uint64_t shape; uint32_t words; std::vector<HostBefore> before; };
     const std::vector<HeapFunction> heap_functions = {
         // The heap's set-up (r3 the heap): a new list, so its index starts again.
-        {0x5C822ABFF0F73422ull, 0x1E6A4B9A263B808Aull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
+        {0x38A141CF2D40DAD1ull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
         // Allocation (r27 the heap, r31 the block's node): at the walk's first compare, r3 the list's first node; at
         // the insert, r3 the node it goes before.
-        {0xA9600BF00E224F85ull, 0xF380999E978EE558ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
+        {0xDE0E1138BB3F111Dull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
         // Free (r7 the heap, r4 the block's address): at the walk's first compare, r3 the list's first node; where it
         // finds the node, and where it doesn't.
-        {0x44CF9CFB387B63D9ull, 0xAF24CC883652C1A1ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
+        {0xE3DA5B56F8EF80C5ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
                      {0x1B0, "    rr7::heap_used_lost(m, r7);\n"}}},
     };
     constexpr const char* kHeapDeclarations =
@@ -1157,34 +1164,34 @@ int cmd_lift(const Args& a) {
     // The game's table of textures by id: its look-up, removal and insertion each write the id they look for into the
     // one node every branch ends at, and two of its threads come there without a lock (ridgeracer7/src/resource_table.hpp).
     // Each is held to one thread at a time from its first instruction to where it has what it returns, on both of its
-    // ways out; the calls change no register. The same bytes in the American and the Japanese program.
-    struct TableFunction { uint64_t hash; uint32_t words; std::vector<uint32_t> leaves; };
+    // ways out; the calls change no register.
+    struct TableFunction { uint64_t shape; uint32_t words; std::vector<uint32_t> leaves; };
     const std::vector<TableFunction> table_functions = {
-        {0xD108C1D3ECF86F22ull, 38, {0x58}},
-        {0x4649D9DA7EBABFAEull, 75, {0xFC}},
-        {0x7A2E826F858600E5ull, 68, {0x34, 0xF8}},
+        {0x29B05FCB486D2843ull, 38, {0x58}},
+        {0xE86B01C96EE6B86Eull, 75, {0xFC}},
+        {0x1A86DF44A2477D06ull, 68, {0x34, 0xF8}},
     };
     constexpr const char* kTableDeclarations = "namespace rr7 {\nvoid resource_table_enter();\nvoid resource_table_leave();\n}\n";
     size_t table_hooked = 0;
     // What else the game keeps its textures in, used by the same two threads without a lock (ridgeracer7/src/
     // texture_lists.hpp): the list of cells, the list of groups, and the number the ids are marked with, which each
     // thread reads back as it set it itself. The first two functions, the mark's, are small enough to be copied into their
-    // callers: the code goes into each copy too. Hashes of the USA's and of Japan's program.
-    struct TextureFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
+    // callers: the code goes into each copy too.
+    struct TextureFunction { uint64_t shape; uint32_t words; std::vector<HostBefore> before; };
     const std::vector<TextureFunction> texture_functions = {
         // The mark set (before its store, r3 the mark), and an id marked (after its load into r0).
-        {0x493B926F297112BCull, 0x493B926F297112BCull, 7, {{0x14, "    rr7::texture_id_mark_set(r3);\n"}}},
-        {0xEC1C15E752E8B2CAull, 0xEC1C15E752E8B2CAull, 12, {{0x20, "    r0 = rr7::texture_id_mark();\n"}}},
+        {0x62ECD358508836D1ull, 7, {{0x14, "    rr7::texture_id_mark_set(r3);\n"}}},
+        {0x6A5755C113FD1C33ull, 12, {{0x20, "    r0 = rr7::texture_id_mark();\n"}}},
         // An entry put in its group (its id marked too), a group emptied, a group's nth entry.
-        {0x1BA4A3EF7BBEE479ull, 0x2050830FA6AA891Dull, 98, {{0x0, "    rr7::texture_groups_enter();\n"}, {0xD0, "    r0 = rr7::texture_id_mark();\n"},
+        {0xDB396FED2FDFFEE9ull, 98, {{0x0, "    rr7::texture_groups_enter();\n"}, {0xD0, "    r0 = rr7::texture_id_mark();\n"},
                      {0x128, "    rr7::texture_groups_leave();\n"}, {0x158, "    rr7::texture_groups_leave();\n"}}},
-        {0xDE894B3300EDDC8Aull, 0x5F6467FB96697ED6ull, 70, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x68, "    rr7::texture_groups_leave();\n"}}},
-        {0xC8CC04BF2B749B21ull, 0xC8CC04BF2B749B21ull, 30, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x6C, "    rr7::texture_groups_leave();\n"}}},
+        {0xDF74EFB70B222AA5ull, 70, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x68, "    rr7::texture_groups_leave();\n"}}},
+        {0xBF5C0D61B6F54CF3ull, 30, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x6C, "    rr7::texture_groups_leave();\n"}}},
         // A cell taken, and given back if the table refuses the id: not across the table's insertion or the allocator.
-        {0xCD673AE22E671A0Dull, 0x648DA1EFC1DD097Dull, 90, {{0x20, "    rr7::texture_cells_enter();\n"}, {0x80, "    rr7::texture_cells_leave();\n"},
+        {0x053D1C475DF58EE9ull, 90, {{0x20, "    rr7::texture_cells_enter();\n"}, {0x80, "    rr7::texture_cells_leave();\n"},
                      {0xA0, "    rr7::texture_cells_enter();\n"}, {0xB4, "    rr7::texture_cells_leave();\n"}}},
         // A texture freed: its cell looked for and given back; the way out at 0x11C is shared with ways that didn't go in.
-        {0xC265D3C21263F4C9ull, 0xC063341DA3183411ull, 102, {{0x94, "    rr7::texture_cells_enter();\n"}, {0xE0, "    rr7::texture_cells_leave();\n"},
+        {0xD51A8F9A5C165435ull, 102, {{0x94, "    rr7::texture_cells_enter();\n"}, {0xE0, "    rr7::texture_cells_leave();\n"},
                      {0x11C, "    rr7::texture_cells_leave();\n"}, {0x188, "    rr7::texture_cells_leave();\n"}}},
     };
     constexpr const char* kTextureDeclarations =
@@ -1194,17 +1201,42 @@ int cmd_lift(const Args& a) {
     for (const auto& [start, f] : cfg->functions())
         for (const TextureFunction& t : texture_functions) {
             if (t.words != f.words || f.end - f.start != f.words * 4) continue;
-            if (const uint64_t hash = code_hash(f); hash == t.usa || hash == t.japan) texture_hooks.emplace(start, &t);
+            if (shape_of(f) == t.shape) texture_hooks.emplace(start, &t);
         }
     // (All or none: a mark set for the thread but read from the game's global would be another one.)
     if (texture_hooks.size() != texture_functions.size()) texture_hooks.clear();
     // The game's frame function (000BDB84): a frame the RSX was too late for starts a countdown of 30 in which every second
     // frame isn't drawn. Counted from its first instruction; before the countdown's store (r0 the 30) the host says whether
-    // it is to start (ridgeracer7/src/late_frame.hpp). Hashes of the USA's and of Japan's program.
-    const HeapFunction frame_function = {0xB8D6E0D6A05C57D0ull, 0x17BCC322F7403D77ull, 145,
+    // it is to start (ridgeracer7/src/late_frame.hpp).
+    const HeapFunction frame_function = {0x310CC4E8E16139F9ull, 145,
                                          {{0x0, "    rr7::late_frame_begin();\n"}, {0x208, "    r0 = rr7::late_frame_countdown(r0);\n"}}};
     constexpr const char* kFrameDeclarations = "namespace rr7 {\nvoid late_frame_begin();\nuint64_t late_frame_countdown(uint64_t);\n}\n";
     size_t frame_hooked = 0;
+    // The scene of the cars shown in the menus: its next car may be put in before the last one is destroyed, which ends the
+    // game (issues 49 and 54; ridgeracer7/src/car_scene.hpp). Before the scene is made (r3 the scene); before a viewer makes
+    // it for its car; before a part's material is noted in the scene's table (r29 the free place, r9 its address); and around
+    // the frame's countdown and the destruction, which are run on the scenes set aside too.
+    struct CarFunction { uint64_t shape; uint32_t words; std::vector<HostBefore> before; const char* around; };
+    const std::vector<CarFunction> car_functions = {
+        {0x858E238F0433AF30ull, 168, {{0x0, "    rr7::car_scene_create(m, r3);\n"}}, nullptr},
+        {0x1D2320182E9474E6ull, 39, {{0x40, "    rr7::car_viewer_create(m, r3);\n"}}, nullptr},
+        {0xF5775C2643A20F48ull, 70, {{0xD0, "    r9 = rr7::car_part_place(r29, r9, r1);\n"}}, nullptr},
+        {0x45E0AA9A7F26C199ull, 59, {}, "rr7::car_scene_frame"},
+        {0xC298AD4EFC83CDA7ull, 120, {}, "rr7::car_scene_destroy"},
+    };
+    constexpr const char* kCarDeclarations =
+        "namespace rr7 {\nvoid car_scene_create(uint8_t*, uint64_t);\nvoid car_viewer_create(uint8_t*, uint64_t);\n"
+        "uint64_t car_part_place(uint64_t, uint64_t, uint64_t);\nvoid car_scene_frame(Cpu&, void (*)(Cpu&));\n"
+        "void car_scene_destroy(Cpu&, void (*)(Cpu&));\n}\n";
+    std::map<uint32_t, const CarFunction*> car_hooks;
+    for (const auto& [start, f] : cfg->functions())
+        for (const CarFunction& k : car_functions)
+            if ((f.landing_pads.empty() || !k.around) && k.words == f.words && f.end - f.start == f.words * 4 && shape_of(f) == k.shape) car_hooks.emplace(start, &k);
+    // (The making and the frame's countdown only together: a scene set aside that no frame counts down would stay for ever.
+    // The others do no harm alone, and the part's place alone keeps the C library's mark whole.)
+    const auto car_found = [&](size_t which) { return std::ranges::any_of(car_hooks, [&](const auto& hook) { return hook.second == &car_functions[which]; }); };
+    if (!car_found(0) || !car_found(3))
+        std::erase_if(car_hooks, [&](const auto& hook) { return hook.second == &car_functions[0] || hook.second == &car_functions[1] || hook.second == &car_functions[3]; });
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1212,15 +1244,15 @@ int cmd_lift(const Args& a) {
         input.keep_pc = a.keep_pc;
         input.keep_registers = a.keep_registers;
         if (std::ranges::find(hash_of, start) != hash_of.end())
-            std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
+            std::println("function {:08X}: hash {:016X}, shape {:016X}, {} words, {} bytes", start, code_hash(f), shape_of(f), f.words, f.end - f.start);
         if (f.landing_pads.empty())
             for (const KnownBody& known : kKnownBodies)
                 if (known.words == f.words && known.hash == code_hash(f)) input.native = known.host, ++native_copies;
         if (f.landing_pads.empty())
             for (const HeapFunction& h : heap_functions) {
                 if (h.words != f.words) continue;
-                if (const uint64_t hash = code_hash(f); hash != h.usa && hash != h.japan) continue;
-                // Each place must be an instruction of the function's (the hash pins the bytes, so this holds).
+                if (f.end - f.start != f.words * 4 || shape_of(f) != h.shape) continue;
+                // Each place must be an instruction of the function's (the shape pins them, so this holds).
                 if (!std::ranges::all_of(h.before, [&](const HostBefore& b) {
                         return std::ranges::any_of(input.insns, [&](const auto& i) { return i.first == start + b.at; });
                     }))
@@ -1232,7 +1264,7 @@ int cmd_lift(const Args& a) {
             }
         if (f.landing_pads.empty())
             for (const TableFunction& t : table_functions) {
-                if (t.words != f.words || t.hash != code_hash(f)) continue;
+                if (t.words != f.words || f.end - f.start != f.words * 4 || t.shape != shape_of(f)) continue;
                 input.host_before.emplace_back(start, "    rr7::resource_table_enter();\n");
                 for (const uint32_t at : t.leaves) input.host_before.emplace_back(start + at, "    rr7::resource_table_leave();\n");
                 input.declarations = kTableDeclarations;
@@ -1240,11 +1272,16 @@ int cmd_lift(const Args& a) {
                 break;
             }
         if (f.landing_pads.empty() && f.words == frame_function.words)
-            if (const uint64_t hash = code_hash(f); hash == frame_function.usa || hash == frame_function.japan) {
+            if (f.end - f.start == f.words * 4 && shape_of(f) == frame_function.shape) {
                 for (const HostBefore& b : frame_function.before) input.host_before.emplace_back(start + b.at, b.code);
                 input.declarations = kFrameDeclarations;
                 ++frame_hooked;
             }
+        if (const auto it = car_hooks.find(start); it != car_hooks.end()) {
+            for (const HostBefore& b : it->second->before) input.host_before.emplace_back(start + b.at, b.code);
+            if (it->second->around) input.around = it->second->around;
+            input.declarations = kCarDeclarations;
+        }
         const auto hook_textures = [&](uint32_t of, uint32_t at) {
             const auto it = texture_hooks.find(of);
             if (it == texture_hooks.end()) return;
@@ -1361,6 +1398,8 @@ int cmd_lift(const Args& a) {
     std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
                  texture_hooks.size(), texture_functions.size());
     std::println("the game's frames: {} of its 1 function found, one late frame costing one (ridgeracer7/src/late_frame.hpp)", frame_hooked);
+    std::println("the menus' cars: {} of their {} functions found, a car let go of set aside until it is destroyed (ridgeracer7/src/car_scene.hpp)", car_hooks.size(),
+                 car_functions.size());
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

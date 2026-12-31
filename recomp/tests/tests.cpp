@@ -18,6 +18,7 @@
 #include "rsx_program.hpp"
 #include "rsx_spirv.hpp"
 #include "cfg.hpp"
+#include "code_shape.hpp"
 #include "content.hpp"
 #include "elf.hpp"
 #include "elf_builder.hpp"
@@ -110,6 +111,42 @@ void test_lift_dataflow() {
 }
 
 // ---------------------------------------------------------------- the C library's memcpy as the host's
+// A function of the game's found by its shape (code_shape.hpp) in every region's program: where its calls go and which
+// entries of the table of contents it names may differ, nothing else. And one run inside a host's function (lift.hpp's around).
+void test_code_shape() {
+    const auto shape = [](const std::vector<uint32_t>& words) {
+        std::vector<uint8_t> bytes;
+        for (const uint32_t w : words)
+            for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<uint8_t>(w >> shift));
+        return code_shape(bytes);
+    };
+    // lwz r30,-0x7e10(r2); bl far on; cmpwi r3,0; beq +8; ld r4,0x10(r2); lwz r0,4(r3); blr
+    const std::vector<uint32_t> usa = {0x83C281F0, 0x48001235, 0x2C030000, 0x41820008, 0xE8820010, 0x80030004, 0x4E800020};
+    const auto with = [&](size_t at, uint32_t word) {
+        std::vector<uint32_t> words = usa;
+        words[at] = word;
+        return shape(words);
+    };
+    CHECK(with(0, 0x83C28208) == shape(usa));  // another entry of the table of contents
+    CHECK(with(1, 0x4BFFE235) == shape(usa));  // a call to elsewhere, before it
+    CHECK(with(4, 0xE8820028) == shape(usa));
+    CHECK(with(0, 0x83E281F0) != shape(usa));  // another register
+    CHECK(with(1, 0x48001234) != shape(usa));  // a jump, no call
+    CHECK(with(1, 0x48000009) != shape(usa));  // a call into itself
+    CHECK(with(3, 0x4182000C) != shape(usa));  // another branch inside it
+    CHECK(with(4, 0xE8820011) != shape(usa));  // ldu
+    CHECK(with(5, 0x80030008) != shape(usa));  // another field
+    LiftInput in;
+    in.start = 0x10000;
+    for (const uint32_t w : {0x38630001u, 0x4E800020u}) in.insns.emplace_back(in.start + 4 * static_cast<uint32_t>(in.insns.size()), ppu::decode(w));
+    in.is_function = [](uint32_t) { return false; };
+    in.around = "rr7::around";
+    const Lifted l = lift(in);
+    CHECK(l.ok);
+    CHECK(l.code.find("static void fn_00010000_lifted(Cpu& c) {") != std::string::npos);
+    CHECK(l.code.find("void fn_00010000(Cpu& c) { rr7::around(c, fn_00010000_lifted); }") != std::string::npos);
+}
+
 // A function the lifter knows as memcpy (lift.hpp's native_copy) is the host's copy, its own body kept for the calls the
 // host's can't stand in for; native_copy (qilin/rt/native_calls.hpp) copies only ranges apart and inside the 4 GiB.
 void test_native_copy() {
@@ -2118,6 +2155,7 @@ int main(int argc, char** argv) {
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();
+    test_code_shape();
     test_native_set();
     test_native_move();
     test_read_after_return();

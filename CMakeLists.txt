@@ -248,6 +248,12 @@ target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
 set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
+# Its cars in the menus, the next put in before the last is destroyed (car_scene_test.cpp).
+add_executable(ridgeracer7_car_scene_test ridgeracer7/tests/car_scene_test.cpp ridgeracer7/src/car_scene.cpp)
+target_include_directories(ridgeracer7_car_scene_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_car_scene_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_car_scene_test COMMAND ridgeracer7_car_scene_test)
+set_tests_properties(ridgeracer7_car_scene_test PROPERTIES TIMEOUT 30)
 # Which faults on a protected page are made again (fault_retry_test.cpp).
 add_executable(ridgeracer7_fault_retry_test ridgeracer7/tests/fault_retry_test.cpp)
 target_include_directories(ridgeracer7_fault_retry_test PRIVATE ridgeracer7/src)
@@ -338,6 +344,7 @@ set_tests_properties(ridgeracer7_texture_queue_test PROPERTIES TIMEOUT 60)
 # The translated programs' other forms for draw state (rsx_spirv.hpp's Variant), on synthetic programs.
 add_executable(ridgeracer7_shader_forms_test ridgeracer7/tests/shader_forms_test.cpp)
 target_link_libraries(ridgeracer7_shader_forms_test PRIVATE qilin_recomp qilin_warnings)
+target_include_directories(ridgeracer7_shader_forms_test PRIVATE ridgeracer7/src)
 qilin_tool(ridgeracer7_shader_forms_test)
 add_test(NAME ridgeracer7_shader_forms_test COMMAND ridgeracer7_shader_forms_test)
 add_executable(qilin_tests recomp/tests/tests.cpp)
@@ -708,6 +715,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/resource_table.cpp
     ridgeracer7/src/texture_lists.cpp
     ridgeracer7/src/late_frame.cpp
+    ridgeracer7/src/car_scene.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
     ridgeracer7/src/texture_packs.cpp

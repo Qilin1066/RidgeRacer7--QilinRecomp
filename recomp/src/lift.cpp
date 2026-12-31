@@ -221,6 +221,10 @@ public:
                                    "void {0}(Cpu& c) {{\n{3}    if (!{5}(c)) {0}_lifted(c);\n}}\n",
                                    name, prologue(), body, f_.keep_pc ? std::format("    c.pc = 0x{:08X}u;\n", f_.start) : std::string(), host.include, host.function);
         }
+        if (!f_.around.empty() && f_.landing_pads.empty()) {
+            const std::string name = fn_name(f_.start);
+            out.code = std::format("static void {0}_lifted(Cpu& c) {{\n{1}{2}}}\nvoid {0}(Cpu& c) {{ {3}(c, {0}_lifted); }}\n", name, prologue(), body, f_.around);
+        }
         if (f_.rr7_camera_update)
             out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
         if (!f_.rr7_distance_loads.empty())

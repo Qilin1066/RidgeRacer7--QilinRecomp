@@ -95,7 +95,7 @@ A sound's header (`0xd0` bytes for PCM, `0x100` for ATRAC3plus):
 
 What the names say is in it: textures and their shadow maps at several sizes (the bulk of the bytes), models, materials, the courses' collision and road data (`RoadPoly`, `RunOffArea`, `Danmen`), per-car packs (27 cars, by the names of their sound files), engine sounds (416 `EngineWave` packs), the menus' screens (`Obj_...`), fonts, text in each language, replays and ghosts.
 
-**The compression** is an LZ of 16-bit little-endian tokens (`runtime/include/qilin/rt/native_unpack.hpp`, which stands in for the game's routine and hands anything odd back to its lifted form). A token above `0xFEFF` is followed by its low byte plus one bytes to be taken as they are. Any other copies its low five bits plus 3 bytes from its upper eleven bits plus 1 back in what has been unpacked. The `qilin` tools don't unpack packs.
+**The compression** is an LZ of 16-bit little-endian tokens (`runtime/include/qilin/rt/native_unpack.hpp`, a host's version of the game's routine, which hands anything odd back to its lifted form; the game runs the lifted one). A token above `0xFEFF` is followed by its low byte plus one bytes to be taken as they are. Any other copies its low five bits plus 3 bytes from its upper eleven bits plus 1 back in what has been unpacked. The `qilin` tools don't unpack packs.
 
 ## The shaders
 

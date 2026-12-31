@@ -111,6 +111,8 @@ VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
     return m;
 }
 
+std::atomic<bool> g_new_surface{false};  // (window_has_new_surface)
+
 // What the console says about controllers, so a player can see what SDL found.
 // (Into the log too, through note: on standard error only, it never reached ridgeracer7.log, which F9's capture and bug
 // reports carry, and a game started from the launcher has no console to see it in.)
@@ -646,6 +648,7 @@ struct Display::Impl {
         };
         if (!has_window()) return false;
         VkSurfaceKHR next = VK_NULL_HANDLE;
+        g_new_surface.store(false);  // (this is made on it; one that comes from here on is told anew)
         if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &next)) {
             if (!has_window()) return false;
             // (Refused while there is a window: its last user, the surface before it or the system's own transition, may still
@@ -1604,6 +1607,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     if (d.window) {
         if (d.background) return false;  // iPadOS and Android: nothing drawn in the background
         // (Not every driver answers a surface whose native window is gone with VK_ERROR_SURFACE_LOST_KHR.)
+        if (g_new_surface.exchange(false)) d.surface_stale = true, d.surfaces_lost = 0;
         if (d.surface_stale && d.surface) d.recreate_surface();
         const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync ||
                              (!d.picture.vsync && d.variable_refresh_built != d.picture.variable_refresh) || !d.swapchain;
@@ -1924,6 +1928,7 @@ bool Display::fullscreen() const { return impl_->window != nullptr; }  // the wh
 #else
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
 #endif
+void Display::window_has_new_surface() { g_new_surface.store(true); }
 bool Display::take_low_memory() { return impl_->low_memory.exchange(false); }
 bool Display::in_background() const { return impl_->background; }
 // The fullscreen mode for even frames: the desktop's (borderless) when its

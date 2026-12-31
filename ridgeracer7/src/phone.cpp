@@ -8,6 +8,8 @@
 #include <SDL3/SDL.h>
 
 #include <atomic>
+
+#include "qilin/host/display.hpp"
 #elif defined(QILIN_IOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -72,6 +74,9 @@ void tap() {
 }  // namespace rr7::phone
 
 #if defined(__ANDROID__)
+extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_ridgeracer7_GameActivity_nativeNewSurface(JNIEnv*, jclass) {
+    qilin::host::Display::window_has_new_surface();
+}
 extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_ridgeracer7_GameActivity_nativeSaving(JNIEnv*, jclass, jboolean on) {
     rr7::phone::g_saving.store(on != JNI_FALSE, std::memory_order_relaxed);
 }

@@ -92,10 +92,20 @@ public final class GameActivity extends SDLActivity {
         }
     };
 
+    // The window has another surface: told by itself, as SDL may leave out that the app was away (display.hpp).
+    private static native void nativeNewSurface();
     private void followPictureRate() {
         if (mSurface == null) return;
         mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            @Override public void surfaceCreated(SurfaceHolder holder) {  // (a new one after each time away; SDL's own callback has had it)
+                askPictureRate();
+                if (mBrokenLibraries) return;
+                try {
+                    nativeNewSurface();
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("RidgeRacer7", "The game isn't told of a new surface: it was built by an older app");
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });

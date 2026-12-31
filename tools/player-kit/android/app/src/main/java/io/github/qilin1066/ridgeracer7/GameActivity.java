@@ -3,6 +3,9 @@ package io.github.qilin1066.ridgeracer7;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import java.util.List;
@@ -108,8 +111,42 @@ public final class GameActivity extends SDLActivity {
     private final android.content.BroadcastReceiver saverChanged = new android.content.BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, android.content.Intent intent) { tellSaving(); }
     };
+    // Played while another window has the focus (a handheld's floating panel, a chat bubble, split screen): the game is told
+    // that it is in front, or it stood still for as long (PhoneRules.Focus).
+    private final PhoneRules.Focus focus = new PhoneRules.Focus();
+    private boolean resumed;
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+    private void playedHere() {
+        if (!stale && !mBrokenLibraries && resumed && focus.input()) nativeFocusChanged(true);
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
+        return super.dispatchKeyEvent(event);
+    }
+    // (A stick or cross pad pushed well over: a resting stick's drift isn't play.)
+    private static final int[] CONTROLLER_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
+            for (int axis : CONTROLLER_AXES)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); break; }
+        return super.dispatchGenericMotionEvent(event);
+    }
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         if (!stale) tellSaving();
     }
 

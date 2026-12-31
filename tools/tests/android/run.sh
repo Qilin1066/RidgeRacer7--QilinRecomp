@@ -31,3 +31,4 @@ run SaveBackupTest "$work/saves"
 run LauncherRulesTest "$work/rules"
 run ObjectKeysTest
 run DurableTest
+run PhoneRulesTest

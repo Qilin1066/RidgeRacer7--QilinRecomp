@@ -716,6 +716,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/texture_lists.cpp
     ridgeracer7/src/late_frame.cpp
     ridgeracer7/src/car_scene.cpp
+    ridgeracer7/src/heap_guard.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
     ridgeracer7/src/texture_packs.cpp

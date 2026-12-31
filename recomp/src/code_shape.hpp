@@ -35,4 +35,12 @@ inline uint64_t code_shape(std::span<const uint8_t> code) {
     return hash;
 }
 
+// How often each of a set of functions was found, for a mend that needs them all: whether each was, exactly once. (One found
+// twice is another function that looks the same, or a second copy: which of them the game means isn't known.)
+inline bool each_found_once(std::span<const size_t> found) {
+    for (const size_t n : found)
+        if (n != 1) return false;
+    return !found.empty();
+}
+
 }  // namespace qilin

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -31,6 +32,15 @@ constinit std::atomic<size_t> g_count;     // its size, looked at every frame
 constinit std::atomic<uint32_t> g_scene;   // where the game's scene is, and the shared models: known once used
 constinit std::atomic<uint32_t> g_models;
 thread_local Scene* t_aside = nullptr;     // the scene set aside this thread runs the game's code on
+
+// A development aid: RR7_CAR_SCENE=0 leaves the game's own way, which ends it.
+bool off() {
+    static const bool is = [] {
+        const char* const v = std::getenv("RR7_CAR_SCENE");
+        return v && v[0] == '0' && !v[1];
+    }();
+    return is;
+}
 
 int32_t load(const uint8_t* p) {
     return static_cast<int32_t>(uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3]);
@@ -94,6 +104,7 @@ void run_on(Cpu& c, Scene& scene, const Run& run) {
 }  // namespace
 
 void car_models_set(uint8_t* m, uint64_t models) {
+    if (off()) return;
     g_models.store(static_cast<uint32_t>(models), std::memory_order_release);
     const uint32_t scene = g_scene.load(std::memory_order_acquire);
     if (!scene) return;
@@ -102,6 +113,8 @@ void car_models_set(uint8_t* m, uint64_t models) {
 }
 
 void car_scene_create(uint8_t* m, uint64_t scene) {
+    if (off()) return;
+    g_scene.store(static_cast<uint32_t>(scene), std::memory_order_release);
     uint8_t* const at = m + static_cast<uint32_t>(scene);
     const int32_t left = load(at);
     if (left <= 0) return;
@@ -110,6 +123,7 @@ void car_scene_create(uint8_t* m, uint64_t scene) {
 }
 
 void car_viewer_create(uint8_t* m, uint64_t scene) {
+    if (off()) return;
     uint8_t* const at = m + static_cast<uint32_t>(scene);
     if (load(at) > 0 || parts(at) <= 0) return;
     store(at, kCountdown);
@@ -117,6 +131,7 @@ void car_viewer_create(uint8_t* m, uint64_t scene) {
 }
 
 void car_scene_frame(Cpu& c, GuestFn lifted) {
+    if (off()) return lifted(c);
     // (Said once, so a player's log shows that this disc's functions were found.)
     static std::atomic_flag said;
     if (!said.test(std::memory_order_relaxed) && !said.test_and_set())
@@ -131,7 +146,10 @@ void car_scene_frame(Cpu& c, GuestFn lifted) {
 
 void car_scene_destroy(Cpu& c, GuestFn lifted) {
     if (!t_aside) {
+        if (off()) return lifted(c);
         for (Scene& scene : take()) run_on(c, scene, [&] { car_scene_destroy(c, lifted); });
+        // (Nothing is in the scene any more, and the game may give its memory back: not looked at again until it is next used.)
+        g_scene.store(0, std::memory_order_release);
         return lifted(c);
     }
     // (It empties the shared table: that has the old car's models in it for the while, and then the new one's again.)
@@ -145,7 +163,7 @@ void car_scene_destroy(Cpu& c, GuestFn lifted) {
 }
 
 uint64_t car_part_place(uint64_t index, uint64_t place, uint64_t stack) {
-    if (static_cast<int32_t>(index) >= 0) return place;
+    if (static_cast<int32_t>(index) >= 0 || off()) return place;
     static std::atomic<int> said{0};
     if (said.fetch_add(1, std::memory_order_relaxed) < 3) qilin::rt::log("(cars) a part more than the scene has room for: its material is not noted");
     return stack + 0x60;  // (the callees' parameters' room, which no call follows to use)

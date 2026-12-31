@@ -1234,11 +1234,20 @@ int cmd_lift(const Args& a) {
     for (const auto& [start, f] : cfg->functions())
         for (const CarFunction& k : car_functions)
             if ((f.landing_pads.empty() || !k.around) && k.words == f.words && f.end - f.start == f.words * 4 && shape_of(f) == k.shape) car_hooks.emplace(start, &k);
-    // (Only together: a scene set aside that no frame counts down would stay for ever, and one whose models stay behind would
-    // take the next car's. The part's place alone keeps the C library's mark whole.)
-    const auto car_found = [&](size_t which) { return std::ranges::any_of(car_hooks, [&](const auto& hook) { return hook.second == &car_functions[which]; }); };
-    if (!car_found(0) || !car_found(3) || !car_found(4) || !car_found(5))
-        std::erase_if(car_hooks, [&](const auto& hook) { return hook.second != &car_functions[2]; });
+    // (All or none: a scene set aside that no frame counts down would stay for ever, and one whose models stay behind would
+    // take the next car's. The part's place needs no other: it keeps the C library's mark whole by itself.)
+    std::vector<size_t> car_found(car_functions.size());
+    for (const auto& hook : car_hooks) ++car_found[static_cast<size_t>(hook.second - car_functions.data())];
+    const size_t cars_known = static_cast<size_t>(std::ranges::count_if(car_found, [](size_t n) { return n != 0; }));
+    const bool cars_mended = each_found_once(car_found);
+    if (!cars_mended) std::erase_if(car_hooks, [&](const auto& hook) { return hook.second != &car_functions[2]; });
+    // The C library's free: where the mark of a block or of the one after it is written over, it calls abort() (its call at
+    // 0x17C, to which every such branch goes). Here it leaves the block as it is instead, by its own way out, which gives the
+    // heap's lock back (at 0x1B4): what the menus' cars spoil then costs some memory, not the game, on a disc whose functions
+    // above aren't found too: the library is the console maker's, not the game's (ridgeracer7/src/heap_guard.hpp).
+    constexpr uint64_t kFreeShape = 0x93C0711AB493E0B1ull;
+    constexpr uint32_t kFreeWords = 546, kFreeAborts = 0x17C, kFreeLeaves = 0x1B4;
+    size_t free_hooked = 0;
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1279,6 +1288,11 @@ int cmd_lift(const Args& a) {
                 input.declarations = kFrameDeclarations;
                 ++frame_hooked;
             }
+        if (f.landing_pads.empty() && f.words == kFreeWords && f.end - f.start == f.words * 4 && shape_of(f) == kFreeShape) {
+            input.host_before.emplace_back(start + kFreeAborts, std::format("    if (rr7::heap_block_left(r31)) goto L_{:08X};\n", start + kFreeLeaves));
+            input.declarations = "namespace rr7 {\nbool heap_block_left(uint64_t);\n}\n";
+            ++free_hooked;
+        }
         if (const auto it = car_hooks.find(start); it != car_hooks.end()) {
             for (const HostBefore& b : it->second->before) input.host_before.emplace_back(start + b.at, b.code);
             if (it->second->around) input.around = it->second->around;
@@ -1298,6 +1312,15 @@ int cmd_lift(const Args& a) {
             const uint32_t pc = load.address + *camera_shift;
             if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
         }
+    }
+    // What was found goes into the program too, said in the player's log as it starts: a report from a disc whose program is
+    // another one than those known then shows which mends it runs without.
+    if (const auto entry = std::ranges::find(inputs, elf.entry_code(), &LiftInput::start); entry != inputs.end()) {
+        entry->host_before.emplace_back(entry->start,
+                                        std::format("    rr7::lifted_places({}, \"heap {}/{}, texture table {}/{}, texture lists {}/{}, frames {}/1, menu cars {}/{}, memory guard {}/1\");\n",
+                                                    cars_mended, heap_hooked, heap_functions.size(), table_hooked, table_functions.size(), texture_hooks.size(), texture_functions.size(),
+                                                    frame_hooked, cars_known, car_functions.size(), free_hooked));
+        entry->declarations += "namespace rr7 {\nvoid lifted_places(bool, const char*);\n}\n";
     }
     const Clock::time_point functions_found = Clock::now();
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
@@ -1400,8 +1423,9 @@ int cmd_lift(const Args& a) {
     std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
                  texture_hooks.size(), texture_functions.size());
     std::println("the game's frames: {} of its 1 function found, one late frame costing one (ridgeracer7/src/late_frame.hpp)", frame_hooked);
-    std::println("the menus' cars: {} of their {} functions found, a car let go of set aside until it is destroyed (ridgeracer7/src/car_scene.hpp)", car_hooks.size(),
-                 car_functions.size());
+    std::println("the menus' cars: {} of their {} functions found, {} (ridgeracer7/src/car_scene.hpp)", cars_known, car_functions.size(),
+                 cars_mended ? "a car let go of set aside until it is destroyed" : "not each of them once: NO car is set aside");
+    std::println("the C library's free: {} of 1 found, a block whose mark was written over left as it is (ridgeracer7/src/heap_guard.hpp)", free_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

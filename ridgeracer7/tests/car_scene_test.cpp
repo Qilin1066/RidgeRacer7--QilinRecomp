@@ -28,7 +28,7 @@ bool g_spoiled = false;  // a freed block's mark was written over: where the C l
 int g_made = 0, g_destroyed = 0, g_ticks = 0;
 uint32_t g_next = 0x1000;
 std::map<uint32_t, bool> g_blocks;  // by address: still held
-std::vector<uint8_t> g_memory(0x10000);
+std::vector<uint8_t> g_memory(0x100000);
 
 uint32_t load(uint32_t a) {
     const uint8_t* const p = &g_memory[a];
@@ -214,5 +214,33 @@ int main() {
     c.r[3] = kScene;
     destroy(c);
     check(!g_spoiled, "a part too many writes over nothing");
+    // The scene's memory given back after it was destroyed, and used for something else: nothing there is taken for a scene.
+    start(true);
+    frame(c), viewer_puts_in();
+    c.r[3] = kScene;
+    destroy(c);
+    for (uint32_t i = 0; i < 0x30; i += 4) store(kScene + i, 0x00010001);
+    set_model(3);
+    check(load(kScene) == 0x00010001 && load(kScene + 0x2C) == 0x00010001 && !rr7::car_scenes_aside(), "memory that is a scene no more is let be");
+    // Hundreds of cars, each after another wait, with the menus left and entered again now and then: nothing kept.
+    start(true);
+    g_next = 0x20000;
+    uint32_t seed = 7;
+    for (int car = 0; car < 500; ++car) {
+        viewer_puts_in();
+        check(parts() == 1 && has_wheels(), "each of hundreds of cars is there, with its wheels");
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t wait = seed >> 16 & 7;
+        if ((seed >> 20 & 15) == 0) {
+            c.r[3] = kScene;
+            destroy(c);
+        } else {
+            viewer_lets_go();
+        }
+        for (uint32_t i = 0; i < wait; ++i) frame(c);
+        check(rr7::car_scenes_aside() <= 4 || wait == 0, "no more are aside than the last frames'");
+    }
+    for (int i = 0; i < 4; ++i) frame(c);
+    check(!g_spoiled && g_destroyed == 500 && held() == 0 && !rr7::car_scenes_aside(), "and all are given back");
     std::puts("car scene: ok");
 }

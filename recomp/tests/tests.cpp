@@ -136,6 +136,11 @@ void test_code_shape() {
     CHECK(with(3, 0x4182000C) != shape(usa));  // another branch inside it
     CHECK(with(4, 0xE8820011) != shape(usa));  // ldu
     CHECK(with(5, 0x80030008) != shape(usa));  // another field
+    // A mend that needs several functions: each found, and once.
+    CHECK(each_found_once(std::vector<size_t>{1, 1, 1}));
+    CHECK(!each_found_once(std::vector<size_t>{1, 0, 1}));
+    CHECK(!each_found_once(std::vector<size_t>{1, 2, 1}));
+    CHECK(!each_found_once({}));
     LiftInput in;
     in.start = 0x10000;
     for (const uint32_t w : {0x38630001u, 0x4E800020u}) in.insns.emplace_back(in.start + 4 * static_cast<uint32_t>(in.insns.size()), ppu::decode(w));

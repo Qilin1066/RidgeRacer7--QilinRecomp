@@ -4,12 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - Linux, Mac, iPhone and iPad: everything under 0.19.2 below is new here too. That version was made for Windows and Android only.
 
 ### Added
 
 - Force feedback for steering wheels in races: the game's own forces, on wheels whose driver offers constant force. The game now reads your wheel as a Logitech G25, pedals and all, with finer steering than before. Strength (30% at first), off and reverse are on the Controls page. They start gently, and stop while the game loads, waits or is left. On a Mac, Logitech's wheels steer without them (#52).
 - Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb).
 
 ### Changed
 
@@ -17,6 +19,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Pictures between the game's own are given up one step at a time when drawing them all makes the game itself late, and tried again later.
 - The frame rate setting says what it does on displays other than 120 Hz, and F3 judges the frame rate by the display's.
 - "Test the controllers": every button can be tried. The controllers leave the menu alone meanwhile, and B (Circle) held for a second ends the test.
+- The launcher says where the unpacked disc and the compiled files go as you choose your disc image or game folder, and lets you pick another folder there.
 
 ### Fixed
 
@@ -40,6 +43,16 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: the game also opens full screen after an update straight from 0.19.1 or an earlier version (#51).
 - Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
 - Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
+- Setting the game up in Recomp Launcher, or with `--setup`, says before the disc is unpacked, not minutes later, that Vulkan 1.3 or room on the drive is missing. A folder with too long a path is named as the reason when a build fails.
+- Recomp Launcher no longer asks for another disc when the drive is too full to unpack the one you chose: it says so.
+- Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
+- Reports leave out your account name in Windows' short form (`ALICES~1`), where the home folder is reached by a link, and where the name has accents, too.
+- When the game froze and Windows closed it, the launcher says so.
+- "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
+- The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
+- Files that Finder or Explorer leave in the download's folder no longer have the game built again.
+- Linux: the game is compiled for one C library version (2.35) instead of your system's own. It keeps starting after Bazzite, Silverblue or SteamOS go back to an earlier image, and inside a Flatpak's or Steam's container.
+- Linux on ARM: the game is compiled for every 64-bit ARM processor, no longer for what the compiler takes yours to be. On some, such as the Snapdragon 8 Gen 2, that could end a game with "illegal instruction".
 
 ## [0.19.2] - 2026-12-29
 

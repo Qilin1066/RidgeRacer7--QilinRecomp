@@ -1314,6 +1314,7 @@ struct Renderer {
     float wide_asked = 1.0f;   // (renderer_set_widescreen)
     PictureExtras extras;      // what else took of the graphics memory as scale_most was reckoned
     uint32_t scale_most = 4;   // the most the GPU's memory holds, as reckoned or found, since the settings were last changed
+    uint32_t scale_found = 4;  // ...as found while drawing: only the player's own choice asks for more again
     uint32_t memory_turn = 0, memory_over = 0;  // flips since the memory was last looked at, and how often it was too much in a row
     bool scale_short = false;  // an image at `scale` found no memory: one step less from the next flip
     uint32_t image_most = 0;   // the GPU's largest image side
@@ -2237,16 +2238,21 @@ constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generat
            (frame_generation ? kFsr3FrameGeneration : 0);
 }
 std::atomic<uint32_t> g_scale_refused{0};  // renderer_take_refused_scale
+std::atomic<uint32_t> g_scale_answered{0};  // the render resolution asked for that g_scale_now is the answer to
+std::atomic<bool> g_scale_again{false};     // renderer_try_scale_again
+void renderer_try_scale_again() { g_scale_again.store(true, std::memory_order_relaxed); }
+std::atomic<uint8_t> g_between_expected{0};
+void renderer_expect_interpolation(double hz) { g_between_expected.store(hz > 120.5 ? 2 : hz > 60.5 ? 1 : 0, std::memory_order_relaxed); }
 std::atomic<bool> g_in_front{true};
 void renderer_set_in_front(bool in_front) { g_in_front.store(in_front, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 static PictureExtras picture_extras() {
     const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
-    return {(options & kFsr3RatioMask) != 0, (options & kFsr3RatioMask) && (options & kFsr3FrameGeneration)};
+    const bool generated = (options & kFsr3RatioMask) && (options & kFsr3FrameGeneration);
+    return {(options & kFsr3RatioMask) != 0, generated, generated ? uint8_t{0} : g_between_expected.load(std::memory_order_relaxed)};
 }
-// What this program holds of the graphics card's memory, and what it may (host::Gpu's largest heap of the card's own; for a
-// chip in the processor, of the computer's). RR7_GRAPHICS_MEMORY=<MB>: as a card with that much for the picture (a
-// development aid).
+// What this program holds of the graphics card's memory, and what it may (graphics_memory_of). RR7_GRAPHICS_MEMORY=<MB>: as a
+// card with that much for the picture (a development aid).
 static GraphicsMemory graphics_memory(const host::Gpu& gpu) {
     if (const char* asked = std::getenv("RR7_GRAPHICS_MEMORY"); asked && *asked) {
         const uint64_t may = std::strtoull(asked, nullptr, 10) << 20;
@@ -2265,15 +2271,11 @@ static GraphicsMemory graphics_memory(const host::Gpu& gpu) {
     }();
     if (known) all.pNext = &budget;
     vkGetPhysicalDeviceMemoryProperties2(gpu.physical, &all);
-    uint32_t largest = VK_MAX_MEMORY_HEAPS;
     const VkPhysicalDeviceMemoryProperties& m = all.memoryProperties;
+    std::array<MemoryHeap, VK_MAX_MEMORY_HEAPS> heaps{};
     for (uint32_t i = 0; i < m.memoryHeapCount; ++i)
-        if ((m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && (largest == VK_MAX_MEMORY_HEAPS || m.memoryHeaps[i].size > m.memoryHeaps[largest].size))
-            largest = i;
-    if (largest == VK_MAX_MEMORY_HEAPS) return {};
-    if (known && budget.heapBudget[largest]) return {budget.heapBudget[largest], budget.heapUsage[largest], true};
-    // (Not told: three quarters of the card's, for this program and all else that is on the screen.)
-    return {m.memoryHeaps[largest].size / 4 * 3, 0, false};
+        heaps[i] = {m.memoryHeaps[i].size, known ? budget.heapBudget[i] : 0, known ? budget.heapUsage[i] : 0, (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0};
+    return graphics_memory_of(std::span<const MemoryHeap>(heaps.data(), m.memoryHeapCount), gpu.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
 }
 // The most times the game's resolution, up to `asked`, that the graphics memory holds with these. `now`: what is drawn now,
 // whose memory is given back for it; a scale of 0, nothing yet.
@@ -2284,6 +2286,8 @@ uint32_t renderer_scale_for(uint32_t scale) {
     const Renderer* const r = g_renderer;
     if (!r) return scale;
     if (r->care > 1) return 1;
+    // (The one asked for is drawn as it could be: no reckoning says it better.)
+    if (scale == g_scale_answered.load(std::memory_order_relaxed)) return std::min(scale, renderer_render_scale());
     const PictureSize now{renderer_render_scale(), renderer_widescreen()};
     const uint32_t taken = fitting_picture(scale, now.wide, r->image_most).scale;
     if (taken <= now.scale) return taken;  // (it holds more than that already)
@@ -2541,6 +2545,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     r->depth_blits = (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures && !(by_buffer && *by_buffer && *by_buffer != '0');
     r->scale = fits.scale, r->wide = fits.wide, r->image_most = max_image_side;
     g_scale_now.store(r->scale, std::memory_order_relaxed), g_wide_now.store(r->wide, std::memory_order_relaxed);
+    g_scale_answered.store(r->scale_asked, std::memory_order_relaxed);
     if (asked > 1 || wide > 1.0f)
         qilin::rt::log("the renderer draws at %ux the game's resolution and %.3f times as wide (asked: %ux, %.3f; the GPU's images go to %u across; depth %s, blits 0x%x)",
                        r->scale, static_cast<double>(r->wide), asked, static_cast<double>(wide), max_image_side,
@@ -3316,10 +3321,15 @@ void take_size(Renderer& r) {
     const uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
     const float asked_wide = g_widescreen.load(std::memory_order_relaxed);
     const PictureExtras extras = picture_extras();
-    if (asked != r.scale_asked || asked_wide != r.wide_asked || extras != r.extras) {
-        // (More is asked for: does the memory hold it? Where it doesn't, less from the start, and not after the game crawled.)
-        r.scale_asked = asked, r.wide_asked = asked_wide, r.scale_most = 4;
-        const PictureSize wish = fitting_picture(asked, asked_wide, r.image_most);
+    const bool again = g_scale_again.exchange(false, std::memory_order_relaxed);
+    const bool players = again || asked != r.scale_asked || asked_wide != r.wide_asked;
+    if (players || extras != r.extras) {
+        // (More is asked for: does the memory hold it? Where it doesn't, less from the start, and not after the game crawled.
+        // What was found not to fit while it was drawn stays so until the player asks: what else takes memory comes and goes by itself,
+        // on a phone that is hot for one, and the picture would go up and down with it.)
+        if (players) r.scale_found = 4;
+        r.scale_asked = asked, r.wide_asked = asked_wide, r.scale_most = r.scale_found;
+        const PictureSize wish = fitting_picture(std::min(asked, r.scale_most), asked_wide, r.image_most);
         if (wish.scale > 1 && r.care < 2 && picture_bytes(wish.scale, wish.wide, extras) > picture_bytes(r.scale, r.wide, r.extras)) {
             r.scale_most = scale_in_memory(*r.gpu, wish.scale, wish.wide, extras, {r.scale, r.wide}, r.extras);
             if (r.scale_most < wish.scale) say_scale_refused(*r.gpu, wish.scale, r.scale_most);
@@ -3341,7 +3351,8 @@ void take_size(Renderer& r) {
             r.scale_short = true, r.memory_over = 0;
         }
     }
-    if (r.scale_short) r.scale_most = std::max(r.scale - 1, 1u);
+    if (r.scale_short) r.scale_most = r.scale_found = std::max(r.scale - 1, 1u);
+    g_scale_answered.store(asked, std::memory_order_relaxed);
     // (A driver that stopped again and again is drawn for as carefully as can be: renderer_start.)
     const PictureSize fits = fitting_picture(r.care > 1 ? 1 : std::min(asked, r.scale_most), asked_wide, r.image_most);
     const uint32_t wanted = fits.scale;
@@ -4853,7 +4864,7 @@ void fsr3_turn(Renderer& r) {
         f.off_flips = off ? std::min(f.off_flips + 1, kFsr3OffFlips + 1) : 0;
         f.fg_off_flips = off || !f.fg ? std::min(f.fg_off_flips + 1, kFsr3OffFlips + 1) : 0;
         if (f.off_flips == kFsr3OffFlips) fsr3_release(r, true);
-        else if (f.fg_off_flips == kFsr3OffFlips) fsr3_release(r, false);
+        else if (f.fg_off_flips == kFsr3OffFlips && (f.hudless.image || f.fg_ready == 1 || f.fg_no_memory)) fsr3_release(r, false);
     }
     if (f.ratio <= 0.0f || !f.known || r.replaying || !fsr3_ready(r)) {
         f.reset = true;

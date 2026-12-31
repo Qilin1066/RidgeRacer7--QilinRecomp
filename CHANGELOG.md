@@ -16,6 +16,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- "120 (AMD FSR 3 frame generation)" is gone from the frame rates. At speed it showed the bumper twice beside your car, with dark blurs on the road. If you had it on, you now get the frames drawn between the game's own, which are exact and go up to 240 a second. FSR 3's anti-aliasing and upscaling stay.
 - The render resolution changes at once, while you play. It needed another start of the game.
 - The aspect ratio changes at once too, and "Original" now shows 16:9 as well. Auto follows the window to another screen.
 - At 2x to 4x, leaves, thin bright lines and lit windows keep their full brightness when the picture is brought down to the window's size. They came out a little too dark.
@@ -28,7 +29,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
-- A render resolution that needs more than the graphics card's memory no longer makes the game crawl or ends it. The game draws the largest that fits and tells you, and the Display page marks the steps that are too much. Where another program takes the memory later, the game goes a step lower and says so.
+- A render resolution that needs more than the graphics card's memory no longer makes the game crawl or ends it. The game draws the largest that fits and tells you, and the Display page marks the steps that are too much. Where another program takes the memory later, the game goes a step lower and says so; your setting stays, for the next start.
+- On computers whose graphics chip shares the computer's memory, the higher render resolutions are judged by all of that memory, not by the small part set aside for the chip.
 - FSR 3 smeared the race where it wasn't told how the scenery moves. It now follows the camera's own movement everywhere, and no longer works on the cars' shadows instead of the race, as it did in many frames.
 - A higher render resolution reaches the whole picture. The race was drawn at 2x to 4x and then brought back to 1920 by 1080 before it was shown; only the speedometer, the map and the menus were sharper.
 - A picture the game's own program had looked at is still shown at the render resolution and width you chose, not at 1x and 16:9.

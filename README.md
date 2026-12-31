@@ -35,7 +35,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 
 - **Widescreen** — Auto (the screen's shape), 21:9 ultrawide (64:27) and 32:9 as well as the game's 16:9: the race is seen wider, not stretched; the race's HUD goes to the screen's edges (or stays in the middle, or is stretched), and can be moved in from the edges by up to 25%; menus and films stay in the middle at their own shape
 - **Higher resolution** — the game drawn up to 4 times its own 1920 by 1080 each way (3840 by 2160 at 2x)
-- **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, AMD FSR 3 temporal anti-aliasing, upscaling and frame generation of the 3D scene, and 2x to 16x anisotropic filtering for sharp roads into the distance
+- **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, AMD FSR 3 temporal anti-aliasing and upscaling of the 3D scene, and 2x to 16x anisotropic filtering for sharp roads into the distance
 - **Texture packs** — replacement PNGs at any size, loaded without holding up a frame; the game's own textures can be saved out to make one
 - **A CRT look** — raster lines and phosphor stripes, each adjustable
 

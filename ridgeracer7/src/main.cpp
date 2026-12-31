@@ -377,6 +377,7 @@ private:
                                            .picture = std::move(picture),
                                            .dump = dump,
                                            .say = [](const std::string& text) { qilin::rt::log("driver: %s", text.c_str()); },
+                                           .speed = rr7::set_vblank_scale,
                                            .end = [] { qilin::host::request_quit(); }},
                                           names()) {}
     static std::vector<std::string> names() {

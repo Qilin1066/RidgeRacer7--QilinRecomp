@@ -27,6 +27,7 @@ int main() {
                             .picture = [&](uint64_t flip) { pictures.push_back(flip); },
                             .dump = [&](const std::string& file) { said.push_back("dump " + file); },
                             .say = [&](const std::string& text) { said.push_back(text); },
+                            .speed = [&](int times) { return (times == 3 || times == -2) && (said.push_back("speed"), true); },
                             .end = [&] { ended = true; }},
                            {"cross", "start", "left"});
     check(driver.step(1).empty(), "nothing asked for, nothing held");
@@ -59,13 +60,14 @@ int main() {
     driver.step(34);
     check(memory.at(0x204) == 2, "while it holds it");
     memory.at(0x110) = 0, memory.at(0x204) = 0x1f;
-    driver.add("drop\nfree\nuntil 100>4 77 5\nsay 100>4 110>4\nevery 10\nwait 25\nevery 0\nwalk\nend\n");
+    driver.add("drop\nfree\nuntil 100>4 77 5\nsay 100>4 110>4\nevery 10\nwait 25\nevery 0\nslow 2\nspeed 9\nwalk\nend\n");
     driver.step(40), driver.step(44);
     check(said.back().starts_with("until: 100>4 is there"), "not yet given up");
     driver.step(45);
     check(said.back() == "flip 45 100>4=0000001f 110>4 is nothing", "given up, then said");
     for (uint64_t flip = 46; flip <= 70; ++flip) driver.step(flip);
     check(pictures == std::vector<uint64_t>{46, 56, 66}, "a picture every ten flips");
+    check(said.size() > 2 && said[said.size() - 3] == "speed" && said[said.size() - 2] == "not a command: speed 9", "the speed, or none");
     check(said.back() == "not a command: walk" && ended, "a wrong line is said, the rest goes on");
     return 0;
 }

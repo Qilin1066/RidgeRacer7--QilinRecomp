@@ -97,4 +97,9 @@ void rsx_report();
 // for the RSX to leave a piece of the buffer, looks again.
 void rsx_get_moved();
 
+// A test run's vertical blanks (RR7_VBLANK_SCALE) come `times` as often from now on, or for a negative one
+// so many times as seldom (a load then ends within fewer frames, as on a quicker computer); false outside a timed run. One thread's.
+inline constexpr int kBlankScaleMost = 8;
+bool set_vblank_scale(int times);
+
 }  // namespace rr7

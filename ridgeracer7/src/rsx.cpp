@@ -36,6 +36,7 @@
 #include "disturb.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
+#include "load_hold.hpp"
 #include "machine.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/rt/report.hpp"
@@ -482,6 +483,7 @@ void show(const DisplayBuffer& b, bool at_blank) {
     }
     timed(g_times.flip_ns, trace::kRsxFlip, [&] {
         ++g_flips;
+        load_hold::flipped();
         profile_flip(g_flips);
         profile_hitch_flip(g_flips);
         renderer_flush("a flip");

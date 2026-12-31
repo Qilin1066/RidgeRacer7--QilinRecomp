@@ -343,11 +343,12 @@ std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
 
-// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 8>[@<seconds>] makes the
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<1 to 8>[@<seconds>[/<1 to 8>]] makes the
 // vertical blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and
 // races that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
 // loads keep their own time. With @<seconds>, only for the run's first so many seconds: what a load does within so many frames
-// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). The scale is logged.
+// must be looked at with frames of the game's own length (issues 49 and 54 don't happen with short ones). With /<n> after
+// that, frames last n times as long from then on: to the game, a computer that loads n times as fast. The scale is logged.
 //
 // A driven run (test_driver.hpp) changes it as it goes. Each stretch of blanks of one length, in the order they came: written
 // once by the thread that adds it, before the count that shows it to the others.
@@ -367,16 +368,19 @@ BlankScales& blank_scales() {
         if (!text || !*text || !std::getenv("RR7_SECONDS")) return false;
         char* end = nullptr;
         const long times = std::strtol(text, &end, 10);
-        long seconds = 0;
-        if (*end == '@') seconds = std::strtol(end + 1, &end, 10);
-        if (*end || times < 1 || times > kBlankScaleMost || seconds < 0 || seconds > 86'400)
-            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to %d, with or without @<seconds>", text, kBlankScaleMost);
+        long seconds = 0, slower = 1;
+        if (*end == '@') {
+            seconds = std::strtol(end + 1, &end, 10);
+            if (*end == '/') slower = std::strtol(end + 1, &end, 10);
+        }
+        if (*end || times < 1 || times > kBlankScaleMost || seconds < 0 || seconds > 86'400 || slower < 1 || slower > kBlankScaleMost)
+            qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to %d, with or without @<seconds>, or that and /<1 to %d>", text, kBlankScaleMost, kBlankScaleMost);
         scales.all[0].cycle = kVblankCycleNs / times;
         if (seconds) {
             const int64_t cycles = int64_t{seconds} * 1'000'000'000 / scales.all[0].cycle;
-            scales.all[1] = {kVblankCycleNs, cycles * kBlanksPerCycle, cycles * scales.all[0].cycle};
+            scales.all[1] = {kVblankCycleNs * slower, cycles * kBlanksPerCycle, cycles * scales.all[0].cycle};
             scales.count = 2;
-            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up)", times, seconds);
+            qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often for %ld seconds (a test run's speed-up), then %ld times as far apart", times, seconds, slower);
         } else {
             qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", times);
         }

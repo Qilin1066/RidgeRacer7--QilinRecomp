@@ -59,6 +59,7 @@
 #include "disturb.hpp"
 #include "file_time.hpp"
 #include "kernel.hpp"
+#include "load_hold.hpp"
 #include "machine.hpp"
 #include "read_ahead.hpp"
 #include "title.hpp"
@@ -772,6 +773,7 @@ void cellFsRead(Cpu& c) {
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host reads: before the lock, so taken back after it)
     const disturb::After disturbed(disturb::Place::read);
+    const load_hold::Hold held(bytes);
     // Keep the handle alive through the read, as write and seek do (the descriptor's own lock: a close waits for it).
     TimedMutex* const own = file_lock(c.r[3]);
     if (!own) { c.r[3] = kEbadf; return; }

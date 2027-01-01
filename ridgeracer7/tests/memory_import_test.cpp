@@ -123,8 +123,12 @@ int main() {
         check(!memory.populate(at, 0), "populate of nothing");
     }
     {
-        const std::vector<uint8_t> written(mib * 16, 1);  // (a program as small as this one may have less than a megabyte on a Mac)
-        check(written[mib * 9] == 1 && rr7::program_memory() > mib * 15, "the system says what memory the program has");
+        // (A program as small as this one may have less than a megabyte on a Mac. Volatile: Clang leaves the block out otherwise.)
+        std::vector<uint8_t> block(mib * 16);
+        volatile uint8_t* const written = block.data();
+        for (uint32_t i = 0; i < mib * 16; i += 4096) written[i] = 1;
+        const uint64_t has = rr7::program_memory();
+        check(written[mib * 9] == 1 && has > mib * 15, "the system says what memory the program has");
     }
     check(call(352, {out}) == 0, "memory info");
     const uint32_t total = rr7::load32(out);

@@ -70,6 +70,7 @@ int main() {
             play(kRate / 5);
             (void)SDL_SetAudioPostmixCallback(on, nullptr, nullptr);
             too_late = SDL_GetTicks() >= until;
+            if (too_late) break;  // (cut short: the look before it is the one to tell)
             const std::lock_guard lock(g_heard.mutex);
             got = g_heard.samples ? std::sqrt(g_heard.sum / double(g_heard.samples)) / (kLoud / 32768.0 / std::sqrt(2.0)) : -1.0;
             looks = got >= least && got <= most ? looks + 1 : 0;

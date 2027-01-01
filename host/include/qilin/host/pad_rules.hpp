@@ -85,6 +85,7 @@ private:
 struct PadNews {
     enum class Kind : uint8_t {
         lost,     // disconnected
+        back,     // connected: again, if one of its name was lost
         battery,  // its battery is nearly empty
         refused,  // Linux: connected, and this account may not read it
         unknown,  // connected just now, and its buttons aren't known

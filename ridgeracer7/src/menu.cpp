@@ -488,9 +488,10 @@ void Menu::toggle_mute() {
 }
 
 void Menu::pause_for(const std::string& why) {
-    if (!ok_ || open_ || opening_) return;
+    if (!ok_) return;
     qilin::rt::log("%s", why.c_str());
-    toggle();
+    // (Open already, or a list or question of the game's: the game waits as it is, and the player hears of it there.)
+    if (!open_ && !opening_) toggle();
     notify(why);
 }
 
@@ -536,12 +537,23 @@ void Menu::display_back() {
     display_.move_to(window_was_on_);
 }
 
+// The display chosen in the list. False: the window is on it already, and only the setting changes.
+bool Menu::choose_display(const std::string& to) {
+    const std::string on = window_display();
+    if (!display_until_) display_before_ = s_.monitor, window_was_on_ = on;
+    s_.monitor = to;
+    if ((to.empty() ? display_name(SDL_GetPrimaryDisplay(), "") : to) == on) return false;
+    display_.move_to(to);
+    return true;
+}
+
 // The display the window is on, as Display::monitors names it; the settings' where the window system doesn't say.
 std::string Menu::window_display() const {
     auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
-    const SDL_DisplayID on = window ? SDL_GetDisplayForWindow(window) : 0;
+    return display_name(window ? SDL_GetDisplayForWindow(window) : 0, s_.monitor);
+}
+std::string Menu::display_name(uint32_t on, std::string name) const {
     const std::vector<std::string> names = display_.monitors();
-    std::string name = s_.monitor;
     int count = 0;
     SDL_DisplayID* const ids = on ? SDL_GetDisplays(&count) : nullptr;
     for (int i = 0; ids && i < count && i < int(names.size()); ++i)
@@ -2032,7 +2044,7 @@ void Menu::controls_page() {
         }
         SDL_free(sticks);
     }
-    if (display_.has_joystick()) pedals();
+    if (display_.has_joystick() || !s_.wheel_pedals.empty() || display_.pedal_step() != qilin::host::PedalStep::off) pedals();
     for (const std::string& each : display_.unusable_pads()) ImGui::BulletText("%s", each.c_str());
     for (const std::string& name : display_.refused_pads())
         ImGui::BulletText("%s is connected, but this account may not read it: the steam-devices package has the rules that allow it.",
@@ -2189,10 +2201,7 @@ void Menu::display_page() {
         const std::string current = s_.monitor.empty() ? "The main display" : named_device(s_.monitor, names);
         bool moved = false;
         const auto move = [&](const std::string& to) {
-            if (to == s_.monitor) return;
-            if (!display_until_) display_before_ = s_.monitor, window_was_on_ = window_display();
-            s_.monitor = to, moved = true;
-            display_.move_to(to);
+            if (to != s_.monitor) moved = choose_display(to);
         };
         if (ImGui::BeginCombo("Display", current.c_str())) {
             if (ImGui::Selectable("The main display", s_.monitor.empty())) move("");

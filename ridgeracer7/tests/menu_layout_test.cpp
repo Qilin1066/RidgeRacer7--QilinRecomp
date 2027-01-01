@@ -33,7 +33,8 @@ void Display::set_overlay_use(Overlay, bool) {}
 void Display::set_idle_wait(std::function<void(std::chrono::nanoseconds)>) {}
 void Display::set_event_hook(std::function<bool(const void*)>) {}
 void Display::set_pad_filter(std::function<uint32_t(uint32_t, uint32_t)>) {}
-void* Display::sdl_window() const { return nullptr; }
+SDL_Window* window_there = nullptr;
+void* Display::sdl_window() const { return window_there; }
 Gpu& Display::gpu() { return impl_->gpu; }
 VkFormat Display::swap_format() const { return VK_FORMAT_UNDEFINED; }
 uint32_t Display::swap_image_count() const { return 3; }
@@ -484,6 +485,15 @@ struct MenuLayoutTest {
         expect(s.monitor.empty() && qilin::host::moved_to == "Desk" && !menu.display_until_, "the window is back where it was, and the setting as it was");
         qilin::host::moved_to.clear(), menu.display_back();
         expect(qilin::host::moved_to.empty(), "once");
+        // The display the window is on already: the setting alone. (SDL's dummy has one display, the first.)
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+        expect(SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL's dummy display");
+        qilin::host::window_there = SDL_CreateWindow("", 64, 64, SDL_WINDOW_HIDDEN);
+        expect(!menu.choose_display("DELL U2723QE") && !menu.choose_display("") && s.monitor.empty() && qilin::host::moved_to.empty(), "the display it is on: no move, and nothing asked");
+        expect(menu.choose_display("LG TV") && qilin::host::moved_to == "LG TV" && menu.window_was_on_ == "DELL U2723QE", "another: it goes there");
+        SDL_DestroyWindow(std::exchange(qilin::host::window_there, nullptr));
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        s.monitor.clear(), qilin::host::moved_to.clear();
         // "Best" looks at the resolution anew, which the card may have refused for a while.
         scale_tries = 0, use("Best");
         expect(scale_tries == 1 && s.render_resolution == 2, "Best asks for its resolution again");
@@ -552,6 +562,10 @@ struct MenuLayoutTest {
         menu.banner_.say("", 0, 0), s.muted = false, menu.say_at_start();
         expect(!menu.banner_.any(SDL_GetTicks()), "and nothing when it is on");
         menu.open_ = true;
+        // A pause asked for under an open menu (or a list of the game's): said there, and the menu stays.
+        menu.pause_for("A controller went.");
+        expect(menu.open_ && menu.banner_.note(SDL_GetTicks()) == "A controller went.", "a lost controller is told of in the open menu too");
+        menu.banner_.say("", 0, 0);
         // The words.
         expect(shown_key_name("\xD0\xAF").empty() && shown_key_name("\xC3\x89") == "\xC3\x89" && shown_key_name(nullptr).empty(), "a key whose name the font can't show has its place's");
         expect(time_zone_words(-300) == "UTC-5:00" && time_zone_words(345) == "UTC+5:45" && time_zone_words(-15) == "UTC-0:15", "the time zone as the world writes it");

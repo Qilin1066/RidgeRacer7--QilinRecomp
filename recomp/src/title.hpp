@@ -49,6 +49,9 @@ std::string how_to_decrypt(const std::filesystem::path& self);
 // finds it, RIDGERACER7_SAVE_DIR too). Windows' RPCS3 keeps it beside rpcs3.exe, which can be anywhere: that is what
 // the places beside the game and the data folder are for.
 std::vector<std::filesystem::path> flash_candidates(const GameFiles& files);
+// The folders of RPCS3's there are among those: the ones that hold its dev_flash or dev_hdd0, but for the game's own folder
+// and `data_folder`.
+std::vector<std::filesystem::path> rpcs3_folders(const GameFiles& files, const std::filesystem::path& data_folder);
 // Whether `flash` holds the fonts the game opens (font.cpp's font set 0x101).
 bool holds_game_fonts(const std::filesystem::path& flash);
 // The first candidate that holds them; empty if none does.

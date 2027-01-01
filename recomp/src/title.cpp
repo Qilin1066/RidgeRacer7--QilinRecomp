@@ -267,6 +267,19 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
     return out;
 }
 
+std::vector<fs::path> rpcs3_folders(const GameFiles& files, const fs::path& data_folder) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const fs::path& flash : flash_candidates(files)) {
+        const fs::path folder = flash.parent_path();
+        const auto is = [&](const fs::path& other) { return !other.empty() && fs::equivalent(folder, other, ec); };
+        if (!fs::is_directory(flash, ec) && !fs::is_directory(folder / "dev_hdd0", ec)) continue;
+        if (is(data_folder) || is(disc_folder(files)) || is(files.usrdir.parent_path()) || is(files.elf.parent_path()) || std::ranges::any_of(out, is)) continue;
+        out.push_back(folder);
+    }
+    return out;
+}
+
 bool holds_game_fonts(const fs::path& flash) {
     // font.cpp's kFontSets: the files of the one set the game opens.
     std::error_code ec;

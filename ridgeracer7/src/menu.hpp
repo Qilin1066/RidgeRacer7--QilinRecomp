@@ -82,7 +82,7 @@ public:
     void graphics_gone();
     void graphics_back();
     bool quit_requested() const { return quit_; }
-    // The menu opened by the program, pausing the game, with `why` beside it (a controller unplugged, the computer slept).
+    // The menu opened by the program, pausing the game, with `why` beside it (a controller unplugged, the computer slept). Open already: `why` alone.
     void pause_for(const std::string& why);
     // The game's Delete Data: the menu opens at the screen for it (savedata.cpp's delete_screen), and closes as the player goes
     // back. Each pass of the main loop.
@@ -291,7 +291,9 @@ private:
     uint64_t display_until_ = 0;
     std::string window_was_on_;  // (not always the one the settings name: dragged to another)
     void display_back();
+    bool choose_display(const std::string& to);
     std::string window_display() const;
+    std::string display_name(uint32_t on, std::string name) const;  // `name` where that one isn't there
     // What waits for the next start: as the game has it, and as it was when the menu opened.
     Settings started_;
     std::string waiting_at_open_;

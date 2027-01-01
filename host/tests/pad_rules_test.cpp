@@ -82,6 +82,18 @@ int main() {
         check(rr7::pad_words(lost, true, false).text.empty(), "a spare that was never used: nothing");
         lost.idle_ms = 4 * 60 * 1000;
         check(rr7::pad_words(lost, true, false).text.empty(), "nor one long put down");
+        lost.idle_ms = 5000;
+        check(rr7::pad_words(lost, false, false, true).text == "DualSense was disconnected.", "played on with another or the keyboard: nothing to go on for");
+        rr7::PadsAway away;
+        away.lost("DualSense", 1000, lost);
+        check(away.due(1900, true, false, false).empty() && away.back("DualSense").empty() && away.due(9000, true, false, false).empty(), "back within a second (Steam Input made it anew): nothing, and no pause");
+        away.lost("DualSense", 10000, lost);
+        check(away.due(11000, false, false, false).size() == 1 && away.due(11016, false, false, false).empty(), "away for a second: said, once");
+        check(away.back("Xbox").empty() && away.back("DualSense") == said.text && away.back("DualSense").empty(), "over as it is back, and not as another comes");
+        away.lost("DualSense", 20000, lost);
+        check(away.due(21000, true, false, false).at(0).pauses && away.back("DualSense").empty(), "the paused one says what to do with the menu: it stays");
+        away.lost("player two's", 30000, {}, "theirs");
+        check(away.due(31000, true, true, false).at(0).text == "theirs" && away.back("player two's") == "theirs", "a player's own notice the same way");
         check(!rr7::pad_words({PadNews::Kind::battery, "", 0, 9}, true, false).pauses, "a battery doesn't pause");
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");

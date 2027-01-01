@@ -165,6 +165,17 @@ bool in_a_phrase(std::string_view words) {
     });
 }
 
+// Whether each line of a message's piece, and each sentence in it, is a phrase or stands in one. (One word alone is a file's name.)
+bool pieces_known(std::string_view text) {
+    if (const std::size_t line = text.find('\n'); line != std::string_view::npos) return pieces_known(text.substr(0, line)) && pieces_known(text.substr(line + 1));
+    while (text.starts_with("  ")) text.remove_prefix(1);
+    const std::string_view trimmed = text.substr(text.starts_with(' ') ? 1 : 0);
+    if (!has_words(text) || trimmed.find(' ') == std::string_view::npos) return true;
+    if (covered(text) || in_a_phrase(text) || in_a_phrase(trimmed)) return true;
+    const std::size_t end = text::sentence_end(text, 0);
+    return end != std::string_view::npos && pieces_known(text.substr(0, end + 1)) && pieces_known(text.substr(end + 2));
+}
+
 void test_table() {
     std::set<std::string_view> seen;
     ImFont* font = ImGui::GetFont();
@@ -249,11 +260,23 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     for (const Literal& each : literals(source(folder / "pad_words_said.hpp")))
         if (!each.before.ends_with("#include ") && has_words(each.text) && !covered(each.text) && !in_a_phrase(with_places(each.text)))
             fail("no phrase for pad_words_said.hpp line " + std::to_string(each.line) + ": " + each.text);
+    // The saves another program holds or the disk didn't take, and what is said as the game starts, in pieces with values between.
+    for (const auto& [name, call] : {std::pair("held_save.hpp", "say("), std::pair("main.cpp", "problems.push_back("), std::pair("main.cpp", "problems->push_back("),
+                                     std::pair("settings.cpp", "problems->push_back("), std::pair("save_files.cpp", "said.push_back(")}) {
+        if (!std::filesystem::exists(folder / name)) continue;
+        bool inside = false;
+        for (const Literal& each : literals(source(folder / name))) {
+            const std::size_t end = each.before.rfind(';'), from = end == std::string::npos ? 0 : end;
+            inside = (inside && end == std::string::npos) || each.before.find(call, from) != std::string::npos;
+            if (inside && !pieces_known(each.text)) fail(std::string("no phrase for ") + name + " line " + std::to_string(each.line) + ": " + each.text);
+        }
+    }
     // The notices the main loop says through the menu (those it also takes back have a name: ..._text).
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
-            if ((each.before.ends_with("notify(") || std::string_view(each.before).substr(0, each.before.find_last_not_of(' ') + 1).ends_with("_text =") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
-                 (each.before.ends_with("settings_problems.push_back(") && each.text.starts_with("This "))) && !covered(each.text) && !in_a_phrase(with_places(each.text))) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
+            if ((each.before.ends_with("notify(") || std::string_view(each.before).substr(0, each.before.find_last_not_of(' ') + 1).ends_with("_text =") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ")) &&
+                !covered(each.text) && !in_a_phrase(with_places(each.text)))
+                fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
     for (const text::Phrase& phrase : kOwn) {
@@ -306,6 +329,13 @@ void test_messages() {
        "phone.zip, BLJS10001GAME ist nicht verwendbar: mit einem Namen, den kein Spielstand dieses Spiels hat.");
     is("A controller was disconnected: the game is paused. Connect it again, then close this menu.",
        "Ein Controller wurde getrennt: Das Spiel ist angehalten. Verbinde ihn wieder und schließe dann dieses Menü.");
+    is("The data folder C:/x can't be written (Permission denied):\n  nothing of this run is kept (saves, settings, the pipelines made).",
+       "Der Datenordner C:/x ist nicht beschreibbar (Permission denied):\n  Von diesem Lauf bleibt nichts erhalten (Spielstände, Einstellungen, angelegte Pipelines).");
+    is("A, B and C can't be saved: another program (a virus scanner, a cloud folder or a backup, say) is using them.\nThe saves from before are kept.",
+       "A, B und C können nicht gespeichert werden: Ein anderes Programm (etwa Virenscanner, Cloud-Ordner oder Backup) benutzt die Spielstände.\nDie Spielstände von vorher bleiben.");
+    is("A couldn't be saved (No space left on device).\nMake room on the drive, or see that the game's data folder can be written, and save again.",
+       "A konnte nicht gespeichert werden (No space left on device).\nSchaffe Platz auf dem Laufwerk oder sorge dafür, dass der Datenordner des Spiels beschreibbar ist, und speichere noch einmal.");
+    is("DualSense was disconnected.", "DualSense wurde getrennt.");
     is("Left Shift moved here from X.", "Umschalt links wurde von \"X\" hierher verschoben.");
     is("R moved here from X. X has nothing to press it now.", "R wurde von \"X\" hierher verschoben. X hat jetzt keine Taste mehr.");
 }

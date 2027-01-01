@@ -489,9 +489,17 @@ void tell_of_disc(const char* text) {
     told = now, said = text;
     add_player_note(text);
 }
+// Counted in fs_waits_for_disc while it lives.
+struct WaitsForDisc {
+    WaitsForDisc() { ++fs_waits_for_disc; }
+    ~WaitsForDisc() { --fs_waits_for_disc; }
+    WaitsForDisc(const WaitsForDisc&) = delete;
+    WaitsForDisc& operator=(const WaitsForDisc&) = delete;
+};
 // Until the disc's folder is back, the player told meanwhile. The calling thread holds no core token.
 void wait_for_disc() {
     using namespace std::chrono_literals;
+    const WaitsForDisc waiting;
     const auto from = std::chrono::steady_clock::now();
     qilin::rt::log("the disc's folder %s isn't there (its drive gone?): waiting for it", qilin::utf8_path(game().usrdir).c_str());
     while (!disc_there()) {
@@ -803,8 +811,10 @@ Again open_again(Handle& h) {
 // and never came to its message.
 size_t read_disc(Handle& h, uint8_t* to, size_t bytes, int& failed) {
     size_t got = read_direct(h, to, bytes, failed);
+    std::optional<WaitsForDisc> waiting;  // (from the drive's going to the read's end, another drive in its place meanwhile)
     for (int tries = 0; failed && h.disc; ++tries) {
         if (!disc_there()) {
+            if (!waiting) waiting.emplace();
             wait_for_disc();
             g_disc_retries.forget(h.path);
             tries = 0;
@@ -817,6 +827,7 @@ size_t read_disc(Handle& h, uint8_t* to, size_t bytes, int& failed) {
         if (again == Again::opened) {
             got += read_direct(h, to + got, bytes - got, failed);
         } else if (again == Again::another) {
+            if (!waiting) waiting.emplace();
             tell_of_disc("The game's files there aren't the ones it was started with. Connect the drive it was started from: the game goes on from here then.");
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             tries = -1;

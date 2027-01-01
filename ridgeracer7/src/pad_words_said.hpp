@@ -2,8 +2,10 @@
 // it. main.cpp hands it to the menu, which says it in the player's language.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "qilin/host/pad_rules.hpp"
@@ -16,7 +18,8 @@ struct PadWords {
 };
 
 // `pause`: the setting that pauses as a controller goes. `split`: two play, whose own notices say whose controller went.
-inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool split) {
+// `others`: another controller or the keyboard is being played with, and nothing waits for this one.
+inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool split, bool others = false) {
     using Kind = qilin::host::PadNews::Kind;
     // A spare one that falls asleep in a drawer is nobody's business: it opened the menu in the middle of a race.
     constexpr uint64_t kInUseMs = 3 * 60 * 1000;
@@ -26,7 +29,8 @@ inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool spl
             if (news.idle_ms >= kInUseMs) return {};
             if (pause) return {name + " was disconnected: the game is paused. Connect it again, then close this menu.", true};
             if (split) return {};
-            return {name + " was disconnected. Connect it again to go on.", false};
+            return {name + (others ? " was disconnected." : " was disconnected. Connect it again to go on."), false};
+        case Kind::back: return {};
         case Kind::battery: return {name + "'s battery is nearly empty.", false};
         case Kind::refused: return {name + " is connected, but this account may not read it: the steam-devices package has the rules that allow it.", false};
         case Kind::unknown:
@@ -34,6 +38,52 @@ inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool spl
     }
     return {};
 }
+
+// The controllers that went, each told of only once it has been away for a second: Steam Input takes its own away and makes it
+// anew (another layout chosen, a Deck's dock), and nobody pulled anything out. Back later, what was said of it is over.
+class PadsAway {
+public:
+    static constexpr uint64_t kSoonMs = 1000;
+    // `who`: what comes back is known by. `text`: what to say, where pad_words doesn't know it.
+    void lost(const std::string& who, uint64_t now_ms, qilin::host::PadNews news = {}, const std::string& text = "") {
+        std::erase_if(away_, [&](const Away& a) { return a.said && now_ms - a.since > 60'000; });
+        away_.push_back({who, now_ms, std::move(news), text, false});
+    }
+    // The notice that is over; "": none.
+    std::string back(const std::string& who) {
+        for (const bool said : {false, true})  // (of two of the same name the one nobody heard of yet)
+            for (size_t i = 0; i < away_.size(); ++i)
+                if (away_[i].who == who && away_[i].said == said) {
+                    const std::string over = said ? away_[i].text : "";
+                    away_.erase(away_.begin() + static_cast<std::ptrdiff_t>(i));
+                    return over;
+                }
+        return {};
+    }
+    // What is to be said now, each once.
+    std::vector<PadWords> due(uint64_t now_ms, bool pause, bool split, bool others) {
+        std::vector<PadWords> out;
+        for (Away& a : away_) {
+            if (a.said || now_ms - a.since < kSoonMs) continue;
+            PadWords words = a.text.empty() ? pad_words(a.news, pause, split, others) : PadWords{a.text, false};
+            a.said = true;
+            // (The paused one stays until the menu is closed: it says to do so.)
+            a.text = words.pauses ? "" : words.text;
+            if (!words.text.empty()) out.push_back(std::move(words));
+        }
+        return out;
+    }
+
+private:
+    struct Away {
+        std::string who;
+        uint64_t since;
+        qilin::host::PadNews news;
+        std::string text;  // what was, or is to be, said
+        bool said;
+    };
+    std::vector<Away> away_;
+};
 
 // Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.
 inline std::vector<std::string> numbered(const std::vector<std::string>& names) {

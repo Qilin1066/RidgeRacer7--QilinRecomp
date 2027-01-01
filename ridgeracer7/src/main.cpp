@@ -793,7 +793,8 @@ int main(int argc, char** argv) {
     rr7::run_above_background();  // (Windows: above the machine's other programs; RR7_PRIORITY=normal leaves it)
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
     if (!last_stop.empty()) {
-        settings_problems.push_back("The game stopped by itself the last time: " + last_stop);
+        settings_problems.push_back("The game stopped by itself the last time:");
+        settings_problems.push_back("  " + last_stop);
         settings_problems.push_back("  To report it, send " + qilin::shown_path(data_folder / "ridgeracer7.old.log"));
     }
     if (last_cut && !std::getenv("RR7_QUIET")) {
@@ -807,8 +808,8 @@ int main(int argc, char** argv) {
         qilin::rt::log("the data folder %s can't be written (%s): this run's saves, settings, log and pipelines won't be kept",
                        qilin::utf8_path(data_folder).c_str(), why.c_str());
         settings_problems.push_back("The data folder " + qilin::shown_path(data_folder) + " can't be written (" + why + "):");
-        settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made). Free some space, or make sure the");
-        settings_problems.push_back("  folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
+        settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made).");
+        settings_problems.push_back("  Free some space, or make sure the folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
     }
     // A start that never shows the game's first picture leaves ridgeracer7.starting in the data folder (it goes at the
     // first flip). The start after one leaves other programs' Vulkan overlays out of the game, as QILIN_VULKAN_LAYERS=off
@@ -860,6 +861,8 @@ int main(int argc, char** argv) {
         qilin::rt::log("%s", said.c_str());
         settings_problems.push_back(said);
     }
+    // (Also where nothing is taken from it this time: the log of an earlier run that did is packed by F9 too.)
+    for (const std::filesystem::path& folder : qilin::rpcs3_folders(*files, data_folder)) qilin::host::hide_from_reports(folder, "<RPCS3 folder>");
     // No save of this game here, and one in the RPCS3 the program and the fonts came from: offered in Save recovery. (That folder
     // is only read.)
     for (const std::filesystem::path& flash : qilin::flash_candidates(*files)) {
@@ -867,7 +870,6 @@ int main(int argc, char** argv) {
         std::error_code error;
         if (std::filesystem::equivalent(theirs, info.hdd, error) || !std::filesystem::is_directory(theirs / "home", error)) continue;
         if (!rr7::offer_found_save(rr7::savedata_folder(info.hdd), data_folder / "save-history", theirs / "home", "BLJS10001GAME", "GAME", 0x77)) continue;
-        qilin::host::hide_from_reports(flash.parent_path(), "<RPCS3 folder>");
         qilin::rt::log("a save of the game was found in %s and copied for Save recovery", qilin::utf8_path(theirs).c_str());
         settings_problems.push_back("A save of this game was found in RPCS3. To go on with it: in the menu, Save recovery, Previous saves,");
         settings_problems.push_back("  Restore at the next start; then quit the game and start it again.");
@@ -883,8 +885,6 @@ int main(int argc, char** argv) {
         std::string changed;
         for (const std::string& line : rr7::settings_changed(settings)) changed += (changed.empty() ? "" : ", ") + line;
         qilin::rt::log("settings not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
-        const qilin::KnownBuild* const known = qilin::known_build(elf->sha256());
-        rr7::stop_state::game.set("the disc: " + info.title_id + ", " + (known ? std::string(known->name) : std::string("a program not known")));
         rr7::stop_state::computer.set("the computer: " + rr7::system_name() + ", " + rr7::processor_name() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads" + kinds + ", " +
                                       std::to_string(SDL_GetSystemRAM()) + " MB");
         rr7::stop_state::settings.set("settings not at their defaults: " + (changed.empty() ? std::string("none") : changed));
@@ -908,6 +908,10 @@ int main(int argc, char** argv) {
     info.title_id = sfo->text("TITLE_ID").value_or("");
     info.parental_level = sfo->number("PARENTAL_LEVEL").value_or(0);
     if (info.title_id.empty()) fatal("%s names no title id", qilin::utf8_path(files->sfo).c_str());
+    {
+        const qilin::KnownBuild* const known = qilin::known_build(elf->sha256());
+        rr7::stop_state::game.set("the disc: " + info.title_id + ", " + (known ? std::string(known->name) : std::string("a program not known")));
+    }
     // No settings yet: the game in the computer's own language. English and Japanese are on every disc, the others on the European one's.
     if (settings.first_start && !std::getenv("RR7_QUIET")) {
         const bool european = info.title_id.starts_with("BCES");
@@ -1001,8 +1005,8 @@ int main(int argc, char** argv) {
         qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
         rr7::stop_state::graphics.set("graphics: " + gpu.name + ", " + gpu.driver);
         if (gpu.software)  // (said in the log as the device was chosen: vulkan.cpp)
-            settings_problems.push_back(gpu.name + " is a software renderer: the processor draws everything, slowly. Install the graphics card's own\n"
-                                        "  driver, one with Vulkan 1.3.");
+            settings_problems.push_back(gpu.name + " is a software renderer: the processor draws everything, slowly.\n"
+                                        "  Install the graphics card's own driver, one with Vulkan 1.3.");
         std::string offered;
         for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
         qilin::rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
@@ -1253,12 +1257,13 @@ int main(int argc, char** argv) {
             } else {
                 dialog_open = 0;
             }
-            if (flips.load() == 0 && !rr7::pause_requested() && !in_dialog.load() && ++waiting == 20) {
+            // (A wait for the disc's drive has words of its own: that it is to be connected, and the game goes on then.)
+            const bool held = rr7::pause_requested() || in_dialog.load() || rr7::fs_waits_for_disc.load() > 0;
+            if (flips.load() == 0 && !held && ++waiting == 20) {
                 qilin::rt::log("watchdog: no picture from the game 20 s after its start; where its threads are:");
                 rr7::log_where_all_are();
                 no_picture = true;
             }
-            const bool held = rr7::pause_requested() || in_dialog.load();
             {
                 const uint64_t f = flips.load();
                 const rr7::FreezeWatch::Say say = freeze.look(f != seen_flips, held, f != 0);
@@ -1483,6 +1488,7 @@ int main(int argc, char** argv) {
     bool away = false;                          // (pause_unfocused holds the game)
 #endif
     bool was_split = false;                     // two play
+    rr7::PadsAway pads_away, players_away;      // the controllers that went; whose, while two play
     while (display.poll() && !qilin::host::quit_requested()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         rr7::clock_beat();
@@ -1512,11 +1518,17 @@ int main(int argc, char** argv) {
         }
 #endif
         for (const qilin::host::PadNews& news : display.take_pad_news()) {
-            const rr7::PadWords said = rr7::pad_words(news, settings.pause_on_disconnect && !quiet, was_split);
-            if (said.text.empty() || quiet) continue;
+            if (quiet) continue;
+            if (news.kind == qilin::host::PadNews::Kind::lost) pads_away.lost(news.name, SDL_GetTicks(), news);
+            else if (news.kind == qilin::host::PadNews::Kind::back) menu.unsay(pads_away.back(news.name));
+            else menu.notify(rr7::pad_words(news, false, was_split).text, 8000);
+        }
+        for (const rr7::PadWords& said : pads_away.due(SDL_GetTicks(), settings.pause_on_disconnect, was_split,
+                                                       display.pads_used_within(10'000) || display.keyboard_used_within(10'000))) {
             if (said.pauses) menu.pause_for(said.text);
             else menu.notify(said.text, 8000);
         }
+        for (const rr7::PadWords& said : players_away.due(SDL_GetTicks(), false, true, false)) menu.notify(said.text, 12000);
 #if defined(QILIN_IOS) || defined(__ANDROID__)
         if (display.take_low_memory()) rr7::renderer_low_memory();
         if (display.in_background()) {
@@ -1750,13 +1762,21 @@ int main(int argc, char** argv) {
                 if (split) menu.two_play_begin();
             }
             // (The game says nothing of it in a race: that player's car only rolls to a stop.)
+            static const std::string second_lost_text =
+                "Player two's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.";
+            static const std::string first_lost_text =
+                "Player one's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.";
             if (players.second_lost) {
                 qilin::rt::log("(controllers) player two's was disconnected");
-                menu.notify("Player two's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.", 12000);
+                players_away.lost(second_lost_text, SDL_GetTicks(), {}, second_lost_text);
             } else if (players.first_lost) {
                 qilin::rt::log("(controllers) player one's was disconnected");
-                menu.notify("Player one's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.", 12000);
+                players_away.lost(first_lost_text, SDL_GetTicks(), {}, first_lost_text);
             }
+            if (second_there || !split)
+                if (const std::string over = players_away.back(second_lost_text); !over.empty()) menu.unsay(over);
+            if (!first_away || !split)
+                if (const std::string over = players_away.back(first_lost_text); !over.empty()) menu.unsay(over);
             const rr7::PlayersPads asked_for = rr7::players_pads(pressed, pressed_second, split);
             pressed = asked_for.first, pressed_second = asked_for.second;
             // A steering wheel that can be given forces is the game's own to read and to push; while the menu is open, or

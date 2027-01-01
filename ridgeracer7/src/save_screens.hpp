@@ -46,6 +46,9 @@ inline std::atomic<uint64_t> fs_files_synced{0};
 // Files opened a second time to be read ahead of the game.
 inline std::atomic<uint64_t> fs_read_ahead_files{0};
 
+// The calls that wait for the disc's drive to come back (fs.cpp): the player has been told, and it is no freeze.
+inline std::atomic<unsigned> fs_waits_for_disc{0};
+
 // The free room the game is told of, in KB. A drive that won't say (some network and FUSE mounts: an error, or a size of
 // nothing) is none that is full: a gigabyte, and a write that then fails says so.
 inline uintmax_t room_to_tell_kb(const std::filesystem::space_info& space, const std::error_code& error) {

@@ -375,6 +375,7 @@ struct Display::Impl {
 
     OpenRetries retries;            // the controllers that couldn't be opened, to be tried again
     uint32_t last_used = 0;         // the controller used last (last_pad)
+    uint64_t key_at = 0;            // when a key was pressed last (0: none yet)
     std::vector<PadNews> pad_news;  // (take_pad_news)
     void tell(PadNews news) {
         if (pad_news.size() < 32) pad_news.push_back(std::move(news));  // (a program that never asks)
@@ -527,6 +528,7 @@ struct Display::Impl {
             const char *const serial = SDL_GetGamepadSerial(pad), *const path = SDL_GetGamepadPath(pad);
             places.connected(id, std::string(guid) + ' ' + (serial && *serial ? serial : name ? name : ""), path ? path : "", entry.wheel);
         }
+        tell({PadNews::Kind::back, name ? name : "", PadNews::kNeverUsed, 0});
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
     void close_pad(SDL_JoystickID id) {
@@ -1583,6 +1585,7 @@ bool Display::poll() {
             e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
         // the preceding release. Repeats keep the original press's owner.
+        if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.key_at = SDL_GetTicks();
         if (local_key && (e.type == SDL_EVENT_KEY_UP || !e.key.repeat))
             d.consumed_keys[e.key.scancode] = false;
         // Full screen, whatever else is going on.
@@ -1896,6 +1899,7 @@ bool Display::pads_used_within(uint64_t ms) const {
     const uint64_t now = SDL_GetTicks();
     return std::any_of(impl_->pads.begin(), impl_->pads.end(), [&](const Impl::Pad& p) { return p.used_at && now - p.used_at < ms; });
 }
+bool Display::keyboard_used_within(uint64_t ms) const { return impl_->key_at && SDL_GetTicks() - impl_->key_at < ms; }
 std::vector<SDL_Gamepad*> Display::menu_pads() const {
     std::vector<SDL_Gamepad*> out;
     for (const Impl::Pad& p : impl_->pads)
@@ -1933,9 +1937,12 @@ std::vector<std::string> Display::unusable_pads() const {
     return out;
 }
 bool Display::has_joystick() const {
+    if (has_wheel()) return true;
     int n = 0;
-    SDL_free(SDL_GetJoysticks(&n));
-    return n > 0;
+    SDL_JoystickID* const ids = SDL_GetJoysticks(&n);
+    const bool there = ids && std::any_of(ids, ids + n, [](SDL_JoystickID id) { return !SDL_IsGamepad(id); });
+    SDL_free(ids);
+    return there;
 }
 void Display::set_wheel(const std::string& pedals, unsigned turn) {
     Impl& d = *impl_;

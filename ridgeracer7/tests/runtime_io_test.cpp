@@ -595,10 +595,12 @@ void disc_files() {
     // The drive away as a file is opened: waited for, the player told.
     const auto away = info.hdd / "away";
     std::filesystem::rename(disc, away);
-    std::thread back([&] { std::this_thread::sleep_for(400ms); std::filesystem::rename(away, disc); });
+    unsigned counted = 0;
+    std::thread back([&] { std::this_thread::sleep_for(400ms); counted = rr7::fs_waits_for_disc; std::filesystem::rename(away, disc); });
     const bool opened = open("/dev_bdvd/PS3_GAME/USRDIR/BGM.nub") == rr7::kOk;
     back.join();
     check(opened && notes == 1 && read(rr7::load32(0x2000), 0, 9) == "music", "the drive away for a moment: the open waits for it");
+    check(counted == 1 && rr7::fs_waits_for_disc == 0, "counted while it waits: no freeze for the watchdog");
 #ifndef _WIN32
     // As one is read: the opening there was is dead with the drive (here only its folder is gone, and the file reads on).
     fd = rr7::load32(0x2000);

@@ -147,6 +147,7 @@ public:
     // list one that isn't there.
     uint32_t last_pad() const;
     bool pads_used_within(uint64_t ms) const;
+    bool keyboard_used_within(uint64_t ms) const;  // a key pressed in the window
     // Those that may move about a menu: a wheel, which rests where it was left, isn't one.
     std::vector<SDL_Gamepad*> menu_pads() const;
     // All that are open, for a page that tests them, as of the last poll; the player's own pedals too, where no wheel has them.
@@ -154,7 +155,7 @@ public:
     // What is plugged in and can't be played with, a sentence each: not opened yet, or its buttons aren't known. Asked for at
     // each picture that shows it: those not opened are tried again meanwhile.
     std::vector<std::string> unusable_pads() const;
-    bool has_joystick() const;  // anything that SDL calls one is connected: a wheel, its pedals, a controller
+    bool has_joystick() const;  // one that is no controller, which may be pedals, or a wheel
     // A wheel's pedals as the player set them (wheel_pedals.hpp's text; empty: found by themselves), and how much of its turn
     // is full lock, in percent.
     void set_wheel(const std::string& pedals, unsigned turn);

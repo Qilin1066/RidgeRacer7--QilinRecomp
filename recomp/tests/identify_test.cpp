@@ -511,6 +511,13 @@ int main(int argc, char** argv) {
         const auto alone = find_game(game / "PS3_GAME");
         CHECK(alone && fs::exists(find_flash(*alone)) && fs::equivalent(find_flash(*alone), game / "PS3_GAME" / "dev_flash"));
         fs::rename(game / "PS3_GAME" / "dev_flash", game / "dev_flash");
+        // The folders a report isn't to name: RPCS3's, used or not, but not the game's (fonts in it) nor the data folder.
+        const fs::path rpcs3 = game.parent_path() / "RPCS3", data = game.parent_path().parent_path() / "RPCS3";
+        fs::create_directories(rpcs3 / "dev_hdd0"), fs::create_directories(data / "dev_hdd0");
+        const auto folders = rpcs3_folders(*files, data);
+        CHECK(std::ranges::count_if(folders, [&](const fs::path& f) { return fs::equivalent(f, rpcs3); }) == 1);
+        CHECK(std::ranges::none_of(folders, [&](const fs::path& f) { return fs::equivalent(f, game) || fs::equivalent(f, data); }));
+        fs::remove_all(rpcs3), fs::remove_all(data);
     }
     // A folder with the disc's image in it, and no game: the image is what to choose.
     {

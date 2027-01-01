@@ -449,11 +449,12 @@ void digest_draw(uint32_t vertices) {
 std::mutex g_memory_mutex;
 std::unordered_set<void*> g_memories;
 constexpr VkDeviceSize kImageBlock = VkDeviceSize{64} << 20;  // rr7::TexturePool::kBlockBytes
+std::unordered_set<void*> g_kept_blocks;                      // and those of 32 MB: kept vertices'
 std::unordered_set<void*> g_image_blocks;                     // those of them that are so large
 void end_device() {
     const std::lock_guard lock(g_memory_mutex);
     for (void* const m : g_memories) std::free(m);
-    g_memories.clear(), g_image_blocks.clear(), ++g_devices;
+    g_memories.clear(), g_image_blocks.clear(), g_kept_blocks.clear(), ++g_devices;
 }
 
 void stub_vulkan() {
@@ -480,13 +481,14 @@ void stub_vulkan() {
         const std::lock_guard lock(g_memory_mutex);
         g_memories.insert(memory);
         if (info->allocationSize == kImageBlock) g_image_blocks.insert(memory);
+        if (info->allocationSize == VkDeviceSize{32} << 20) g_kept_blocks.insert(memory);
         return VK_SUCCESS;
     };
     vkFreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks*) {
         {
             const std::lock_guard lock(g_memory_mutex);
             g_memories.erase(reinterpret_cast<void*>(m));
-            g_image_blocks.erase(reinterpret_cast<void*>(m));
+            g_image_blocks.erase(reinterpret_cast<void*>(m)), g_kept_blocks.erase(reinterpret_cast<void*>(m));
         }
         std::free(reinterpret_cast<void*>(m));
     };
@@ -2119,6 +2121,7 @@ bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uin
                  const std::filesystem::path& pipelines, bool leaves_out) {
     namespace host = qilin::host;
     const auto make_again = [&](bool recovering) {
+        rr7::renderer_note_loss();  // (as the window's thread does: ridgeracer7_rsx_loss_told looks for what it says)
         rr7::renderer_let_go();
         end_device();
         rr7::renderer_start(gpu, queue, pipelines, recovering);
@@ -2409,7 +2412,7 @@ bool verify_low_memory(rr7::RsxState& s) {
         const uint32_t bytes = cold_commands(scene, 500);  // (each of its textures)
         for (uint32_t frame = 0; frame < 2; ++frame) run_frame(s, acts, bytes);
     }
-    const size_t before = g_image_blocks.size();
+    const size_t before = g_image_blocks.size(), kept_before = g_kept_blocks.size();
     const uint32_t bytes = cold_commands(kColdScenes - 1, 1, kColdDraws - 1);
     const auto pass_time = [&] { for (uint32_t i = 0; i < 1000; ++i) run_frame(s, acts, bytes); };
     pass_time();
@@ -2418,6 +2421,8 @@ bool verify_low_memory(rr7::RsxState& s) {
     pass_time();
     std::printf("out of memory: %llu textures let go, %zu blocks of memory for textures of %zu kept\n",
                 static_cast<unsigned long long>(rr7::renderer_times().evicted), g_image_blocks.size(), before);
+    std::printf("and %zu blocks for kept vertices of %zu\n", g_kept_blocks.size(), kept_before);
+    if (kept_before < 2 || g_kept_blocks.size() >= kept_before) return std::fprintf(stderr, "the memory of kept vertices no draw has had for long didn't go back\n"), false;
     if (before < 3 || g_image_blocks.size() + 1 >= before) return std::fprintf(stderr, "their memory didn't go back to the system\n"), false;
     return true;
 }
@@ -2624,14 +2629,26 @@ bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std:
     drawing.depth = Depth::draw;
     std::vector<TextureUpload> uploads;
     g_texture_pack_uploads = &uploads;
-    // As the game has it, in the GPU's own form; and still so with a pack on that has nothing for it.
     run_frame(state, drawing, bytes);
     if (uploads.size() != 1 || !uploads.front().native) return std::fprintf(stderr, "the texture isn't in the GPU's own form\n"), false;
     const auto plain = uploads.front();
+    // With a pack on that has nothing for it a texture goes up as without one: here as the game has written it anew, and back.
+    const std::array<uint32_t, 1> dot{0xff0000ff};
+    std::string wrong;
+    const auto other = load / "1x1_0000000000000001.png";
+    if (!qilin::host::save_png(other, 1, 1, dot.data(), wrong)) return std::fprintf(stderr, "cannot write a replacement: %s\n", wrong.c_str()), false;
     rr7::renderer_set_texture_packs(load, {});
-    for (int i = 0; i < 20; ++i) run_frame(state, drawing, bytes), std::this_thread::sleep_for(1ms);
+    for (int i = 0; i < 100; ++i) run_frame(state, drawing, bytes), std::this_thread::sleep_for(2ms);
+    for (int turn = 0; turn < 2; ++turn) {
+        for (uint32_t at = kTextures; at < kFragment; at += 4096) rr7::guest_memory()[rr7::kRsxLocal + at] ^= 0xff;
+        rr7::renderer_guest_written(rr7::kRsxLocal + kTextures, kFragment - kTextures, "a test");
+        run_frame(state, drawing, bytes);
+    }
+    fs::remove(other);
+    if (uploads.size() < 3) return std::fprintf(stderr, "a texture written anew isn't uploaded again\n"), false;
     for (const auto& up : uploads)
-        if (!up.native || up.digest != plain.digest) return std::fprintf(stderr, "a texture the pack doesn't replace is decoded with the pack on\n"), false;
+        if (!up.native) return std::fprintf(stderr, "a texture the pack doesn't replace is decoded with the pack on\n"), false;
+    if (uploads.back().digest != plain.digest) return std::fprintf(stderr, "the texture isn't uploaded as it was\n"), false;
     uploads.clear();
     rr7::renderer_set_texture_packs({}, dump);
     run_frame(state, drawing, bytes);
@@ -2986,6 +3003,7 @@ uint64_t g_drawn;
 // turned on again. And after a driver has stopped twice (care 2) none are made, whatever the settings say.
 std::function<bool(const VkMemoryAllocateInfo&)> g_refuse;
 uint64_t g_refused = 0;
+constexpr uint32_t kFarVertices = 40u << 20, kShortMemoryBytes = 160u << 20;
 bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu, std::mutex& queue) {
     static const auto allocate = vkAllocateMemory;
     vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
@@ -3016,6 +3034,26 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
     g_refuse = nullptr;
     if (const uint64_t all = frames(8); short_of != all || !all || shown != 8)
         return std::fprintf(stderr, "without memory for kept vertices %llu draws, %llu with it\n", static_cast<unsigned long long>(short_of), static_cast<unsigned long long>(all)), false;
+    // A draw of three million vertices, for which there is no memory: left out, and the next is drawn.
+    const auto set = [&](uint32_t method, std::initializer_list<uint32_t> values) {
+        for (const uint32_t v : values) rr7::run_method(s, method, v, 0, acts), method += 4;
+    };
+    std::array<uint8_t, 12> indices{};
+    std::memcpy(indices.data(), rr7::guest_memory() + rr7::kRsxLocal + kIndices, indices.size());
+    const auto indexed = [&](uint32_t last) {
+        for (uint32_t i = 0; i < 3; ++i) put_be32(rr7::guest_memory() + rr7::kRsxLocal + kIndices + 4 * i, i == 2 ? last : i);
+        set(0x181c, {kIndices, 0});
+        const uint64_t before = g_drawn;
+        set(0x1808, {5}), set(0x1824, {2u << 24}), set(0x1808, {0});
+        return g_drawn - before;
+    };
+    const std::array<uint32_t, 3> arrays{s.state[0x1680 / 4], s.state[0x168c / 4], s.state[0x16a0 / 4]};
+    set(0x1680, {kFarVertices}), set(0x168c, {kFarVertices + 12}), set(0x16a0, {kFarVertices + 16});
+    g_refused = 0, g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize > uint64_t{64} << 20; };
+    if (indexed(2) != 1 || indexed(3000000) != 0 || !g_refused || indexed(2) != 1)
+        return std::fprintf(stderr, "a draw too large for the memory there is isn't left out by itself\n"), false;
+    set(0x1680, {arrays[0]}), set(0x168c, {arrays[1]}), set(0x16a0, {arrays[2]});
+    std::memcpy(rr7::guest_memory() + rr7::kRsxLocal + kIndices, indices.data(), indices.size());
     // The pictures between: every image refused as they begin.
     rr7::renderer_set_interpolation(true);
     g_refused = 0, g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize <= g_image_bytes || info.allocationSize == kImageBlock; };
@@ -3344,7 +3382,7 @@ int main(int argc, char** argv) {
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
-    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, g_cold ? kColdBytes : race ? 48u << 20 : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
+    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, g_cold ? kColdBytes : race ? 48u << 20 : short_memory ? kShortMemoryBytes : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
     const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() && (!left_out || race) ? kDraws : 1;
     const std::vector<uint32_t> words = frame_commands(draws);

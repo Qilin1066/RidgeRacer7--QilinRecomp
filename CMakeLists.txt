@@ -915,6 +915,9 @@ add_test(NAME ridgeracer7_rsx_scaled COMMAND ridgeracer7_rsx_bench --scaled)
 add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10
     --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_recovery_cache")
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
+# The first time the device is lost the log says what was drawn last (the GPU is only asked where it was from then on).
+add_test(NAME ridgeracer7_rsx_loss_told COMMAND ridgeracer7_rsx_bench --race --lost --repeat 1)
+set_tests_properties(ridgeracer7_rsx_loss_told PROPERTIES PASS_REGULAR_EXPRESSION "among the last given to the GPU: pass [0-9]+ of batch" TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
 # The same with draws that are left out among the others, before and after the device is made again: what is drawn is the same.
 add_test(NAME ridgeracer7_rsx_lost_left_out COMMAND ridgeracer7_rsx_bench --race --lost --left-out --repeat 3)

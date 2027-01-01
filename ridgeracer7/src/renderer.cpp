@@ -1279,6 +1279,7 @@ struct Renderer {
     unsigned giving_back = 0;                     // and until they are that few, and a look more, the memory they leave goes back to the system
     uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
     size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
+    uint32_t runs_back = 0;  // flushes for which the runs long unused are still let go of, the system having run out of memory
     bool kept_full = false;  // a run found no room in the batch being recorded
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     std::vector<SurfaceEntry*> relaid;      // the surfaces whose layout it changes (SurfaceEntry::layout)
@@ -1824,6 +1825,7 @@ bool lazy_writeback() {
 // and not yet in guest memory. Threads that only touch guest memory wait for nothing: write_back_pages.
 std::atomic<int> g_inside{0};
 std::atomic<bool> g_low_memory{false};  // (renderer_low_memory)
+constexpr uint32_t kRunsBackFlushes = 1024;  // (Renderer::runs_back)
 thread_local bool t_inside = false;
 std::atomic<uint32_t> g_let_go{0};  // Renderers let go of
 uint32_t g_kept_of = 0;             // ...when renderer_kept_indices last gave a draw a list, which is one's own
@@ -4462,7 +4464,7 @@ static void flush_now(const char* why) {
     }
     if (g_low_memory.exchange(false)) {
         r.most_textures = std::max(kFewestTextures, std::min(r.most_textures, r.textures.size()) / 2), r.next_evict = 0, r.giving_back = 2;
-        r.kept_full = true;  // (the runs of vertices long unused too, and then the blocks they leave empty)
+        r.runs_back = kRunsBackFlushes;  // (the runs of vertices long unused too, a few a flush, and then the blocks they leave empty)
         r.packs.give_back();
         qilin::rt::log("the system runs out of memory: %zu textures are kept, at most %zu from now on", r.textures.size(), r.most_textures);
     }
@@ -4505,7 +4507,8 @@ static void flush_now(const char* why) {
     r.runs_now.clear(), r.runs_cursor = 0;
     std::swap(r.lists_before, r.lists_now);
     r.lists_now.clear(), r.lists_cursor = 0, r.list_found = nullptr;
-    const bool full = r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
+    if (r.runs_back && --r.runs_back % 128 == 0) let_go_of_spares(r);
+    const bool full = r.kept_full || r.runs_back || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
     forget_runs(r, r.kept_runs, r.runs_hand, full), forget_runs(r, r.kept_lists, r.lists_hand, full);
     r.kept_full = false;
     r.recording = false;

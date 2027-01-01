@@ -1619,8 +1619,7 @@ int main(int argc, char** argv) {
         display.set_wheel(settings.wheel_pedals, settings.wheel_turn);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
-        static bool fsr3_resting = false;
-        if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings, fsr3_resting));  // (as the menu does)
+        if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
         rr7::renderer_set_render_scale(settings.render_resolution);
         // The graphics memory didn't hold the render resolution asked for, or wouldn't by what the graphics card says it has. The
         // setting stays the player's: another program may have taken the memory, and is gone at the next start.
@@ -1706,13 +1705,7 @@ int main(int argc, char** argv) {
             timed = std::move(now);
             display.forget_frame_times();
         }
-        // (By the rate as it is eased: where the card is too slow for more than the game's own pictures, FSR 3 is what helps it.)
-        if (const bool rests = rr7::fsr3_rests(eased_hz, fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f); rests != fsr3_resting) {
-            fsr3_resting = rests;
-            menu.fsr3_resting(rests);
-            if (rr7::fsr3_ratio(settings) > 0.0f) display.set_picture(rr7::picture_of(settings, rests));
-        }
-        rr7::renderer_set_fsr3(fsr3_resting ? 0.0f : rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
+        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
         const bool generated = fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
         qilin::host::ask_picture_rate(static_cast<int>(std::lround(asked_hz)));

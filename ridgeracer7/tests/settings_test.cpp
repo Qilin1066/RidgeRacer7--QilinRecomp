@@ -243,11 +243,6 @@ int main() {
         Settings with = back;
         with.fsr3 = "native";
         check(!picture_of(with).smaa, "no SMAA with FSR 3");
-        with.smaa = false;
-        check(picture_of(with, true).smaa, "SMAA for every picture while FSR 3 rests");
-        no_fsr3.smaa = false;
-        check(!picture_of(no_fsr3, true).smaa, "and none unasked without it");
-        static_assert(fsr3_rests(120, false) && fsr3_rests(75, false) && !fsr3_rests(120, true) && !fsr3_rests(60, false) && !fsr3_rests(0, false));
     }
     {
         Settings t;

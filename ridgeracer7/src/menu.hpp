@@ -99,8 +99,6 @@ public:
     void drawn_carefully(std::function<void()> undo) { draw_as_usual_ = std::move(undo); }
     // Why the picture isn't as wide as the settings ask (the Display page says it); "": it is.
     void width_refused(const std::string& why) { width_refused_ = why; }
-    // FSR 3 rests (settings.hpp's fsr3_rests): said beside it, and the picture is smoothed by SMAA.
-    void fsr3_resting(bool rests) { fsr3_resting_ = rests; }
     // Whether the race can be as wide as this screen, an ultrawide one: the menu asks once, and changes nothing by itself.
     void width_on_offer(bool can) { width_on_offer_ = can; }
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
@@ -218,7 +216,6 @@ private:
     SystemDialog dialog_;
     uint64_t pick_answered_ = 0, dialog_answered_ = 0;
     bool picking_ = false, asking_ = false, screens_drawn_ = false;
-    bool fsr3_resting_ = false;
     bool width_on_offer_ = false, offering_ = false;  // (width_on_offer)
     void look_for_offer();
     void draw_offer();

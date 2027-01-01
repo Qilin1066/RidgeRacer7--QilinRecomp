@@ -153,6 +153,12 @@ int main() {
             floored.go(1, top, 0), floored.go(2, pressed, 20000);
             check(floored.a.gas() == 0 && near(floored.a.brake(), 1), "and the brake the brake");
 
+            // Connected again in a race, the gas held: let go of once, then held with the brake tapped beside it.
+            Feet race{PedalAxes({0, v(pressed), v(top)})};
+            race.hold(1000), race.go(1, top, 600), race.go(1, pressed, 300);
+            for (int tap = 0; tap < 8; ++tap) race.go(2, pressed, 400), race.go(2, top, 500);
+            check(near(race.a.gas(), 1) && race.a.brake() == 0, "braking with the gas held doesn't turn the two round");
+
             Feet half{PedalAxes({0, 3000, v(top), v(top)})};
             half.hold(500), half.a.moved(2, pressed), half.hold(16);
             check(half.a.gas() == 0 && near(half.a.brake(), 1), "the gas first heard of half way: the brake isn't the gas");

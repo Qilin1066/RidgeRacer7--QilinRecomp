@@ -414,11 +414,11 @@ static bool read_legacy_preset(Settings& s, const std::string& name) {
     return true;
 }
 
-host::Picture picture_of(const Settings& s, bool fsr3_resting) {
+host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
-    p.smaa = fsr3_ratio(s) == 0.0f ? s.smaa : fsr3_resting, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
+    p.smaa = s.smaa && fsr3_ratio(s) == 0.0f, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
@@ -933,8 +933,7 @@ std::string settings_text(const Settings& s) {
         "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
-        "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD (it rests, and SMAA does its work, while interpolate\n"
-        "# draws frames between the game's): off, native (anti-aliasing at the render resolution),\n"
+        "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"
         "# quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and upscaled), with the sharpness\n"
         "# below; in place of smaa.\n"
         "fsr3 = " + s.fsr3 + "\n"

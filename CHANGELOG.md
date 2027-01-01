@@ -35,7 +35,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - With vertical sync on a display above 240 Hz (280, 300, 360, 500, 540 Hz), every picture in between is shown for the same time.
 - F3 shows the game's own frame rate beside the one with the pictures in between.
 - On a Windows or Mac computer running on its battery with the battery saver (low power mode) on, the game draws no pictures in between. "Frames between also with the battery saver on" on the Display page keeps them, on a phone or tablet too unless it is hot.
-- With FSR 3 and pictures in between both on, the race no longer flickers between smooth and raw pictures. FSR 3 rests while pictures are drawn in between, and SMAA smooths every picture alike; the Display page says so.
 - Minimised, the game no longer draws pictures nobody sees, and the screen may turn off.
 - The frame times of F3 and F9 start afresh when a picture setting changes, and no longer count the time the game was minimised or paused.
 - Screenshots are much smaller files. So is an F9 report at a high render resolution, and the game no longer stands still as its pictures are taken.

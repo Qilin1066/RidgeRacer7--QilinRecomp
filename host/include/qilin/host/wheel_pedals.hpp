@@ -110,7 +110,8 @@ private:
     // Two pedals alone, one of them found at its other end and gone to where the other is: let go; or the other is the one held
     // down since the wheel was opened, and this one has been floored beside it. The axes say the same in both. What tells
     // them apart comes later: pedals are both let go (a menu, a start, a bend) for longer than both are on the floor. So the
-    // time at each of the two ends is kept, and where it speaks for the other one, both rest there.
+    // time at each of the two ends is kept, and where it speaks for the other one, both rest there. (At the other end in one go:
+    // a driver brakes with the gas held, again and again, and seldom lets go of both in a race.)
     void in_question(size_t axis, int was) {
         size_t other = 0, ends = 0;
         for (size_t i = 1; i < axes_.size(); ++i)
@@ -125,8 +126,8 @@ private:
         Axis &one = axes_[q.one], &other = axes_[q.other];
         const int end = one.rest > 0 ? 1 : -1;
         if (one.now * end > 29000 && other.now * end > 29000) q.here += passed;
-        if (one.now * end < -29000 && other.now * end < -29000) q.there += passed;
-        if (q.there >= q.here + 1500) one.rest = q.was, other.rest = other.now, other.settled = true, q = {};
+        q.there = one.now * end < -29000 && other.now * end < -29000 ? q.there + passed : 0;
+        if (q.there >= std::max<uint64_t>(q.here + 1500, 2500)) one.rest = q.was, other.rest = other.now, other.settled = true, q = {};
         else if (q.here >= q.there + 15000) q = {};
     }
     // May yet be a pedal, so that the one after it isn't taken for it: nothing heard of it, or held part way down. (One in

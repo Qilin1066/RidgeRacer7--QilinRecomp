@@ -235,11 +235,8 @@ bool is_least_delay(const Settings& s);
 // hint's short form too.
 std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label = {});
 std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label = {});
-// The picture as the display takes it. `fsr3_resting`: FSR 3 is chosen and rests (fsr3_rests), and SMAA smooths every picture.
-qilin::host::Picture picture_of(const Settings& s, bool fsr3_resting = false);
-// Whether FSR 3 rests: while `between_hz` pictures a second are shown in all, those between the game's drawn again by the
-// renderer. They don't go through FSR 3, and smooth and raw ones took turns. `generates`: FSR 3's own are shown instead.
-constexpr bool fsr3_rests(double between_hz, bool generates) { return between_hz > 60.5 && !generates; }
+// The picture as the display takes it.
+qilin::host::Picture picture_of(const Settings& s);
 // The console's settings in the SDK's numbers.
 ConsoleSettings console_of(const Settings& s);
 

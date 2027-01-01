@@ -1489,7 +1489,7 @@ void Menu::tick() {
     drawn_ = true;
     overlay_use();
     if (!open_) return;
-    display_.set_picture(picture_of(s_, fsr3_resting_));  // shown at once, under the menu
+    display_.set_picture(picture_of(s_));  // shown at once, under the menu
     if (quit_) {
         save();
     } else if (close_asked_) {
@@ -2336,8 +2336,7 @@ void Menu::display_page() {
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::TextDisabled(!renderer_fsr3_available() ? "(this graphics card can't do it)"
-                            : fsr3_resting_ && fsr3_mode ? "(rests while frames are drawn between the game's: SMAA smooths them all alike)"
-                                                         : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
+                                                       : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
     }
     ImGui::Checkbox("The game's motion blur", &s_.motion_blur);
     ImGui::SameLine();
@@ -2429,7 +2428,7 @@ void Menu::display_page() {
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
     // (Vsync too: the full screen's mode is chosen by it, and turning it on or off kept the mode of the other.)
     if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
-        display_.set_picture(picture_of(s_, fsr3_resting_));
+        display_.set_picture(picture_of(s_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }
     if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
@@ -2515,7 +2514,7 @@ void Menu::display_page() {
             default_picture(s_);
             renderer_set_anisotropy(s_.anisotropy);
             set_draw_distance_patch(s_.draw_distance);
-            display_.set_picture(picture_of(s_, fsr3_resting_));
+            display_.set_picture(picture_of(s_));
 #if !defined(QILIN_IOS)
             if (display_.fullscreen()) display_.set_fullscreen(true);  // the mode for the refresh settings as they are now
 #endif

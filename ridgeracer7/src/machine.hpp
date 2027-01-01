@@ -242,6 +242,17 @@ int32_t console_summer_time_minutes();
 // is waiting to be shown (its text, and its buttons: 1 yes and no, 2 OK); and the player's answer (1 yes or OK, 2 no, 3 escaped).
 uint64_t take_dialog(std::string& text, uint32_t& buttons);
 void answer_dialog(uint64_t id, int32_t button);
+// The same for a window that draws it over the game's picture, where a controller answers it too. system_dialog_drawn(true)
+// once it can (take_dialog then has none to give; not with RR7_ANSWER, whose answers are take_dialog's caller's), false as
+// it no longer can. system_dialog: whether one waits for the player, and which; false once it is answered or the game has
+// taken it away. answer_dialog answers it.
+struct SystemDialog {
+    uint64_t id = 0;
+    std::string text;
+    bool yes_no = false;  // else OK alone
+};
+void system_dialog_drawn(bool can);
+bool system_dialog(SystemDialog& shown);
 // The screen for deleting saves (savedata.cpp: the game's Delete Data), for the window's thread to show: whether the game
 // waits at one, and what is on it, `shown` changed only when that did (a save deleted: another id). Answered with the name of
 // the save to delete, once the player has said yes to it, or "" to go back to the game.

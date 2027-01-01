@@ -4,7 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
+- This update may build the whole game once more, as at the first start; your saves and settings stay as they are. Later updates build only what changed in them.
 
 ### Added
 
@@ -29,6 +29,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- The first start and each update no longer wait for the whole game folder to be read, which took two and a half minutes from a USB drive: with four processor cores the first build takes 2 minutes where it took 4 and a half.
+- An update that leaves the game's translated code as it was is ready in about 20 seconds: the files compiled before are kept, also when the new version is unpacked with another program or into another folder.
 - In races the graphics card has much less to do: on an NVIDIA GeForce GTX 1080 Ti a frame took it 58 to 65% less time at the original resolution and about 73% less at 4x.
 - With pictures drawn between the game's own, each is shown when it is due, not up to a millisecond late, and a late one of the game's no longer shifts those after it.
 - With vertical sync on a display above 240 Hz (280, 300, 360, 500, 540 Hz), every picture in between is shown for the same time.

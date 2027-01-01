@@ -84,6 +84,9 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
+        # (Of the folder's 6.7 GB `qilin identify`, `lift` and `shaders` read these alone: title.cpp's find_game. The game reads
+        # the others as it plays, so nothing is built again for one of them.)
+        printf 'input_program=EBOOT.elf;EBOOT.BIN;EBOOT.BIN.elf;PARAM.SFO\n'
         printf 'input=either\ninput_noun=game folder\ninput_extensions=iso;0;00;000;001;66600\nextract_disc_images=1\n'
         printf 'input_hint=Choose your decrypted disc image (.iso, or the first part of a split one), with your RPCS3 folder beside it, or the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts).\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'

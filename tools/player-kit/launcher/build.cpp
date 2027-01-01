@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -180,8 +181,16 @@ bool is_sheet(const fs::path& input) {
 }
 
 // `by_place`: a .cue or .gdi as the launchers before 47 knew it, by its own full path and its tracks'.
+// Whether `name` ("PS3_GAME/USRDIR/EBOOT.elf") is one of game.txt's input_program: by its last part, in any case.
+bool of_the_program(std::string_view name, std::span<const std::string> program) {
+    const std::string last = lower(std::string(name.substr(name.rfind('/') + 1)));
+    return std::ranges::any_of(program, [&](const std::string& one) { return lower(one) == last; });
+}
+
+// `program`: input_program's names; a folder with none of them counts whole.
 std::expected<std::string, std::string> input_identity_of(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
-                                                          std::atomic<std::uint64_t>* read, std::string_view parent_set, bool by_place) {
+                                                          std::atomic<std::uint64_t>* read, std::string_view parent_set, bool by_place,
+                                                          std::span<const std::string> program) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     // (An input is known by what is in it, not by where it is: moved, nothing is made again.)
@@ -229,8 +238,10 @@ std::expected<std::string, std::string> input_identity_of(const fs::path& input,
         if (!files) return std::unexpected(files.error());
         // (Not a browser's own files: Finder opening the folder after a build had it built again, and
         // one written during a build failed it as "the build input changed".)
+        const bool only_program = std::ranges::any_of(*files, [&](const auto& file) { return of_the_program(file.first, program); });
+        if (only_program) fingerprint.add(hash_text("input_program"));  // (never the same as a whole folder's)
         for (const auto& [name, path] : *files)
-            if (browser_clutter(path)) continue;
+            if (browser_clutter(path) || (only_program && !of_the_program(name, program))) continue;
             else if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
         if (const fs::path parent = input_parent_folder(parent_set, plain_path(input)); !parent.empty()) {
             const auto shared = files_under(parent, false, false);
@@ -247,20 +258,39 @@ std::expected<std::string, std::string> input_identity_of(const fs::path& input,
 
 // Whether `recorded`, built-with.txt's, is what `input` is now.
 bool is_recorded_input(std::string_view recorded, const fs::path& input, const std::atomic<bool>* cancel, FileDigests& digests,
-                       std::string_view parent_set, std::atomic<std::uint64_t>* read = nullptr) {
-    const auto now = input_identity_of(input, cancel, &digests, read, parent_set, false);
+                       std::string_view parent_set, std::span<const std::string> program, std::atomic<std::uint64_t>* read = nullptr) {
+    const auto now = input_identity_of(input, cancel, &digests, read, parent_set, false, program);
     if (!now) return false;
     if (*now == recorded) return true;
     if (!is_sheet(input)) return false;
-    const auto earlier = input_identity_of(input, cancel, &digests, nullptr, parent_set, true);  // (its digests are there already)
+    const auto earlier = input_identity_of(input, cancel, &digests, nullptr, parent_set, true, program);  // (its digests are there already)
     return earlier && *earlier == recorded;
+}
+
+// How much of a folder input_identity_of reads (the parent set's aside: kilobytes), for the bar; 0 for a file.
+std::uint64_t input_bytes(const fs::path& input, std::span<const std::string> program) {
+    std::error_code ec;
+    if (!fs::is_directory(long_path(input), ec)) return 0;
+    if (!program.empty())
+        if (const auto files = files_under(input)) {
+            std::uint64_t bytes = 0;
+            bool any = false;
+            for (const auto& [name, path] : *files)
+                if (of_the_program(name, program)) {
+                    any = true;
+                    if (const auto size = fs::file_size(path, ec); !ec) bytes += size;
+                }
+            if (any) return bytes;
+        }
+    return folder_size(input);
 }
 
 }  // namespace
 
 std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
-                                                             std::atomic<std::uint64_t>* read, std::string_view parent_set) {
-    return input_identity_of(input, cancel, digests, read, parent_set, false);
+                                                             std::atomic<std::uint64_t>* read, std::string_view parent_set,
+                                                             std::span<const std::string> program) {
+    return input_identity_of(input, cancel, digests, read, parent_set, false, program);
 }
 
 std::string unreadable_kit_file(const fs::path& path, std::string_view why) {
@@ -284,7 +314,9 @@ namespace {
 
 struct BuildStamp {
     std::string_view kit, input, executable;
+    bool by_program = false;  // `input` is of a kit with input_program
 };
+constexpr std::string_view kByProgram = "input_program";
 
 BuildStamp parse_build_stamp(std::string_view text) {
     const auto line = [&] {
@@ -293,7 +325,7 @@ BuildStamp parse_build_stamp(std::string_view text) {
         text.remove_prefix(std::min(end + 1, text.size()));
         return value;
     };
-    return {line(), line(), line()};
+    return {line(), line(), line(), line() == kByProgram};
 }
 
 bool nonempty_file(const fs::path& path) {
@@ -325,6 +357,94 @@ bool settled(Step step, const std::atomic<bool>& cancel, [[maybe_unused]] std::c
     (void)cancel;
     return step();
 #endif
+}
+
+bool word_character(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || static_cast<unsigned char>(c) >= 0x80; }
+
+// A folder's files the compiler may be told to include, by their last part ("cpu.hpp"), lower case.
+struct Includable {
+    std::string label;  // "include/qilin/rt/cpu.hpp"
+    fs::path path;
+    std::string digest;                                 // once it is needed
+    std::optional<std::set<std::string>> names;         // what it includes itself (with `read`)
+    bool read = false;
+};
+
+// Flags that name files to read, or change what an #include means: then every file counts.
+bool reads_more_than_includes(std::string_view flag) {
+    return std::ranges::any_of(std::array<std::string_view, 9>{"-include", "--include", "-imacros", "--imacros", "-fmodule", "-fplugin", "-X", "-Wp,", "@"},
+                               [&](std::string_view start) { return flag.starts_with(start); });
+}
+
+// What the compiler says of itself, without where the toolchain lies ("InstalledDir: D:/Games/.../toolchain/bin"): a
+// download moved, renamed or unpacked beside the last one had everything compiled again. A file it reads from
+// elsewhere (a configuration file of the player's) stays named.
+std::string without_place(std::string text, const fs::path& toolchain) {
+    std::error_code ec;
+    std::string place = generic_name(fs::absolute(toolchain, ec).lexically_normal());
+    std::ranges::replace(text, '\\', '/');
+#if defined(_WIN32)
+    text = lower(std::move(text)), place = lower(std::move(place));
+#endif
+    if (!ec && !place.empty())
+        for (std::size_t at = text.find(place); at != std::string::npos; at = text.find(place, at)) text.replace(at, place.size(), "{toolchain}");
+    return text;
+}
+
+// The toolchain's files by what is in them. They were known by their write times, and the same download unpacked by
+// another program (the Explorer, then this launcher's update) has others: the whole game was compiled again. Read
+// whole once for each toolchain, on every processor: `memory` remembers the answer for as long as no file's stamp
+// (or, on a drive without them, size and write time) is another.
+std::expected<std::string, std::string> toolchain_identity(const fs::path& toolchain, const fs::path& memory, const std::atomic<bool>& cancel) {
+    auto tools = files_under(toolchain);
+    if (!tools) return std::unexpected(tools.error());
+    std::erase_if(*tools, [](const auto& file) { return browser_clutter(file.second); });
+    const auto on_every_processor = [&](const auto& one) {
+        std::atomic<std::size_t> next{0};
+        const auto work = [&] {
+            for (std::size_t i; !cancel && (i = next++) < tools->size();) one(i);
+        };
+        std::vector<std::thread> pool;
+        try {
+            for (unsigned n = std::min(usable_processors(), 16u); pool.size() + 1 < n;) pool.emplace_back(work);
+        } catch (const std::system_error&) {  // (then those there are)
+        }
+        work();
+        for (std::thread& t : pool) t.join();
+    };
+    std::int64_t newest = 0;
+    const auto list = [&] {
+        std::vector<std::optional<FileStamp>> stamps(tools->size());
+        on_every_processor([&](std::size_t i) { stamps[i] = file_stamp((*tools)[i].second); });
+        std::string listing;
+        for (std::size_t i = 0; i < stamps.size(); ++i) {
+            if (!stamps[i]) return std::string();  // (not known by its stamp: read at each build)
+            newest = std::max(newest, stamps[i]->newest);
+            listing += (*tools)[i].first + "|" + stamps[i]->key + "\n";
+        }
+        return hash_text(listing);
+    };
+    const std::string before = list();
+    const auto remembered = read_file(memory, 4096);
+    if (remembered && !before.empty() && remembered->size() == 130 && remembered->starts_with(before + " ") && remembered->back() == '\n')
+        return remembered->substr(65, 64);
+    std::vector<std::expected<std::string, std::string>> digests(tools->size());
+    on_every_processor([&](std::size_t i) { digests[i] = sha256_file((*tools)[i].second, &cancel); });
+    if (cancel) return std::unexpected(std::string("The build was stopped."));
+    std::string contents;
+    for (std::size_t i = 0; i < digests.size(); ++i) {
+        if (!digests[i]) return std::unexpected(unreadable_kit_file((*tools)[i].second, digests[i].error()));
+        contents += (*tools)[i].first + "|" + *digests[i] + "\n";
+    }
+    const std::string identity = hash_text(contents);
+    // (As FileDigests: not one changed while it was read, or within the change time's resolution before.)
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if (!before.empty() && list() == before && newest + 2 < now) {
+        std::error_code ec;
+        fs::create_directories(long_path(memory.parent_path()), ec);
+        (void)write_file(memory, before + " " + identity + "\n");
+    }
+    return identity;
 }
 
 // The cache stores the digest and object together so a writer publishes both
@@ -783,11 +903,8 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     const auto executable = digests.digest(kit.game_exe(), cancel);
     bool current = executable && *executable == stamp.executable;
     if (current && !input.empty()) {
-        if (reading) {
-            std::error_code ec;
-            reading->total = fs::is_directory(long_path(input), ec) ? folder_size(input) : 0;
-        }
-        current = is_recorded_input(stamp.input, input, cancel, digests, kit.input_parent, reading ? &reading->done : nullptr);
+        if (reading) reading->total = input_bytes(input, kit.input_program);
+        current = is_recorded_input(stamp.input, input, cancel, digests, kit.input_parent, kit.input_program, reading ? &reading->done : nullptr);
     }
     digests.save();
     return current;
@@ -802,10 +919,71 @@ bool built_from(const Kit& kit, const fs::path& input) {
     const auto executable = digests.digest(kit.game_exe());
     bool same = executable && *executable == stamp.executable;
     if (same) {
-        same = is_recorded_input(stamp.input, input, nullptr, digests, kit.input_parent);
+        same = is_recorded_input(stamp.input, input, nullptr, digests, kit.input_parent, kit.input_program);
+        // (Built before the kit said which files count: by the whole folder, whose digests are remembered.)
+        if (!same && !kit.input_program.empty() && !stamp.by_program) same = is_recorded_input(stamp.input, input, nullptr, digests, kit.input_parent, {});
     }
     digests.save();
     return same;
+}
+
+std::optional<std::set<std::string>> included_names(std::string_view text) {
+    // (A lone carriage return ends a line for some compilers, and a zero byte is a blank for them.)
+    if (text.contains('\0')) return std::nullopt;
+    for (std::size_t at = text.find('\r'); at != std::string_view::npos; at = text.find('\r', at + 1))
+        if (at + 1 == text.size() || text[at + 1] != '\n') return std::nullopt;
+    // Lines joined by a backslash first: a name or the word itself may be split over them.
+    std::string joined;
+    for (std::size_t at = text.find('\\'), from = 0;; at = text.find('\\', at + 1)) {
+        if (at == std::string_view::npos) {
+            if (from) text = joined.append(text.substr(from));
+            break;
+        }
+        std::size_t end = at + 1;
+        while (end < text.size() && (text[end] == ' ' || text[end] == '\t' || text[end] == '\r' || text[end] == '\v' || text[end] == '\f')) ++end;
+        if (end >= text.size() || text[end] != '\n') continue;
+        joined.append(text.substr(from, at - from));
+        from = end + 1;
+    }
+    if (text.contains("?\?/") || text.contains("?\?=")) return std::nullopt;  // (trigraphs: a backslash, a #)
+    std::set<std::string> names;
+    // What stands before a place, blanks aside ('\n': nothing on its line).
+    const auto before = [&](std::size_t at) {
+        while (at > 0 && (text[at - 1] == ' ' || text[at - 1] == '\t' || text[at - 1] == '\v' || text[at - 1] == '\f')) --at;
+        return at > 0 ? text[at - 1] : '\n';
+    };
+    // #, %: or a comment's end before a word: it may be a directive.
+    const auto directive = [&](std::size_t at) { const char c = before(at); return c == '#' || c == ':' || c == '/' || c == '.'; };
+    for (std::size_t at = text.find("include"); at != std::string_view::npos; at = text.find("include", at + 1)) {
+        std::size_t end = at + 7;
+        if (text.substr(0, at).ends_with("__has_") || text.substr(end).starts_with("_next")) return std::nullopt;
+        if ((at > 0 && word_character(text[at - 1])) || (end < text.size() && word_character(text[end]))) continue;  // another word
+        while (end < text.size() && (text[end] == ' ' || text[end] == '\t')) ++end;
+        const char open = end < text.size() ? text[end] : '\n';
+        if (open != '"' && open != '<') {
+            if (directive(at)) return std::nullopt;  // by a macro, or past a comment
+            continue;
+        }
+        const std::size_t close = text.find(open == '"' ? '"' : '>', end + 1);
+        if (close == std::string_view::npos || text.substr(end, close - end).contains('\n')) return std::nullopt;
+        const std::string_view name = text.substr(end + 1, close - end - 1);
+        const std::size_t slash = name.find_last_of("/\\");
+        const std::string_view last = slash == std::string_view::npos ? name : name.substr(slash + 1);
+        // (Windows opens cpu.hpp by CPU~1.HPP and by "cpu.hpp." too, and folds other letters than A to Z.)
+        if (last.empty() || last.ends_with('.') || last.ends_with(' ') || std::ranges::any_of(last, [](char c) { return c == '~' || static_cast<unsigned char>(c) >= 0x80; }))
+            return std::nullopt;
+        names.insert(lower(std::string(last)));
+    }
+    // What else reads a file: #embed, #import, a header unit, the assembler's .incbin.
+    for (const std::string_view word : {"embed", "import", "incbin"})
+        for (std::size_t at = text.find(word); at != std::string_view::npos; at = text.find(word, at + 1)) {
+            std::size_t end = at + word.size();
+            if (text.substr(0, at).ends_with("__has_")) return std::nullopt;
+            if ((at > 0 && word_character(text[at - 1])) || (end < text.size() && word_character(text[end]))) continue;
+            while (end < text.size() && (text[end] == ' ' || text[end] == '\t')) ++end;
+            if (directive(at) || (end < text.size() && (text[end] == '"' || text[end] == '<'))) return std::nullopt;
+        }
+    return names;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -857,13 +1035,16 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
-    // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v5";
-    const auto key_part = [&](std::string_view value) {
-        common += std::to_string(value.size());
-        common += ':';
-        common += value;
+    // flags, the compiler, and those of the lifted headers and the kit's that
+    // it includes, by whatever way (below).
+    std::string common;
+    const auto add_part = [](std::string& key, std::string_view value) {
+        key += std::to_string(value.size());
+        key += ':';
+        key += value;
     };
+    const auto key_part = [&](std::string_view value) { add_part(common, value); };
+    std::string before_toolchain;  // what an earlier launcher's key began with (restore_earlier)
     key_part(job.target);
     // (A compiler in the toolchain by its place there: its contents are hashed
     // below, and the whole path made every object miss once the download's
@@ -891,54 +1072,93 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
-        key_part(*text);
+        before_toolchain = common;
+        add_part(before_toolchain, *text);
+        key_part(job.toolchain.empty() ? *text : without_place(*text, job.toolchain));
     }
-    for (const auto& [rel, path] : *generated) {
+    if (job.toolchain.empty()) {
+        // (Outside the kit, such as Apple's: its file's size and time too, beside its contents above.)
+        std::error_code stat_error;  // (not `ec`: GCC's -Wshadow, an outer one)
+        const auto size = fs::file_size(job.compiler, stat_error);
+        const auto time = stat_error ? fs::file_time_type{} : fs::last_write_time(job.compiler, stat_error);
+        key_part(stat_error ? std::string("?") : std::to_string(size) + "|" + std::to_string(static_cast<long long>(time.time_since_epoch().count())));
+    } else {
+        const auto tools = toolchain_identity(job.toolchain, job.cache / "toolchain.txt", cancel);
         if (cancel) return stopped();
-        const std::string ext = lower(show(path.extension()));
-        if (ext == ".cpp" || browser_clutter(path)) continue;  // source units are keyed individually
-        const auto h = sha256_file(path, &cancel);
-        if (cancel) return stopped();
-        if (!h) return std::unexpected("The recompiler's dependency " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
-        key_part("gen/" + rel);
-        key_part(*h);
+        if (!tools) return std::unexpected(tools.error() + job.see_log);
+        key_part("toolchain");
+        key_part(*tools);
     }
+    const std::string common_key = hash_text("object-cache-v6" + common);
+
+    // What a source may include: everything beside it in gen, and the kit's headers. A source's key holds the
+    // contents of those it includes, and of those they include, found by their names alone (two of one name in
+    // different folders both count, so which one the compiler takes doesn't matter). Where a file's text doesn't say
+    // what it includes, or a flag reads more, they all count. So a header that only the sound processors' programs
+    // read has no other file compiled again.
+    std::vector<Includable> includables;
+    std::multimap<std::string, std::size_t> by_name;
+    const auto includable = [&](std::string label, const fs::path& path) {
+        std::string name = lower(show(path.filename()));
+        for (const char* compiled : {".gch", ".pch"})  // (x.hpp.gch: taken for x.hpp)
+            if (name.ends_with(compiled)) name.resize(name.size() - 4);
+        by_name.emplace(std::move(name), includables.size());
+        includables.push_back({std::move(label), path, {}, {}, false});
+    };
+    for (const auto& [rel, path] : *generated)
+        if (!browser_clutter(path)) includable("gen/" + rel, path);
     const auto headers = files_under(job.include, true);
     if (!headers) return std::unexpected(headers.error() + job.see_log);
-    for (const auto& [rel, path] : *headers) {
-        if (cancel) return stopped();
-        if (browser_clutter(path)) continue;
-        const auto h = sha256_file(path, &cancel);
-        if (cancel) return stopped();
-        if (!h) return std::unexpected(unreadable_kit_file(path, h.error()));
-        key_part("include/" + rel);
-        key_part(*h);
-    }
-    {
-        // The toolchain by each file's path, size and modification time (stat only: the
-        // toolchain is tens of thousands of files, too many to read for every build on a
-        // Raspberry Pi). The compiler executable itself was hashed above.
-        std::string listing;
-        const auto add = [&](std::string_view rel, const fs::path& path) {
-            std::error_code stat_error;  // (not `ec`: GCC's -Wshadow, an outer one)
-            const auto size = fs::file_size(path, stat_error);
-            const auto time = stat_error ? fs::file_time_type{} : fs::last_write_time(path, stat_error);
-            listing += std::string(rel) + "|" + (stat_error ? std::string("?") : std::to_string(size) + "|" +
-                                                     std::to_string(static_cast<long long>(time.time_since_epoch().count()))) + "\n";
+    for (const auto& [rel, path] : *headers)
+        if (!browser_clutter(path)) includable("include/" + rel, path);
+    const bool all_count = std::ranges::any_of(job.cxxflags, reads_more_than_includes) || std::ranges::any_of(job.compiler_args, reads_more_than_includes);
+    const auto names_in = [&](const fs::path& path) -> std::expected<std::optional<std::set<std::string>>, std::string> {
+        const auto text = read_file(path);
+        if (!text) return std::unexpected(unreadable_kit_file(path, text.error()) + job.see_log);
+        return included_names(*text);
+    };
+    const auto included = [&](const fs::path& source) -> std::expected<std::string, std::string> {
+        std::set<std::size_t> wanted;
+        std::vector<std::size_t> left;
+        bool every = all_count;
+        const auto take = [&](const std::optional<std::set<std::string>>& names) {
+            if (!names) every = true;
+            else
+                for (const std::string& name : *names)
+                    for (auto [it, end] = by_name.equal_range(name); it != end; ++it)
+                        if (wanted.insert(it->second).second) left.push_back(it->second);
         };
-        add("compiler", job.compiler);
-        if (!job.toolchain.empty()) {
-            const auto tools = files_under(job.toolchain);
-            if (!tools) return std::unexpected(tools.error() + job.see_log);
-            for (const auto& [rel, path] : *tools) {
-                if (cancel) return stopped();
-                add(rel, path);
-            }
+        if (!every) {
+            const auto names = names_in(source);
+            if (!names) return std::unexpected(names.error());
+            take(*names);
         }
-        key_part("toolchain");
-        key_part(hash_text(listing));
-    }
-    const std::string common_key = hash_text(common);
+        while (!every && !left.empty()) {
+            Includable& file = includables[left.back()];
+            left.pop_back();
+            if (!file.read) {
+                auto names = names_in(file.path);
+                if (!names) return std::unexpected(names.error());
+                file.names = std::move(*names);
+                file.read = true;
+            }
+            take(file.names);
+        }
+        if (every)
+            for (std::size_t i = 0; i < includables.size(); ++i)
+                if (lower(show(includables[i].path.extension())) != ".cpp") wanted.insert(i);  // (one of those by its name alone)
+        std::string out = every ? "every\n" : "these\n";
+        for (const std::size_t i : wanted) {
+            Includable& file = includables[i];
+            if (file.digest.empty()) {
+                const auto digest = sha256_file(file.path, &cancel);
+                if (!digest) return std::unexpected(unreadable_kit_file(file.path, digest.error()) + job.see_log);
+                file.digest = *digest;
+            }
+            out += std::to_string(file.label.size()) + ":" + file.label + file.digest;
+        }
+        return out;
+    };
 
     progress.total = static_cast<int>(sources.size());
     progress.stage = Stage::Compiling;
@@ -951,6 +1171,62 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     fs::create_directories(long_path(cache), ec);
     progress.uncached = 0;
     if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
+    // An object the launchers before 49 kept, under the key they gave it (every header's contents, and the toolchain's
+    // files by their sizes and times): as good, and the update that brings this launcher needn't compile it again.
+    std::optional<std::string> earlier_key;
+    const auto restore_earlier = [&](const std::string& source_part, const fs::path& object) {
+        if (!earlier_key) {
+            earlier_key.emplace();
+            bool any = false;
+            for (fs::directory_iterator it(cache, ec), end; !ec && !any && it != end; it.increment(ec)) any = it->path().extension() == ".o";
+            const auto tools = any && !job.toolchain.empty() ? files_under(job.toolchain) : std::expected<FileList, std::string>();
+            if (!any || !tools) return false;
+            std::string key = "object-cache-v5" + before_toolchain;
+            for (const auto& list : {&*generated, &*headers})
+                for (const auto& [rel, path] : *list) {
+                    if (browser_clutter(path) || (list == &*generated && lower(show(path.extension())) == ".cpp")) continue;
+                    const auto digest = sha256_file(path, &cancel);
+                    if (!digest) return false;
+                    add_part(key, (list == &*generated ? "gen/" : "include/") + rel);
+                    add_part(key, *digest);
+                }
+            std::string listing;
+            const auto add = [&](std::string_view rel, const fs::path& path) {
+                std::error_code stat_error;
+                const auto size = fs::file_size(path, stat_error);
+                const auto time = stat_error ? fs::file_time_type{} : fs::last_write_time(path, stat_error);
+                listing += std::string(rel) + "|" + (stat_error ? std::string("?") : std::to_string(size) + "|" +
+                                                         std::to_string(static_cast<long long>(time.time_since_epoch().count()))) + "\n";
+            };
+            add("compiler", job.compiler);
+            for (const auto& [rel, path] : *tools) add(rel, path);
+            add_part(key, "toolchain");
+            add_part(key, hash_text(listing));
+            earlier_key = hash_text(key);
+        }
+        if (earlier_key->empty()) return false;
+        const std::string key = hash_text(*earlier_key + source_part);
+        return restore_cached_object(cache / from_utf8(key + ".o"), object, key, cancel);
+    };
+    // Into the cache: written beside, then renamed, so a half-written object is never taken.
+    const auto keep_object = [&](const fs::path& object, const std::string& key) {
+        std::error_code keep;
+        const fs::path cached = cache / from_utf8(key + ".o");
+        fs::path temporary = cached;
+        temporary += from_utf8("." + unique_suffix() + ".tmp");
+        if (write_cached_object(object, temporary, key, cancel) && !cancel)
+            settled([&] {
+                keep.clear();
+                fs::rename(temporary, cached, keep);
+                return !keep;
+            }, cancel);
+        else keep = std::make_error_code(std::errc::io_error);
+        if (keep) {
+            std::error_code cleanup;
+            fs::remove(temporary, cleanup);
+        }
+        return keep;
+    };
     std::vector<const Source*> misses;
     for (Source& s : sources) {
         if (cancel) return stopped();
@@ -958,7 +1234,11 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         if (cancel) return stopped();
         if (!digest) return std::unexpected("The recompiler's output can't be read (" + digest.error() + ")." + job.see_log);
         const auto compiler_input = job.gen + "/" + s.name;
-        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *digest);
+        const auto read_too = included(gen / from_utf8(s.name));
+        if (cancel) return stopped();
+        if (!read_too) return std::unexpected(read_too.error());
+        const std::string source_part = std::to_string(compiler_input.size()) + ":" + compiler_input + *digest;
+        s.key = hash_text(common_key + source_part + *read_too);
         const fs::path cached = cache / from_utf8(s.key + ".o");
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;
@@ -967,6 +1247,11 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         if (job.use_cache && restore_cached_object(cached, object, s.key, cancel)) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
+            ++progress.cached;
+            ++progress.done;
+        } else if (job.use_cache && !cancel && restore_earlier(source_part, object)) {
+            (void)keep_object(object, s.key);
+            log.line("From an earlier launcher's cache: " + s.name);
             ++progress.cached;
             ++progress.done;
         } else {
@@ -1118,25 +1403,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 }
                 progress.compiler_ms += static_cast<std::uint64_t>(std::max<std::int64_t>(0, awake_ms() - compile_start));
                 progress.compiled_bytes += s.size;
-                // Into the cache: written beside, then renamed, so a half-written object is never taken.
                 // A failure costs only a recompile next time, but is logged: a cache that never fills
                 // otherwise just looks like slow builds.
-                std::error_code keep;
-                const fs::path cached = cache / from_utf8(s.key + ".o");
-                fs::path temporary = cached;
-                temporary += from_utf8("." + unique_suffix() + ".tmp");
-                if (write_cached_object(object, temporary, s.key, cancel) && !cancel)
-                    settled([&] {
-                        keep.clear();
-                        fs::rename(temporary, cached, keep);
-                        return !keep;
-                    }, cancel);
-                else keep = std::make_error_code(std::errc::io_error);
-                if (keep) {
-                    if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name), ++progress.uncached;
-                    std::error_code cleanup;
-                    fs::remove(temporary, cleanup);
-                }
+                if (const std::error_code keep = keep_object(object, s.key); keep && !cancel)
+                    log.line("Not cached (" + keep.message() + "): " + s.name), ++progress.uncached;
                 ++progress.done;
             }
         };
@@ -1360,8 +1630,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
     FileDigests digests(kit.user / "input-hashes.txt", false);
-    if (fs::is_directory(long_path(input), ec)) progress.check_total = folder_size(input);
-    const auto input_identity = build_input_identity(input, &cancel, &digests, &progress.check_bytes, kit.input_parent);
+    progress.check_total = input_bytes(input, kit.input_program);
+    const auto input_identity = build_input_identity(input, &cancel, &digests, &progress.check_bytes, kit.input_parent, kit.input_program);
     if (cancel) return stopped();
     if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
@@ -1539,7 +1809,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     }
 
     // (what hasn't changed since it was read above, by its stamp, isn't read again)
-    const auto final_input_identity = build_input_identity(input, &cancel, &digests, nullptr, kit.input_parent);
+    const auto final_input_identity = build_input_identity(input, &cancel, &digests, nullptr, kit.input_parent, kit.input_program);
     if (cancel) return stopped();
     if (!final_input_identity) return failed(unreadable_input(kit, final_input_identity.error()));
     if (*final_input_identity != *input_identity)
@@ -1590,7 +1860,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (!had_game) return failed("Can't move the game into " + show(work) + ": " + replaced.error() + "." + kHeld);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
-    const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
+    const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n" + (kit.input_program.empty() ? std::string() : std::string(kByProgram) + "\n");
     std::expected<void, std::string> stamp;
     settled([&] {
         stamp = write_file(work / "built-with.txt", record);

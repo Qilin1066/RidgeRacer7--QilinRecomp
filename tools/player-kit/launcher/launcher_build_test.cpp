@@ -1137,6 +1137,7 @@ int main(int argc, char** argv) {
         for (const char* bad : {"runner_lib=librunner.a\n", "runner_lib=lib/sub/librunner.a\n", "runner_lib=lib/librunner.so\n"})
             CHECK(error(bad).find("(an archive directly in lib/, lib/<name>.a)") != std::string::npos);
         // One game's extras, each off without its key.
+        CHECK(error("input_program=EBOOT.elf\n").starts_with("kit/game.txt has input_program"));
         CHECK(error("input_parent=apb\n").starts_with("kit/game.txt says input_parent = apb"));  // (this kit's input is a file)
         CHECK(error("texture_packs=../outside\n").starts_with("kit/game.txt says texture_packs = ../outside"));
         CHECK(error("companion=arcade/play.ps1\n").find("both or neither") != std::string::npos);
@@ -1793,7 +1794,7 @@ int main(int argc, char** argv) {
     // The cache is trimmed to its newest: with no room, nothing stays.
     options.cache_bytes = 0;
     CHECK(build());
-    CHECK(fs::is_empty(kit.cache()));
+    CHECK(std::none_of(fs::directory_iterator(kit.cache()), fs::directory_iterator(), [](const auto& entry) { return entry.path().extension() == ".o"; }));
     options.cache_bytes = 2ull << 30;
 
     // The game gets the disc's path intact, and its output goes to the logs.
@@ -2121,6 +2122,38 @@ int main(int argc, char** argv) {
         CHECK(folder_identity && !up_to_date(kit2, *folder_identity, data));
         fs::remove(added, ec);
         CHECK(folder_identity && up_to_date(kit2, *folder_identity, data));
+        // input_program: only the files the game is made from are read, at a build and at Play; another is the game's own affair.
+        {
+            Kit part = kit2;
+            part.input_program = {"IDENTITY.txt"};
+            const auto large = data / "deep" / "archive.dat";
+            fs::create_directories(data / "deep");
+            put(large, std::string(100'000, 'x'));
+            CHECK(up_to_date(part, *folder_identity, data) == false && !built_from(part, data));  // (the folder has one file more)
+            fs::remove(large);
+            CHECK(built_from(part, data));  // (a build from before the key, known by the whole folder)
+            put(large, std::string(100'000, 'x'));
+            CHECK(build_game(part, data, progress, cancel, options2).has_value());
+            CHECK(progress.check_total == 5 && progress.check_bytes == 5);
+            ReadingProgress reading;
+            CHECK(up_to_date(part, *folder_identity, data, nullptr, &reading) && reading.total == 5 && reading.done == 5);
+            put(large, "another mod");
+            CHECK(up_to_date(part, *folder_identity, data) && built_from(part, data));
+            put(data / "deep" / "Identity.TXT", "one more program");
+            CHECK(!up_to_date(part, *folder_identity, data) && !built_from(part, data));
+            fs::remove(data / "deep" / "Identity.TXT");
+            CHECK(up_to_date(part, *folder_identity, data));
+            put(data / "identity.txt", "right ");
+            CHECK(!up_to_date(part, *folder_identity, data) && !built_from(part, data));
+            put(data / "identity.txt", "right");
+            // None of them there: the whole folder counts. And never is a part taken for a whole.
+            const std::vector<std::string> names = {"identity.txt"}, none = {"missing.bin"};
+            const auto of = [&](std::span<const std::string> program) { return build_input_identity(data, nullptr, nullptr, nullptr, {}, program); };
+            CHECK(of(none) == of({}) && of(names) != of({}));
+            fs::remove_all(data / "deep");
+            CHECK(of(names) != of({}));
+            CHECK(build2());
+        }
         // A new helper tool means a new build.
         const auto before = build_identity(kit2);
         put(top2 / "kit" / ("qilin helper" + suffix), "x", true);
@@ -2573,13 +2606,109 @@ int main(int argc, char** argv) {
         const auto bad_headers = compile_lifted(job, log, listing_progress, cancel);
         CHECK(!bad_headers && bad_headers.error().find("Can't list") != std::string::npos);
         job.include = old_include;
+        {
+            // An object an earlier launcher kept, under the key it gave it: taken over, and then known by today's.
+            const auto key_of = [&](const std::string& header_digest) {
+                std::string key = "object-cache-v5";
+                const auto part = [&](std::string_view value) { key += std::to_string(value.size()) + ":" + std::string(value); };
+                part(job.target), part(show(job.compiler)), part(file_hash(job.compiler)), part("1"), part("c++"), part("0"), part("1"), part("QILIN_CACHE_TEST"), part("changed");
+                Command version = tool(job.compiler, {"c++", "--version"}, job.cwd, job.cwd / "version.txt");
+                version.environment = job.environment;
+                CHECK(run(version) == 0ul);
+                part(read_file(version.out).value_or("")), part("include/stub.hpp"), part(header_digest);
+                const auto time = fs::last_write_time(job.compiler).time_since_epoch().count();
+                part("toolchain"), part(sha256_hex("compiler|" + std::to_string(fs::file_size(job.compiler)) + "|" + std::to_string(static_cast<long long>(time)) + "\n"));
+                const std::string source = job.gen + "/b.cpp";
+                return sha256_hex(sha256_hex(key) + std::to_string(source.size()) + ":" + source + file_hash(source_dir / "b.cpp"));
+            };
+            const auto usual = job.cache;
+            job.cache = top / "earlier-cache";
+            const auto keep_as = [&](const std::string& key) {
+                fs::remove_all(job.cache);
+                fs::create_directories(job.cache);
+                const std::string object = "an earlier launcher's object";
+                put(job.cache / (key + ".o"), sha256_hex(key + object) + object);
+            };
+            keep_as(key_of(file_hash(job.include / "stub.hpp")));
+            compile(1, __LINE__);
+            CHECK(read_file(job.cwd / job.obj / "b.o") == std::string("an earlier launcher's object"));
+            CHECK(std::distance(fs::directory_iterator(job.cache), fs::directory_iterator()) == 2);
+            compile(1, __LINE__);
+            keep_as(key_of(std::string(64, '0')));  // (made with another header)
+            compile(0, __LINE__);
+            job.cache = usual;
+        }
+        // A file beside the source that it doesn't include is none of its own; one it does, by whatever way, is.
         const auto generated_include = source_dir / "table.inc";
         put(generated_include, "// first table");
+        compile(1, __LINE__);
+        put(source_dir / "b.cpp", "#include \"table.inc\"\n");
         compile(0, __LINE__);
         compile(1, __LINE__);
         put(generated_include, "// patched table");
         compile(0, __LINE__);
         compile(1, __LINE__);
+        {
+            const fs::path include = job.cwd / "cache-test-include", kept = job.include;
+            fs::create_directories(include / "rt" / "deep");
+            job.include = include;
+            put(include / "rt" / "one.hpp", "#pragma once\n#include \"deep/Two.hpp\"\n");
+            put(include / "rt" / "deep" / "two.hpp", "int two;\n");
+            put(include / "rt" / "other.hpp", "int other;\n");
+            const auto changes = [&](const fs::path& file, int cached, int line) {
+                put(file, read_file(file).value_or("") + "// changed\n");
+                compile(cached, line);
+                compile(1, line);
+            };
+            compile(1, __LINE__);  // (the kit's headers, none of which it reads)
+            put(source_dir / "b.cpp", "#if 0\n #  include \\\r\n <rt/one.hpp> // one\n#endif\n");
+            compile(0, __LINE__);
+            compile(1, __LINE__);
+            changes(include / "rt" / "other.hpp", 1, __LINE__);
+            changes(generated_include, 1, __LINE__);
+            changes(include / "rt" / "one.hpp", 0, __LINE__);
+            changes(include / "rt" / "deep" / "two.hpp", 0, __LINE__);
+            // One of a name included that wasn't there, or is there twice: the compiler may take it.
+            put(source_dir / "two.hpp", "int nearer;\n");
+            compile(0, __LINE__);
+            changes(source_dir / "two.hpp", 0, __LINE__);
+            put(include / "rt" / "one.hpp.gch", "a compiled header");
+            compile(0, __LINE__);
+            // Another source included, and a header that can't be told from the text: each counts, or all.
+            put(source_dir / "b.cpp", "#include \"a_part.cpp\"\n");
+            put(source_dir / "a_part.cpp", "int part;\n");
+            {
+                BuildProgress counters;
+                CHECK(compile_lifted(job, log, counters, cancel).has_value() && counters.cached == 0);
+                put(source_dir / "a_part.cpp", "int part = 1;\n");
+                BuildProgress part;
+                CHECK(compile_lifted(job, log, part, cancel).has_value() && part.cached == 0 && part.total == 2);
+            }
+            fs::remove(source_dir / "a_part.cpp");
+            put(source_dir / "b.cpp", "#define ANY <rt/one.hpp>\n#include ANY\n");
+            compile(0, __LINE__);
+            changes(include / "rt" / "other.hpp", 0, __LINE__);
+            changes(generated_include, 0, __LINE__);
+            // A flag that reads a file of its own: all of them.
+            put(source_dir / "b.cpp", "int plain;\n");
+            compile(0, __LINE__);
+            changes(include / "rt" / "other.hpp", 1, __LINE__);
+            const auto flags = job.cxxflags;
+            job.cxxflags = {"-include", "rt/other.hpp"};
+            compile(0, __LINE__);
+            changes(include / "rt" / "other.hpp", 0, __LINE__);
+            job.cxxflags = flags;
+            job.include = kept;
+            fs::remove(source_dir / "two.hpp");
+        }
+        using Names = std::set<std::string>;
+        CHECK(included_names("#include <bit>\n#include \"qilin/rt/CPU.hpp\"\n") == (Names{"bit", "cpu.hpp"}));
+        CHECK(included_names("# /* */ include \"a.h\"\n%:include <b.h>\n#inc\\\nlude \"c.h\"\n") == (Names{"a.h", "b.h", "c.h"}));
+        CHECK(included_names("what it includes; kInclude = 1; include the rest\nimported = embedded;\n") == Names{});
+        for (const char* unknown : {"#include HEADER\n", "#include /* */ \"a.h\"\n", "#/**/include\n", "#if __has_include(<a.h>)\n", "#include_next <a.h>\n", "#include \"a\n",
+                                    "#embed \"data.bin\"\n", "#import \"a.h\"\n", "import <a.h>;\n", "asm(\".incbin \\\"a.bin\\\"\");\n", "?\?=include \"a.h\"\n",
+                                    "#if __has_embed(\"a\")\n", "#include \"CPU~1.HPP\"\n", "#include \"cpu.hpp.\"\n", "#inc\\\rlude \"a.h\"\n", "#include \"folder/\"\n"})
+            check(!included_names(unknown), std::string("told from the text: ") + unknown, __LINE__);
         // A toolchain whose files change (a patched header), its --version the same.
         const fs::path toolchain = top / "cache-test-toolchain";
         fs::create_directories(toolchain / "include" / "c++");
@@ -2590,6 +2719,37 @@ int main(int argc, char** argv) {
         put(toolchain / "include" / "c++" / "vector", "// one, patched\n");
         compile(0, __LINE__);
         compile(1, __LINE__);
+        // The same toolchain unpacked by another program, with other dates: the same objects.
+        for (const auto& file : fs::recursive_directory_iterator(toolchain))
+            if (file.is_regular_file()) fs::last_write_time(file.path(), fs::last_write_time(file.path()) - std::chrono::hours(3));
+        compile(1, __LINE__);
+        // Remembered once nothing in it is new, and then not believed for a file patched in place, its size and date kept.
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        compile(1, __LINE__);
+        CHECK(fs::is_regular_file(job.cache / "toolchain.txt"));
+        compile(1, __LINE__);
+        const auto patched_time = fs::last_write_time(toolchain / "include" / "c++" / "vector");
+        put(toolchain / "include" / "c++" / "vector", "// one, PATCHED\n");
+        fs::last_write_time(toolchain / "include" / "c++" / "vector", patched_time);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
+        fs::rename(toolchain / "include" / "c++" / "vector", toolchain / "include" / "c++" / "deque");
+        compile(0, __LINE__);
+        // The download moved, its compiler saying where it lies: the same objects. One told to read a file elsewhere: others.
+        fs::create_directories(toolchain / "bin");
+        copy_program(compiler, toolchain / "bin" / compiler.filename());
+        job.compiler = toolchain / "bin" / compiler.filename();
+        set_env("QILIN_STUB_SAYS_PLACE", "1");
+        compile(0, __LINE__);
+        const fs::path moved = top / "cache test toolchain, moved";
+        fs::rename(toolchain, moved);
+        job.toolchain = moved;
+        job.compiler = moved / "bin" / compiler.filename();
+        compile(1, __LINE__);
+        set_env("QILIN_STUB_SAYS_PLACE", "a player's own.cfg");
+        compile(0, __LINE__);
+        set_env("QILIN_STUB_SAYS_PLACE", nullptr);
+        job.compiler = compiler;
     }
 
     // Invalid releases and cancelled updates stop before touching staging.

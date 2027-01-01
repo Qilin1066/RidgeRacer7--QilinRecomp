@@ -118,6 +118,41 @@ each function on every processor), 2.2 s for the code, 4.7 s for the files.
 program numbers halved until they hold at most 1.5 MiB (`split_programs`): 13 files instead of 42. The first 36 programs took 64.8 s of processor
 time instead of 91.6 s with the Windows download's compiler, compiled one after the other in the same quarter of an hour.
 
+### What a player waits for
+
+Measured on 2027-01-01 with the Windows download (llvm-mingw 20261104, Clang 23.1.5), the disc's folder (6.8 GB) on a USB
+SSD, on a PC that other builds used too; one run each unless a range is given.
+
+| Step of the first build | Launcher 48, 4 processors | Launcher 49, 4 processors | 48, 16 threads | 49, 16 threads |
+| --- | --- | --- | --- | --- |
+| The input's identity | 2 min 42 s | 0 s | 2 min 35 s | 0 s |
+| Lift, with the shaders (0.5 s) | 11 s | 13 s | 9 s | 11-16 s |
+| Compile, 57 files | 1 min 37 s | 1 min 44 s | 1 min 7 s | 38-58 s |
+| Link | 1 s | 1 s | 1 s | 1 s |
+| Whole | 4 min 32 s | 2 min 1 s | 3 min 54 s | 53 s - 1 min 23 s |
+
+- **The input's identity** was the contents of every file in the game's folder, at the first build and at every update.
+  The steps read four of them (`input_program` in the kit's `game.txt`); the game reads the others itself as it plays.
+- **An update** that leaves the lifted text and the headers it includes as they were takes 13 to 15 s (21 to 24 s
+  held to four processors), most of it the lift. An object's key (`compile_lifted` in `tools/player-kit/launcher/build.cpp`) holds the contents of the source,
+  of every header it can include by whatever way, and of every file of the toolchain, with the flags, the arguments, the
+  environment the compiler reads and what the compiler says of itself. The toolchain went in by its files' dates and by
+  the folder it lay in, so the same one unpacked by another program or elsewhere compiled everything again; and every
+  header counted for every file, so v0.17.5, which changed the SPU's only, had all the PPU code compiled again. Where a
+  source doesn't plainly say what it includes, every header still counts (`included_names`).
+- **Memory**: the largest compiler takes 194 MB (`shaders.cpp`), the largest of the lifted files measured 150 MB, so a
+  computer with 8 GB has room for one a processor.
+- **Not taken**: no flag made compiling faster by more than the spread without slower code (no SLP vectoriser: about 9% of
+  the processor time, and slower code; no loop vectoriser, no unrolling, `-O1`, `-Os`, other register allocators and
+  schedulers: nothing). The kit's headers cost 0.16 s a PPU file and 0.7 s an SPU file, 14 s of processor time in all,
+  of which a precompiled header would save a part at most.
+
+**Loading in the game**, timed with `RR7_FILES` and a picture each second: the files are hardly waited for. All that the
+start needs is read by 1.1 s after Play. Between "Start Race" and the course's first picture 4.8 s pass: 3.1 s in which
+the menu's page has emptied and only a sound is read, then 1.7 s of the loading screen with its film, in the first 0.35 s
+of which the course and the cars are read. The logos before the title take 9 s with Start pressed, 12 s without. Those
+are the game's own times, seen on the screen, and stay as they are.
+
 ### The version Windows players run
 
 Measured on 2026-12-25 with the Windows download's own compiler (llvm-mingw 20261104, Clang 23.1.5), its flags

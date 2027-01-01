@@ -95,6 +95,10 @@ struct Kit {
     // arcade board's clones), beside the chosen folder or around it: its own files (not its folders')
     // count as the input's too, so a changed one is asked about and built again.
     std::string input_parent;
+    // input_program (input = folder or either): the names of the files in the game folder that identify and the
+    // steps read ("EBOOT.elf;PARAM.SFO"). Only they are read and remembered to tell whether the game must be built
+    // again; the others the game reads itself, from the folder. Empty: every file in it.
+    std::vector<std::string> input_program;
     // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
     // 8-core PC, half an hour or more on a slower one"), shown while it builds.
     std::string build_time;

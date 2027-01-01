@@ -628,8 +628,10 @@ void inline_word(uint32_t index, uint32_t word, uint32_t at) {
 }
 
 // A picture copied from one place in memory to another (the game's cellGcmSetTransferImage: what is on the screen, into a texture).
-// Rare: done in guest memory, after what is drawn is there.
+// Rare: done in guest memory, after what is drawn is there. (But a split screen's, two strips every frame, by the renderer: each
+// waited for the GPU twice, and above 1x the half copied came back softer than the one drawn, each half in turn.)
 void copy_rows(const ImageCopy& c) {
+    if (renderer_copy_screen(c.from, c.from_pitch, c.to, c.to_pitch, c.bytes, c.rows)) return;
     renderer_flush("an image copied");
     renderer_guest_written(c.to, uint64_t{c.rows - 1} * c.to_pitch + c.bytes, "an image copied");
     renderer_guest_access(c.from, uint64_t{c.rows - 1} * c.from_pitch + c.bytes);

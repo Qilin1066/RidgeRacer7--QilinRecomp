@@ -304,6 +304,10 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
 // The RSX has copied a picture of `rows` rows of `bytes` from one place in guest memory to another: one copied off the screen,
 // all its width, is a screen's in a wider picture too, not one of the game's files (hud_groups.hpp's ScreenCopies). As the draws.
 void renderer_screen_copied(uint32_t from, uint32_t from_pitch, uint32_t to, uint32_t to_pitch, uint32_t bytes, uint32_t rows);
+// Such a copy of one player's half of a split screen made on the GPU, at the picture's own resolution and width: true where it was,
+// and nothing is left to do in guest memory, which is given it only when something touches it there (as what is drawn: see
+// renderer_flush). Else the caller copies in guest memory.
+bool renderer_copy_screen(uint32_t from, uint32_t from_pitch, uint32_t to, uint32_t to_pitch, uint32_t bytes, uint32_t rows);
 // The film decoder has written a picture to these guest bytes (after its RendererGuestWrite has ended): a texture wholly
 // inside them is decoded at its next use without its bytes being hashed to see that they changed, and watched from then
 // (its pages read-only) so that any other write to it is still seen. Any thread.

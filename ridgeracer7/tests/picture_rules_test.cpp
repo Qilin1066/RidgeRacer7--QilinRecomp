@@ -308,6 +308,9 @@ void screen_copies() {
     check(!off_screen(0, 65, 7168, 64) && !off_screen(4096, 0, 4096, 64) && !rr7::strip_of_screen(0x800, 8192, 7168, 64, 0x1000, 8192, 7168, 128) &&
               !rr7::strip_of_screen(0x1000, 7168, 7168, 64, 0x1000, 8192, 7168, 128),
           "and what runs past the screen's rows, or is from somewhere else, is none of it");
+    const auto of_half = [&](uint32_t down, uint32_t rows) { return rr7::strip_of_half(off_screen(4096, down, 3072, rows).value(), rows, 0x1000, 8192, 128); };
+    check(of_half(0, 64) && of_half(64, 64), "a strip of either player's half is one");
+    check(!of_half(0, 128) && !of_half(32, 64) && !of_half(0, 32) && !of_half(64, 32), "and of the whole screen, or of other rows, none");
 }
 // The log's words around a spoiled mark never leave the 64 KB page the mark is in.
 void mark_words() {

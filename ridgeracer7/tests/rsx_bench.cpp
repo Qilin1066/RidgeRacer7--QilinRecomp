@@ -723,6 +723,11 @@ void stub_vulkan() {
     NOP(vkBeginCommandBuffer);
     NOP(vkEndCommandBuffer);
     NOP(vkQueueSubmit);
+    // (What the card says is left of its memory, asked now and then between frames: plenty.)
+    vkGetPhysicalDeviceMemoryProperties2 = [](VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* out) {
+        out->memoryProperties = {};
+        out->memoryProperties.memoryHeapCount = 1, out->memoryProperties.memoryHeaps[0] = {VkDeviceSize{8} << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    };
     NOP(vkQueueWaitIdle);
     NOP(vkDeviceWaitIdle);
     NOP(vkWaitForFences);
@@ -1090,7 +1095,8 @@ void stub_images() {
             model::Image& b = model::image_of(to, "a copy");
             model::use(a.each.at(c.srcSubresource.baseArrayLayer), "a copy's source", from_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
             model::use(b.each.at(c.dstSubresource.baseArrayLayer), "a copy's destination", to_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
-            const uint64_t part = model::part_of(a, c.srcSubresource.baseArrayLayer, c.extent.width, c.extent.height);
+            uint64_t part = model::part_of(a, c.srcSubresource.baseArrayLayer, c.extent.width, c.extent.height);
+            if (c.srcOffset.x || c.srcOffset.y) part = model::mix_bytes(part, &c.srcOffset, sizeof c.srcOffset);
             uint64_t& holds = b.holds.at(c.dstSubresource.baseArrayLayer);
             holds = model::whole(b, {c.dstOffset.x, c.dstOffset.y}, {c.extent.width, c.extent.height}) ? part : model::mix(model::mix_bytes(holds, &c, sizeof c), part);
         });
@@ -1960,6 +1966,7 @@ void set_card(int mb) {
 bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     if (rr7::renderer_render_scale() != 2 || !(rr7::renderer_widescreen() > 1.3f))
         return std::fprintf(stderr, "2x and widescreen are refused: %ux, %.3f\n", rr7::renderer_render_scale(), static_cast<double>(rr7::renderer_widescreen())), false;
+    rr7::renderer_set_display_size(kWidth, kHeight);
     // (Depths a float holds exactly, a stencil of their own beside each other, no two rows alike.)
     uint8_t* const depth = rr7::guest_memory() + rr7::kRsxLocal + kDepth;
     for (uint32_t y = 0; y < kHeight; ++y)
@@ -1993,6 +2000,26 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     if (g_made_smaller || rr7::renderer_times().surface_textures != copied)
         return std::fprintf(stderr, "the scene was copied, or made the game's size, on its way to the screen\n"), false;
 
+    // A player's half of a split screen kept and put back, at the size it was drawn too; and as soon as another is drawn.
+    constexpr uint32_t kHalf = 25u << 20;
+    const auto halves = [&] {
+        for (const uint32_t down : {0u, kHeight / 2}) {
+            run_frame(s, acts, bytes);
+            g_made_smaller = 0;
+            const uint64_t had = rr7::renderer_times().surface_textures;
+            const uint32_t from = rr7::kRsxLocal + kColour + down * kPitch, to = rr7::kRsxLocal + kHalf;
+            if (!rr7::renderer_copy_screen(from, kPitch, to, kPitch, 4096, kHeight / 2) || !rr7::renderer_copy_screen(from + 4096, kPitch, to + 4096, kPitch, kPitch - 4096, kHeight / 2)) return false;
+            set(0x0210, {28u << 20});
+            set(0x1a00, {kHalf, 1u | 2u << 4 | 0xa5u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, kWidth << 16 | kHeight / 2, 0});
+            set(0x1840, {1u << 20 | kPitch});
+            draw();
+            rr7::renderer_flush("a label");
+            if (g_made_smaller || rr7::renderer_times().surface_textures != had) return false;
+        }
+        return true;
+    };
+    if (!halves()) return std::fprintf(stderr, "a half of the screen is made the game's size on its way back to the screen\n"), false;
+
     // Another render resolution while the game runs, from the next flip; what the surfaces hold stays.
     rr7::set_present_sink([](const rr7::Frame&) {});
     const auto flip = [&] { rr7::renderer_flush("a flip"), static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight)); };
@@ -2005,6 +2032,7 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     };
     for (const uint32_t scale : {1u, 3u, 1u, 4u, 2u, 3u, 1u, 2u})
         if (!turn(scale, scale)) return false;
+    if (!halves()) return std::fprintf(stderr, "after another render resolution a half of the screen is made the game's size\n"), false;
     // Another width too.
     for (const float wide : {1.0f, 2.0f, 4.0f / 3.0f}) {
         rr7::renderer_set_widescreen(wide);
@@ -2629,11 +2657,12 @@ bool verify_surfaces(rr7::RsxState& state) {
     struct Source {
         uint32_t at = kTextures, side = 0;
         bool cube = false;
+        uint32_t rows = 0;  // (of a surface's texture, where they aren't as many as its side)
     };
     const auto texture = [&](uint32_t unit, const Source& t) {
         const uint32_t format = t.side ? 1u | (t.cube ? 4u : 0u) | 2u << 4 | 0xa5u << 8 | 1u << 16 : 1u | 2u << 4 | 0x86u << 8 | 1u << 16;
         const uint32_t side = t.side ? t.side : 256;
-        set(0x1a00 + 32 * unit, {t.at, format, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, side << 16 | side, 0});
+        set(0x1a00 + 32 * unit, {t.at, format, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, side << 16 | (t.rows ? t.rows : side), 0});
         set(0x1840 + 4 * unit, {1u << 20 | (t.side ? kRow : 0u)});
     };
     bool only_tested = false;       // (a draw with depth doesn't write it)
@@ -2785,6 +2814,133 @@ bool verify_surfaces(rr7::RsxState& state) {
     if ((as_they_are.cubes != 0) == copy_reflections || again.cubes != as_they_are.cubes || copied.cubes)
         return std::fprintf(stderr, "reflection cube sampling did not match the configured copy mode\n"), false;
     if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;
+
+    // A split screen: one half of the picture drawn anew, the other put there as the frame before left it, out of a copy of the
+    // screen in two strips. Made on the GPU, with no batch ended for it and nothing read from guest memory; guest memory is given
+    // it when touched; what is written there then is the texture; and nothing but a half of the screen is copied so.
+    constexpr uint32_t kHalf = kArea + 0xc0800, kRows = kSide / 2, kScreens[2] = {kShown, kShown + 0x10000};
+    const Source kept{kHalf, kSide, false, kRows};
+    const auto half = [&](uint32_t screen, uint32_t down) {
+        const uint32_t to = kHalf, from = rr7::kRsxLocal + screen + down * kRow;
+        const bool left = rr7::renderer_copy_screen(from, kRow, rr7::kRsxLocal + to, kRow, 160, kRows);
+        return rr7::renderer_copy_screen(from + 160, kRow, rr7::kRsxLocal + to + 160, kRow, kRow - 160, kRows) && left;
+    };
+    uint8_t* const there = rr7::guest_memory() + rr7::kRsxLocal + kHalf;
+    clear(kScreens[0], 0xff112233u), draw(kScreens[0], 0, {});
+    if (half(kScreens[0], 0)) return std::fprintf(stderr, "half of a picture that is none of the screen's is copied as the screen's\n"), false;
+    rr7::renderer_set_display_size(kSide, kSide);
+    rr7::renderer_flush("a flip");
+    std::memset(there, 0x5a, kRows * kRow);
+    const uint64_t flushes = rr7::renderer_times().flushes;
+    model::copies = 0;
+    if (!half(kScreens[0], 0)) return std::fprintf(stderr, "half of the screen isn't copied on the GPU\n"), false;
+    draw(kScreens[1], 0, kept), draw(kScreens[1], 1, kept);
+    if (rr7::renderer_times().flushes != flushes) return std::fprintf(stderr, "a half of the screen copied ends the batch\n"), false;
+    rr7::renderer_flush("a flip");
+    if (model::copies != 2) return std::fprintf(stderr, "a half of the screen in two strips takes %llu copies\n", static_cast<unsigned long long>(model::copies)), false;
+    if (std::any_of(there, there + kRows * kRow, [](uint8_t b) { return b != 0x5a; })) return std::fprintf(stderr, "the copy is written to guest memory before anything looks at it\n"), false;
+    // (What the game has behind the copy, on its last page, can be read with the copy left on the GPU.)
+    const auto written_back = [] { return rr7::renderer_times().writebacks_rsx + rr7::renderer_times().writebacks_other; };
+    const uint64_t back = written_back();
+    static_cast<void>(rr7::renderer_fault(rr7::kRsxLocal + kHalf + kRows * kRow + 16));
+    if (written_back() != back) return std::fprintf(stderr, "what lies behind a half of the screen can't be read without it written back\n"), false;
+    // (Looked at, it is there; and the draws go on with the picture as the GPU has it, until something else is written there.)
+    const auto seen_now = [&] {
+        rr7::renderer_flush("a label");
+        model::seen = 1;
+        draw(kScreens[1], 0, kept);
+        rr7::renderer_flush("a label");
+        return model::seen;
+    };
+    const uint64_t whole = seen_now();
+    rr7::renderer_guest_access(rr7::kRsxLocal + kHalf, kRows * kRow);
+    if (written_back() != back + 1) return std::fprintf(stderr, "the copy isn't written back for who looks at it\n"), false;
+    if (std::all_of(there, there + kRow, [](uint8_t b) { return b == 0x5a; })) return std::fprintf(stderr, "the copy isn't in guest memory for who looks at it\n"), false;
+    if (seen_now() != whole) return std::fprintf(stderr, "a half of the screen, looked at in guest memory, is drawn from there\n"), false;
+    if (std::equal(there, there + kRow / 2, there + kRows * kRow - kRow / 2, [](uint8_t, uint8_t b) { return b == 0x5a; })) return std::fprintf(stderr, "the copy's last bytes aren't in guest memory\n"), false;
+    std::memset(there, 0x33, kRows * kRow);
+    if (seen_now() == whole) return std::fprintf(stderr, "a picture loaded over a half of the screen isn't drawn\n"), false;
+    // (Its last page is anyone's to write: what was written there while the copy was on the GPU stays, and is the texture.)
+    if (const uint32_t page = rr7::guest_page_size(); page * 2 <= kRows * kRow) {
+        constexpr uint32_t kOver = 128;
+        uint8_t* const last = there + kRows * kRow - kOver;
+        const auto looked_at = [&](bool over) {
+            clear(kScreens[0], 0xff112233u), draw(kScreens[0], 0, {});
+            if (!half(kScreens[0], 0)) qilin::rt::fatal("a half of the screen isn't copied on the GPU");
+            rr7::renderer_flush("a flip");
+            if (over) std::memset(last, 0x77, kOver);
+            rr7::renderer_guest_access(rr7::kRsxLocal + kHalf, 4);
+            return seen_now();
+        };
+        std::memset(there, 0x33, kRows * kRow);
+        const uint64_t as_copied = looked_at(false);
+        if (std::all_of(last, last + kOver, [](uint8_t b) { return b == 0x33; })) return std::fprintf(stderr, "the copy's last page isn't in guest memory\n"), false;
+        const uint64_t over = looked_at(true);
+        if (!std::all_of(last, last + kOver, [](uint8_t b) { return b == 0x77; })) return std::fprintf(stderr, "what was written on the copy's last page is lost\n"), false;
+        if (over == as_copied) return std::fprintf(stderr, "what was written on the copy's last page isn't drawn\n"), false;
+    }
+    // The glow, small pictures one under another on the screen itself: each sampled from where it is, in the same batch.
+    const auto glow = [&](uint32_t down) {
+        rr7::renderer_flush("a label");
+        model::seen = 1;
+        clear(kScreens[0], 0xff445566u);
+        const uint64_t had = rr7::renderer_times().flushes;
+        draw(kScreens[1], 0, {kScreens[0] + down * kRow, kSide / 2, false, 8});
+        if (rr7::renderer_times().flushes != had) return uint64_t{0};
+        rr7::renderer_flush("a label");
+        return model::seen;
+    };
+    const uint64_t second = glow(8), third = glow(16);
+    if (!second || !third) return std::fprintf(stderr, "a part of the screen sampled on a split screen ends the batch\n"), false;
+    if (second == third) return std::fprintf(stderr, "a part of the screen is sampled from the wrong place\n"), false;
+    // (And where nothing was drawn on it, a texture of the game's under its far side is the game's.)
+    const auto beside = [&](uint8_t texel) {
+        uint8_t* const under = rr7::guest_memory() + rr7::kRsxLocal + kScreens[0] + 32 * kRow;
+        rr7::renderer_flush("a label");
+        rr7::renderer_guest_access(rr7::kRsxLocal + kScreens[0], kBytes);
+        std::memset(rr7::guest_memory() + rr7::kRsxLocal + kScreens[0], 0x21, kBytes);
+        rr7::Clear c;
+        c.color = true, c.color_surface = surface(kScreens[0], kSide), c.color_value = 0xff445566u, c.x1 = kSide, c.y1 = 16;
+        rr7::renderer_clear(c);
+        std::memset(under, texel, 8 * kRow);
+        model::seen = 1;
+        draw(kScreens[1], 0, {kScreens[0] + 32 * kRow, kSide / 2, false, 8});
+        rr7::renderer_flush("a label");
+        return model::seen;
+    };
+    static_cast<void>(beside(0x40));
+    if (beside(0x41) == beside(0x42)) return std::fprintf(stderr, "a texture under the undrawn part of a surface isn't read from guest memory\n"), false;
+    // (Neither all of the screen, nor a few of its rows, nor half of it from elsewhere than its top or its middle.)
+    const uint32_t from = rr7::kRsxLocal + kScreens[1], to = rr7::kRsxLocal + kHalf;
+    if (rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, kSide) || rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, 8) || rr7::renderer_copy_screen(from + 8 * kRow, kRow, to, kRow, kRow, kRows) ||
+        rr7::renderer_copy_screen(from, kRow, from + 16 * kRow, kRow, kRow, kRows))
+        return std::fprintf(stderr, "more than a half of the screen is copied on the GPU\n"), false;
+    // Each frame is the other player's view: no picture is made between two of them. And the split screen left, they are again,
+    // and the copies' images are let go of.
+    rr7::renderer_set_interpolation(true);
+    rr7::set_present_sink([&](const rr7::Frame& frame) { ++shown, between += frame.between; });
+    const auto frames = [&](uint32_t count, bool split) {
+        shown = between = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t screen = kScreens[i % 2];
+            clear(screen, 0xff000000u + i, true), draw(screen, 0, {}, {}, true), draw(screen, 1, {}, {}, true);
+            if (split && !half(kScreens[(i + 1) % 2], i % 2 * kRows)) qilin::rt::fatal("a half of the screen isn't copied on the GPU");
+            if (split) draw(screen, 0, kept);
+            flip(screen);
+        }
+        return between;
+    };
+    if (!frames(12, false)) return std::fprintf(stderr, "no picture is made between two frames of one view\n"), false;
+    if (frames(1, true), frames(12, true)) return std::fprintf(stderr, "pictures are made between two players' views\n"), false;
+    const size_t images = model::images.size();
+    if (!frames(30, false)) return std::fprintf(stderr, "no picture is made between two frames after a split screen\n"), false;
+    rr7::renderer_set_interpolation(false);
+    frames(620, false);
+    if (model::images.size() != images - 1) return std::fprintf(stderr, "a split screen's copy is kept after it: %zu images, %zu before\n", model::images.size(), images), false;
+    if (!half(kScreens[0], 0)) return std::fprintf(stderr, "a second split screen's halves aren't copied on the GPU\n"), false;
+    draw(kScreens[1], 0, kept), flip(kScreens[1]);
+    rr7::set_present_sink({});
+    std::printf("a split screen's halves copied on the GPU, and no picture made between two players' views\n");
     return true;
 }
 

@@ -91,6 +91,13 @@ struct SurfaceEntry {
     // Its image's pixels across to the game's (Renderer::scale; more when made wide: renderer_set_widescreen).
     float xk = 1.0f;
     bool wide = false;
+    // A picture the game keeps of one half of the screen (renderer_copy_screen), as wide as the screen's; and the flip it was last
+    // copied at, by which it is let go of once no split screen is played.
+    bool screen_copy = false;
+    uint64_t copied_at = 0;
+    // And its bytes on its last page, which stays readable and writable (protected_end), as guest memory had them when the copy came
+    // to be newer: written since by anything else, they are that's, and no write-back goes over them.
+    uint64_t tail_hash = 0;
     // A larger or wider depth surface where the GPU can't blit its format (AMD's drivers write none): no `native`, its staging
     // buffer the size of its image instead, and the pixels between the two sizes chosen on the CPU, the nearest as a blit does.
     bool by_buffer = false;
@@ -180,6 +187,10 @@ inline constexpr size_t kMostKnownRuns = 16384, kForgottenPerFlush = 256;
 inline constexpr size_t kBucketsPerFlush = 32, kBucketsWhenFull = 512;
 // Batches after which a texture, a set or a run no draw has had is long unused (and in no batch in flight).
 inline constexpr uint64_t kLongUnused = 300;
+// Flips a screen is taken to be split for since one of its halves was last copied (one is every frame), and those after which the
+// copies' images are let go (renderer_copy_screen).
+inline constexpr uint32_t kSplitFlips = 8;
+inline constexpr uint64_t kScreenCopyUnused = 600;
 // Flushes until a cache is gone through again for what is long unused, where the last look found all there was.
 inline constexpr uint64_t kScanFlushes = 32;
 // Times a cube map's six surfaces are made the layers of one image, at most (group_cube).
@@ -972,6 +983,10 @@ struct Renderer {
     };
     std::array<FrameImage, 12> frames;  // Keep three flips with up to four pictures each.
     InterpolationCadence interpolation;
+    uint64_t flips = 0;
+    uint32_t split_screen = 0;  // the flips for which the screen is still taken to be split (kSplitFlips since a half was copied)
+    bool split_told = false;
+    std::vector<SurfaceEntry*> screen_copies;  // (those with images)
     uint32_t next_frame = 0;
     VkCommandPool flip_pool = VK_NULL_HANDLE;
     VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
@@ -2913,7 +2928,8 @@ uint64_t depth_from_guest(const SurfaceEntry& s) {
 }
 // The staging buffer's pixels drawn since the last write-back (the dirty rectangle) to guest memory, which is then
 // clean; returns the surface's surface_hash, each row hashed as it is written (while it is in the cache).
-uint64_t surface_to_guest(SurfaceEntry& s) {
+// (Nothing from guest address `limit` on is written.)
+uint64_t surface_to_guest(SurfaceEntry& s, uint64_t limit = UINT64_MAX) {
     if (!s.dirty()) return surface_hash(s.desc);
     const uint32_t x0 = s.dirty_x0, x1 = s.dirty_x1, y0 = s.dirty_y0, y1 = s.dirty_y1;
     s.clean();
@@ -2930,7 +2946,9 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
         uint8_t* row = guest_memory() + s.desc.address + size_t{y} * s.desc.pitch;
         if (y >= y0 && y < y1) {
             if (!s.depth) {
-                pixels_to_guest(s.desc.format, staging + (size_t{y} * s.desc.width + x0) * 4, row + size_t{x0} * 4, x1 - x0);
+                const uint64_t at = s.desc.address + uint64_t{y} * s.desc.pitch + uint64_t{x0} * 4;
+                const uint64_t n = at < limit ? std::min<uint64_t>(x1 - x0, (limit - at) / 4) : 0;
+                pixels_to_guest(s.desc.format, staging + (size_t{y} * s.desc.width + x0) * 4, row + size_t{x0} * 4, static_cast<uint32_t>(n));
             } else if (s.by_buffer) {
                 const size_t from = (size_t{y} * rows + rows / 2) * width;
                 resample_row(depth + from, width, words.data(), s.desc.width, x0, x1), resample_row(stencil + from, width, bytes.data(), s.desc.width, x0, x1);
@@ -2946,6 +2964,22 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
 }
 
 void copy_back(const std::vector<SurfaceEntry*>& due);
+// The end of the pages made unreadable for what was drawn up to `end`. A split screen's copy's last page isn't where only a few
+// of its bytes are on it: what the game has behind them, a texture drawn every frame, had the whole copy written back every
+// frame. (Those bytes, the lower right corner's, are given guest memory with the rest, when any other of it is touched, unless
+// something else was written there meanwhile: tail_hash.)
+uint64_t last_page(const SurfaceEntry& s, uint64_t page) { return (s.desc.address + surface_bytes(s.desc)) / page * page; }
+uint64_t protected_end(const SurfaceEntry& s, uint64_t end, uint64_t page) {
+    const uint64_t whole = last_page(s, page);
+    return s.screen_copy && whole > s.page_from ? whole : (end + page - 1) / page * page;
+}
+// And the end of those a write-back writes to.
+uint64_t written_end(const SurfaceEntry& s) { return s.screen_copy ? s.page_to + guest_page_size() : s.page_to; }
+uint64_t tail_now(const SurfaceEntry& s) {
+    const uint64_t from = std::max<uint64_t>(last_page(s, guest_page_size()), s.desc.address), end = s.desc.address + surface_bytes(s.desc);
+    return hash_bytes(guest_memory() + from, static_cast<size_t>(end - from));
+}
+
 // Writes back the pending surfaces on guest pages [from, to), and every pending surface sharing a page with one of those
 // (making a page readable makes it readable for all of them). g_pending_mutex held.
 void write_back_pages(uint64_t from, uint64_t to) {
@@ -2956,7 +2990,7 @@ void write_back_pages(uint64_t from, uint64_t to) {
         for (auto it = g_pending.begin(); it != g_pending.end();) {
             SurfaceEntry* s = *it;
             if (s->page_from < to && from < s->page_to) {
-                from = std::min(from, s->page_from), to = std::max(to, s->page_to);
+                from = std::min(from, s->page_from), to = std::max(to, written_end(*s));
                 due.push_back(s);
                 it = g_pending.erase(it);
                 grew = true;
@@ -3017,7 +3051,15 @@ void copy_back(const std::vector<SurfaceEntry*>& due) {
     }
     // (Pending until its bytes are there: the RSX's thread, which looks without the lock, takes the picture from the image
     // while they are being written.)
-    for (SurfaceEntry* s : due) s->written_hash = surface_to_guest(*s), s->one_colour = false, s->pending.store(false, std::memory_order_release);
+    for (const SurfaceEntry* s : due)
+        if (s->screen_copy) unwatch_bytes(s->page_to, written_end(*s));
+    for (SurfaceEntry* s : due) {
+        const bool written_over = s->screen_copy && tail_now(*s) != s->tail_hash;
+        s->written_hash = surface_to_guest(*s, written_over ? s->page_to : UINT64_MAX), s->one_colour = false;
+        if (written_over) s->written_hash = 0;  // (guest memory holds something else than the image: read from there next)
+        else if (s->screen_copy) s->tail_hash = tail_now(*s);
+        s->pending.store(false, std::memory_order_release);
+    }
     const uint64_t took = since(start);
     g_stats.on_demand += due.size();
     g_stats.on_demand_ns += took;
@@ -3422,7 +3464,7 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
 // A surface's image's pixels across to the game's: the render scale, and wider still where it is the display buffers'
 // size and the picture is wide (renderer_set_widescreen).
 void set_xk(const Renderer& r, SurfaceEntry& e) {
-    e.wide = r.wide > 1.0f && is_display_size(e.desc);
+    e.wide = r.wide > 1.0f && (is_display_size(e.desc) || e.screen_copy);
     e.xk = static_cast<float>(r.scale) * (e.wide ? r.wide : 1.0f);
 }
 
@@ -4204,7 +4246,7 @@ static void flush_now(const char* why) {
             const uint64_t first = s->desc.address + uint64_t{s->dirty_y0} * s->desc.pitch + uint64_t{s->dirty_x0} * 4;
             const uint64_t end = s->desc.address + uint64_t{s->dirty_y1 - 1} * s->desc.pitch + uint64_t{s->dirty_x1} * 4;
             s->page_from = first / page * page;
-            s->page_to = (end + page - 1) / page * page;
+            s->page_to = protected_end(*s, end, page);
             unwatch_bytes(s->page_from, s->page_to);  // (textures there change with the picture written back)
             guest_protect(s->page_from, s->page_to, false);
             g_pending.push_back(s);
@@ -4212,7 +4254,7 @@ static void flush_now(const char* why) {
             // (Drawn again while waiting: its rectangle may have grown past the pages made unreadable.)
             const uint64_t first = s->desc.address + uint64_t{s->dirty_y0} * s->desc.pitch + uint64_t{s->dirty_x0} * 4;
             const uint64_t end = s->desc.address + uint64_t{s->dirty_y1 - 1} * s->desc.pitch + uint64_t{s->dirty_x1} * 4;
-            const uint64_t from = first / page * page, to = (end + page - 1) / page * page;
+            const uint64_t from = first / page * page, to = protected_end(*s, end, page);
             if (from < s->page_from || to > s->page_to) {
                 s->page_from = std::min(s->page_from, from), s->page_to = std::max(s->page_to, to);
                 unwatch_bytes(s->page_from, s->page_to);
@@ -4368,6 +4410,95 @@ void renderer_screen_copied(uint32_t from, uint32_t from_pitch, uint32_t to, uin
                 if (const auto strip = strip_of_screen(from, from_pitch, bytes, rows, s.desc.address, s.desc.pitch, s.desc.width * 4, s.desc.height))
                     return g_screen_copies.copied(guest_memory(), picture, *strip, s.wide ? g_renderer->wide : 1.0f);
         g_screen_copies.forget(picture);
+    });
+}
+
+// On the split screen the game draws one player's half anew each frame and puts the other's there as the frame before left it,
+// out of a copy it has the RSX make of the screen. Made in guest memory it has the game's own size, and the GPU is waited for:
+// above 1x each half was sharp and soft in turn, 30 times a second. So the copy is a surface like any other, its image as large
+// as the screen's and copied there by the GPU, guest memory given it when something touches it; the draw samples it as it samples
+// any surface. Only this: every other copy is made in guest memory as ever.
+static bool copy_screen_now(const ScreenCopies::Picture& strip_to, uint32_t from, uint32_t from_pitch) {
+    if (!g_renderer || !strip_to.rows || !strip_to.bytes) return false;
+    Renderer& r = *g_renderer;
+    SurfaceEntry* screen = nullptr;
+    ScreenCopies::Strip strip;
+    for (auto& [key, s] : r.surfaces)
+        if (s.desc.format == 8 && is_display_size(s.desc))
+            if (const auto of = strip_of_screen(from, from_pitch, strip_to.bytes, strip_to.rows, s.desc.address, s.desc.pitch, s.desc.width * 4, s.desc.height)) {
+                screen = &s, strip = *of;
+                break;
+            }
+    if (!screen || !strip_of_half(strip, strip_to.rows, screen->desc.address, screen->desc.pitch, screen->desc.height)) return false;
+    if (!std::exchange(r.split_screen, kSplitFlips) && !r.split_told) {
+        r.split_told = true;
+        qilin::rt::log("renderer: a split screen, one half drawn a frame: no pictures between the game's, and FSR 3 stands back, until it is left");
+    }
+    // (Its picture on the GPU, and newer than guest memory: else guest memory's is copied.)
+    if (!lazy_writeback() || r.replaying || !screen->image.image || screen->cube || !(screen->touched || screen->pending.load(std::memory_order_acquire))) return false;
+    if (strip.across % 4 || strip_to.bytes % 4 || strip_to.pitch < strip.width || strip_to.address < strip.across) return false;
+    const Surface kept{strip_to.address - strip.across, strip_to.pitch, 8, strip.width / 4, strip_to.rows};
+    if (!rsx_has(kept.address, surface_bytes(kept)) || overlaps(kept.address, surface_bytes(kept), screen->desc.address, surface_bytes(screen->desc))) return false;
+    SurfaceEntry& known = entry_for(r, colour_key(kept));
+    if (known.image.image && !known.screen_copy) return false;  // (a surface the game draws to: its image may be of another width)
+    if (!std::exchange(known.screen_copy, true)) r.screen_copies.push_back(&known);
+    known.copied_at = r.flips;
+    SurfaceEntry& e = colour_entry(r, kept);
+    if (e.xk != screen->xk) return false;
+    if (touched_overlap(r, kept.address, surface_bytes(kept), &e)) flush_now("a surface overlapping one drawn");
+    begin_batch(r);
+    end_rendering(r);
+    Barriers around(r.cmd);
+    if (!e.touched) {
+        surface_from_guest(r.cmd, e, false, around);
+        if (!e.pending.load(std::memory_order_acquire)) e.tail_hash = tail_now(e);
+        mark_surface_touched(r, e);
+        around.give();
+    }
+    if (screen->layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) move_surface(r, around, *screen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    move_surface(r, around, e, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), around.give();
+    const uint32_t x0 = strip.across / 4, x1 = x0 + strip_to.bytes / 4, y0 = (strip.row - screen->desc.address) / screen->desc.pitch;
+    VkImageCopy copy{};
+    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, screen->layer, 1}, copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, e.layer, 1};
+    copy.srcOffset = {static_cast<int32_t>(screen->hx(x0)), static_cast<int32_t>(y0 * r.scale), 0}, copy.dstOffset = {static_cast<int32_t>(e.hx(x0)), 0, 0};
+    copy.extent = {e.hx(x1) - e.hx(x0), strip_to.rows * r.scale, 1};
+    vkCmdCopyImage(r.cmd, screen->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    e.written = true, ++e.version, e.add_drawn(x0, 0, x1, strip_to.rows);
+    ++r.textures_written;  // (a texture found again without a look may have been of these bytes)
+    g_screen_copies.forget(strip_to);
+    return true;
+}
+
+bool renderer_copy_screen(uint32_t from, uint32_t from_pitch, uint32_t to, uint32_t to_pitch, uint32_t bytes, uint32_t rows) {
+    bool done = false;
+    on_card([&] {
+        try {
+            done = copy_screen_now({to, to_pitch, bytes, rows}, from, from_pitch);
+        } catch (const LeftOut&) {  // (no memory for it at this render resolution: lowered at the next flip)
+        }
+    });
+    return done;
+}
+
+// The split screen left for a while: the memory of its copies given back. What they hold goes to guest memory first.
+static void let_go_of_screen_copies(Renderer& r) {
+    if (r.screen_copies.empty()) return;
+    const auto unused = [&](const SurfaceEntry* e) { return r.flips - e->copied_at > kScreenCopyUnused; };
+    if (std::ranges::none_of(r.screen_copies, unused)) return;
+    flush_now("a split screen's copies let go of");
+    for (Renderer::Batch& b : r.batches) finish_batch(r, b);
+    const std::lock_guard lock(g_pending_mutex);
+    for (SurfaceEntry* e : r.screen_copies)
+        if (unused(e) && e->pending) write_back_pages(e->page_from, e->page_to);
+    {
+        const std::lock_guard queue_lock(*r.queue);
+        host::check(vkQueueWaitIdle(r.gpu->queue), "vkQueueWaitIdle");
+    }
+    std::erase_if(r.screen_copies, [&](SurfaceEntry* e) {
+        if (!unused(e)) return false;
+        drop_images(r, *e);
+        e->screen_copy = false;
+        return true;
     });
 }
 
@@ -4804,8 +4935,38 @@ SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) 
     if (found == r.surfaces.end() || !found->second.image.image || (t.rect >> 16) > found->second.desc.width || (t.rect & 0xffff) > found->second.desc.height)
         return nullptr;
     SurfaceEntry& s = found->second;
-    if (s.touched) return &s;
-    return s.pending.load(std::memory_order_acquire) ? &s : nullptr;
+    if (s.touched || s.pending.load(std::memory_order_acquire)) return &s;
+    // (A half of the screen that something looked at in guest memory: the picture still, for as long as its bytes are there.)
+    return s.screen_copy && s.resident && !s.one_colour && surface_hash(s.desc) == s.written_hash ? &s : nullptr;
+}
+
+// Likewise the surface whose pixels from (x, y) on the texture is, where it begins at none: a split screen's glow, which the game
+// lays down in small pictures one under another on the screen itself. (Each ended the batch and had the whole screen written back,
+// twice a frame.)
+// (Only within what was drawn on it since guest memory last had it, as a write-back writes only that: the rest of a surface
+// declared larger than its picture can be a texture of the game's, newer in guest memory. And only where no other surface still
+// to be written back is over the same bytes.)
+SurfaceEntry* held_around(Renderer& r, const TextureUnit& t, uint32_t& x, uint32_t& y) {
+    const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
+    if (!pitch || !width || !height) return nullptr;
+    const uint64_t bytes = uint64_t{pitch} * (height - 1) + uint64_t{width} * 4;
+    SurfaceEntry* found = nullptr;
+    for (auto& [key, s] : r.surfaces) {
+        const Surface& d = s.desc;
+        if (!s.image.image || !(s.touched || s.pending.load(std::memory_order_acquire)) || !overlaps(t.address, bytes, d.address, surface_bytes(d))) continue;
+        if (found || d.format != 8 || s.depth || d.pitch != pitch || t.address <= d.address || (t.address - d.address) % 4) return nullptr;
+        x = (t.address - d.address) % pitch / 4, y = (t.address - d.address) / pitch;
+        if (uint64_t{x} + width > d.width || uint64_t{y} + height > d.height) return nullptr;
+        found = &s;
+    }
+    if (!found) return nullptr;
+    const auto within = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) { return x0 <= x && y0 <= y && x + width <= x1 && y + height <= y1; };
+    if (within(found->drawn_x0, found->drawn_y0, found->drawn_x1, found->drawn_y1)) return found;
+    const std::lock_guard lock(g_pending_mutex);  // (a write-back on another thread cleans the dirty rectangle)
+    return found->pending && within(std::min(found->dirty_x0, found->drawn_x0), std::min(found->dirty_y0, found->drawn_y0), std::max(found->dirty_x1, found->drawn_x1),
+                                    std::max(found->dirty_y1, found->drawn_y1))
+               ? found
+               : nullptr;
 }
 
 // ---- AMD FSR 3 (renderer_set_fsr3; fsr3/; docs/runtime.md, "FSR 3")
@@ -4887,7 +5048,8 @@ void fsr3_turn(Renderer& r) {
         if (f.off_flips == kFsr3OffFlips) fsr3_release(r, true);
         else if (f.fg_off_flips == kFsr3OffFlips && (f.hudless.image || f.fg_ready == 1 || f.fg_no_memory)) fsr3_release(r, false);
     }
-    if (f.ratio <= 0.0f || !f.known || r.replaying || !fsr3_ready(r)) {
+    // (On a split screen each frame is the other player's view: what FSR 3 keeps of the last ones is of something else, every time.)
+    if (f.ratio <= 0.0f || !f.known || r.replaying || r.split_screen || !fsr3_ready(r)) {
         f.reset = true;
         return;
     }
@@ -5666,6 +5828,7 @@ static void draw_now(const Draw& d) {
         bool film = false;  // a film's plane, decoded unhashed: hashed as it is decoded, on a worker (Job::hash)
         bool unhashed = false;  // likewise a new texture, watched from here on
         bool large = false;     // of a surface: as large as it was drawn, not the game's size
+        uint32_t from_x = 0, from_y = 0;  // of a surface, one: where in it the texture begins (held_around), in the game's pixels
         // The next two are the last draw's to need them otherwise (0.8 KB each, cleared for every texture of every draw before).
         TextureLayout texels;  // when decoded: its layout (decoded into the arena below); copied from surfaces: its sides and faces
         TextureLayout part;    // with from_shadow
@@ -5753,6 +5916,8 @@ static void draw_now(const Draw& d) {
             uint32_t held = 0;
             while (held < faces && (surfaces[held] = held_surface(r, t, static_cast<uint32_t>(t.address + held * face_bytes)))) ++held;
             if (held != faces) surfaces = {}, held = 0;  // (all or none: a face guest memory holds is read with the rest from there)
+            uint32_t from_x = 0, from_y = 0;
+            if (!held && faces == 1 && r.split_screen && (surfaces[0] = held_around(r, t, from_x, from_y))) held = 1;
             if (touched_overlap(r, t.address, bytes, std::span<SurfaceEntry* const>(surfaces.data(), held))) {
                 overlap = true;
                 log_conflict(r, "texture", t.address, t.format, t.rect >> 16, t.rect & 0xffff, t.control3 & 0xfffff);
@@ -5762,7 +5927,7 @@ static void draw_now(const Draw& d) {
             up.changed = up.packs = up.from_shadow = up.film = up.unhashed = false, up.first_row = 0;
             up.unit = u;
             up.key = texture_key;
-            up.faces = held, up.surfaces = surfaces, up.copy = false;
+            up.faces = held, up.surfaces = surfaces, up.copy = false, up.from_x = from_x, up.from_y = from_y;
             up.cached = &cached;
             // Its bytes are hashed once a batch, if they aren't watched, and again if the batch uses them after the game was told
             // that it may write over what was read: a label, a wait and a flip end the batch, but get doesn't
@@ -5786,8 +5951,8 @@ static void draw_now(const Draw& d) {
                 // the glow would flicker.)
                 const bool larger = r.scale > 1 || surfaces[0]->wide;
                 up.large = larger && held == 1 && d.color.width * 2 > (t.rect >> 16);
-                if (up.large) up.texels.width = surfaces[0]->hx(up.texels.width), up.texels.height *= r.scale;
-                const bool as_they_are = !r.copy_sampled_surfaces && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
+                if (up.large) up.texels.width = surfaces[0]->hx(from_x + up.texels.width) - surfaces[0]->hx(from_x), up.texels.height *= r.scale;
+                const bool as_they_are = !r.copy_sampled_surfaces && !from_x && !from_y && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
                     return s != &target && s != target.real && s->image.width == up.texels.width && s->image.height == up.texels.height;
                 });
                 if (as_they_are && !larger && held == 6 && !r.copy_reflection_cubes && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
@@ -6279,7 +6444,8 @@ static void draw_now(const Draw& d) {
                         VkImageBlit blit{};
                         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, from.layer, 1};
                         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
-                        blit.srcOffsets[1] = {static_cast<int32_t>(from.hx(up.texels.width)), static_cast<int32_t>(up.texels.height * r.scale), 1};
+                        blit.srcOffsets[0] = {static_cast<int32_t>(from.hx(up.from_x)), static_cast<int32_t>(up.from_y * r.scale), 0};
+                        blit.srcOffsets[1] = {static_cast<int32_t>(from.hx(up.from_x + up.texels.width)), static_cast<int32_t>((up.from_y + up.texels.height) * r.scale), 1};
                         blit.dstOffsets[1] = {static_cast<int32_t>(up.texels.width), static_cast<int32_t>(up.texels.height), 1};
                         vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                                        VK_FILTER_LINEAR);
@@ -6287,6 +6453,7 @@ static void draw_now(const Draw& d) {
                         VkImageCopy copy{};
                         copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, from.layer, 1};
                         copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
+                        copy.srcOffset = {static_cast<int32_t>(from.hx(up.from_x)), static_cast<int32_t>(up.from_y * r.scale), 0};
                         copy.extent = {up.texels.width, up.texels.height, 1};
                         vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                     }
@@ -6864,7 +7031,10 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         ~Next() {
             if (g_let_go.load() != let_go) return;  // (the game was held at this flip, and the Renderer let go of meanwhile)
             g_record_now ^= 1, g_records[g_record_now].reset();
+            ++r.flips;
+            if (r.split_screen) --r.split_screen;
             try {
+                let_go_of_screen_copies(r);
                 take_size(r);
                 fsr3_turn(r);
             } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
@@ -6901,7 +7071,8 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const float lead = InterpolationCadence::lead(cadence_hz);
     std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
     size_t extra_count = 0;
-    const bool matched = samples.count != 0 && match_replay_draws(r);
+    // (On a split screen this frame drew one player's view and the last one the other's: nothing lies between the two.)
+    const bool matched = samples.count != 0 && !r.split_screen && match_replay_draws(r);
     if (samples.count != 0 || !(cadence_hz > 60.5)) r.replay_matched = matched;
     for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];

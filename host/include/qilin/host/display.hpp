@@ -148,6 +148,8 @@ public:
     bool pads_used_within(uint64_t ms) const;
     // Those that may move about a menu: a wheel, which rests where it was left, isn't one.
     std::vector<SDL_Gamepad*> menu_pads() const;
+    // All that are open, for a page that tests them, as of the last poll; the player's own pedals too, where no wheel has them.
+    std::vector<PadShown> pads_shown() const;
     // What is plugged in and can't be played with, a sentence each: not opened yet, or its buttons aren't known. Asked for at
     // each picture that shows it: those not opened are tried again meanwhile.
     std::vector<std::string> unusable_pads() const;

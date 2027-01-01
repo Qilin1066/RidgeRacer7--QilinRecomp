@@ -1840,6 +1840,20 @@ std::vector<SDL_Gamepad*> Display::menu_pads() const {
         if (!p.wheel) out.push_back(p.pad);
     return out;
 }
+std::vector<PadShown> Display::pads_shown() const {
+    std::vector<PadShown> out;
+    for (const Impl::Pad& p : impl_->pads) {
+        if (p.wheel) {
+            out.push_back(shown_wheel(p.id, p.now.left_x, p.now.gas, p.now.brake));
+            continue;
+        }
+        const auto axis = [&](SDL_GamepadAxis a) { return std::clamp(static_cast<float>(SDL_GetGamepadAxis(p.pad, a)) / 32767.0f, -1.0f, 1.0f); };
+        out.push_back(shown_controller(p.id, {axis(SDL_GAMEPAD_AXIS_LEFTX), axis(SDL_GAMEPAD_AXIS_RIGHTX)}, {axis(SDL_GAMEPAD_AXIS_LEFTY), axis(SDL_GAMEPAD_AXIS_RIGHTY)},
+                                       {axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)}, impl_->deadzone));
+    }
+    if (float gas = 0, brake = 0; !has_wheel() && impl_->set_pedals(gas, brake)) out.push_back(shown_pedals(impl_->lone_gas, impl_->lone_brake));
+    return out;
+}
 std::vector<std::string> Display::unusable_pads() const {
     std::vector<std::string> out;
     impl_->retries.looked_at(SDL_GetTicks());  // (the list is on the screen: tried again while it is)

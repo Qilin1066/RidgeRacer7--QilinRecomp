@@ -59,6 +59,14 @@ int main() {
         check(wrong == 0, "two controllers stay two, and each its player's");
     }
     {
+        const PadShown pad = shown_controller(3, {0.3f, 0}, {0, -1}, {0, 1}, 25);
+        check(pad.sticks == 2 && pad.x[0] == 0.3f && pad.y[1] == -1 && pad.bars[1] == 1 && pad.ring == 0.25f, "a controller as it is, a stick resting outside its dead zone to be seen");
+        const PadShown wheel = shown_wheel(4, 0.3f, 1, 0.5f);
+        check(wheel.wheel && wheel.sticks == 1 && wheel.x[0] == 0.3f && wheel.bars[0] == 0.5f && wheel.bars[1] == 1 && wheel.ring == 0, "a wheel's turn and pedals, with no dead zone to lie outside of");
+        const PadShown own = shown_pedals(1, 0);
+        check(own.id == 0 && own.sticks == 0 && own.bars[1] == 1 && own.ring == 0, "pedals alone");
+    }
+    {
         BatteryWatch b;
         check(!b.low(true, 40) && !b.low(true, -1) && b.low(true, 10) && !b.low(true, 5), "the battery is spoken of once, at a tenth");
         check(!b.low(true, 15) && !b.low(true, 10), "not again as it wavers");

@@ -50,6 +50,23 @@ private:
     uint64_t looked_until_ = 0;
 };
 
+// One controller as a page that tests them draws it. Sticks and triggers as they are, with the dead zone round each stick,
+// so that a worn one is seen. Of a wheel what the game is given instead: its turn as part of full lock, and its pedals,
+// wherever they are plugged in. It has no dead zone, and left turned it isn't worn.
+struct PadShown {
+    uint32_t id = 0;       // SDL's; 0: pedals the player set, with no wheel beside them
+    bool wheel = false;
+    unsigned sticks = 2;   // how many of x and y are to be drawn: a wheel's is its turn
+    float x[2]{}, y[2]{};  // -1 to 1, y down
+    float bars[2]{};       // 0 to 1: the left and the right trigger; the brake and the gas
+    float ring = 0;        // the dead zone, 0 to 1; 0: none
+};
+inline PadShown shown_controller(uint32_t id, const float (&x)[2], const float (&y)[2], const float (&triggers)[2], unsigned deadzone) {
+    return {id, false, 2, {x[0], x[1]}, {y[0], y[1]}, {triggers[0], triggers[1]}, static_cast<float>(deadzone) / 100.0f};
+}
+inline PadShown shown_wheel(uint32_t id, float turn, float gas, float brake) { return {id, true, 1, {turn, 0}, {}, {brake, gas}, 0}; }
+inline PadShown shown_pedals(float gas, float brake) { return {0, true, 0, {}, {}, {brake, gas}, 0}; }
+
 // Whether a controller's battery is to be spoken of now: once when it is down to a tenth, and again only after it has been
 // charged.
 class BatteryWatch {

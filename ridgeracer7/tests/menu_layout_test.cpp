@@ -40,6 +40,10 @@ const std::string& Display::device_name() const { return impl_->name; }
 uint32_t Display::buttons_for_menu() const { return 0; }
 const std::vector<std::string>& Display::refused_pads() { return impl_->refused; }
 bool Display::has_wheel() const { return true; }
+void Display::set_second_player(SecondPlayer) {}
+bool Display::second_player_there() const { return true; }
+int Display::player_of(uint32_t) const { return 2; }
+void Display::reset_player_order() {}
 std::string Display::test_wheel_force(uint32_t, bool) { return {}; }
 void Display::stop_wheel_force_test() {}
 bool Display::focused() const { return true; }

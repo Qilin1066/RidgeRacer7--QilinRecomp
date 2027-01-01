@@ -1324,14 +1324,22 @@ int cmd_lift(const Args& a) {
             if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
         }
     }
+    // What the game is in (a race of Arcade's, one for two players, the menus...) is the word its save begins with, after the
+    // save's mark: the function that reads the save (00281768) loads the word's address at 0x60 and 0xC8. From it the runtime
+    // knows when a second controller is player two's (ridgeracer7/src/two_players.hpp).
+    uint32_t mode_at = 0;
+    for (const auto& [start, f] : cfg->functions())
+        if (f.words == 2166 && f.end - f.start == f.words * 4 && shape_of(f) == 0x3008187B9ECDADF1ull)
+            mode_at = loaded_address(elf.entry_toc(), word_at(start + 0x60), word_at(start + 0xC8), [&](uint32_t at) { return elf.read32(at); });
     // What was found goes into the program too, said in the player's log as it starts: a report from a disc whose program is
     // another one than those known then shows which mends it runs without.
     if (const auto entry = std::ranges::find(inputs, elf.entry_code(), &LiftInput::start); entry != inputs.end()) {
         entry->host_before.emplace_back(entry->start,
                                         std::format("    rr7::lifted_places({}, \"heap {}/{}, texture table {}/{}, texture lists {}/{}, frames {}/1, menu cars {}/{}, memory guard {}/1\");\n",
                                                     cars_mended, heap_hooked, heap_functions.size(), table_hooked, table_functions.size(), texture_hooks.size(), texture_functions.size(),
-                                                    frame_hooked, cars_known, car_functions.size(), free_hooked));
-        entry->declarations += "namespace rr7 {\nvoid lifted_places(bool, const char*);\n}\n";
+                                                    frame_hooked, cars_known, car_functions.size(), free_hooked) +
+                                            std::format("    rr7::game_mode_at(0x{:08X}u);\n", mode_at));
+        entry->declarations += "namespace rr7 {\nvoid lifted_places(bool, const char*);\nvoid game_mode_at(uint32_t);\n}\n";
     }
     const Clock::time_point functions_found = Clock::now();
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
@@ -1438,6 +1446,7 @@ int cmd_lift(const Args& a) {
     std::println("the menus' cars: {} of their {} functions found, {} (ridgeracer7/src/car_scene.hpp)", cars_known, car_functions.size(),
                  cars_mended ? "a car let go of set aside until it is destroyed" : "not each of them once: NO car is set aside");
     std::println("the C library's free: {} of 1 found, a block whose mark was written over left as it is (ridgeracer7/src/heap_guard.hpp)", free_hooked);
+    std::println("what the game is in: {} (ridgeracer7/src/two_players.hpp)", mode_at ? std::format("the word at {:08X}", mode_at) : "NOT found");
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

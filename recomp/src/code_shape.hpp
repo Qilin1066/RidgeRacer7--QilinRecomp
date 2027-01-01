@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace qilin {
@@ -33,6 +34,17 @@ inline uint64_t code_shape(std::span<const uint8_t> code) {
         for (int shift = 24; shift >= 0; shift -= 8) hash = (hash ^ ((word >> shift) & 0xFF)) * 0x100000001B3ull;
     }
     return hash;
+}
+
+// The address two loads one after the other come to: `lwz rA, entry(r2)`, then `lwz rB, offset(rA)`, as a function reaches a
+// variable of its file's; 0 where they aren't that, or lead out of the program. `read32`: the program's word at an address, if any.
+template <class Read>
+uint32_t loaded_address(uint32_t toc, uint32_t first, uint32_t second, const Read& read32) {
+    const auto offset = [](uint32_t word) { return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(word & 0xFFFF))); };
+    if (first >> 26 != 32 || ((first >> 16) & 31) != 2 || second >> 26 != 32 || ((second >> 16) & 31) != ((first >> 21) & 31)) return 0;
+    const std::optional<uint32_t> table = read32(toc + offset(first));
+    const std::optional<uint32_t> at = table ? read32(*table + offset(second)) : std::nullopt;
+    return at.value_or(0);
 }
 
 // How often each of a set of functions was found, for a mend that needs them all: whether each was, exactly once. (One found

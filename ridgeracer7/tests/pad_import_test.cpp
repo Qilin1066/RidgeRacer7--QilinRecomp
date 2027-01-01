@@ -125,8 +125,33 @@ int main() {
     check(call(end) == 0 && call(init, {7}) == 0, "seven allowed");
     rr7::PadState second;
     second.digital2 = 0x20;
-    rr7::set_second_pad(second);
+    rr7::set_second_pad(&second);
     check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 2 && memory[info + 520] == 1 && memory[info + 521] == 1, "two controllers");
     check(call(info2, {info}) == 0 && get32(info + 4) == 2 && (get32(info + 12) & 1) && (get32(info + 16) & 1) && !(get32(info + 20) & 1), "and in the new format");
     check(call(data, {1, packet}) == 0 && get32(packet) == 8 && button(3) == 0x20 && call(data, {0, packet}) == 0 && button(3) == 0x40, "each its own buttons");
+    // The second player's controller has settings of its own.
+    check(call(press, {1, 1}) == 0 && call(data, {1, packet}) == 0 && get32(packet) == 20 && call("cellPadClearBuf", {0}) == 0 &&
+          call(data, {0, packet}) == 0 && get32(packet) == 8, "each its own settings");
+    // Unplugged: gone from the list, nothing read; back with nothing it held.
+    rr7::set_second_pad(nullptr);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 1 && memory[info + 520] == 1 && memory[info + 521] == 0, "the second unplugged");
+    check(call(data, {1, packet}) == 0x80121107 && call(data, {0, packet}) == 0, "its port has no device, the first player's goes on");
+    second.digital2 = 0;
+    rr7::set_second_pad(&second);
+    check(call("cellPadGetInfo", {info}) == 0 && memory[info + 521] == 1 && call(data, {1, packet}) == 0 && get32(packet) && button(3) == 0,
+          "connected again, with nothing it held before");
+    // The first player at a steering wheel: the second player's controller is the first port's (the game counts the wheels first).
+    second.digital2 = 0x80;
+    rr7::set_second_pad(&second);
+    rr7::hide_pad(true);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 1 && memory[info + 520] == 1 && memory[info + 521] == 0, "one controller beside the wheel");
+    check(call(data, {0, packet}) == 0 && button(3) == 0x80 && call(data, {1, packet}) == 0x80121107, "and it is the second player's");
+    rr7::set_second_pad(nullptr);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 0 && call(data, {0, packet}) == 0x80121107, "none with theirs unplugged");
+    rr7::hide_pad(false);
+    check(call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 1 && call(data, {0, packet}) == 0 && button(3) == 0x40, "the wheel gone: the first player's");
+    // A game that takes one controller is shown one.
+    rr7::set_second_pad(&second);
+    check(call(end) == 0 && call(init, {1}) == 0 && call("cellPadGetInfo", {info}) == 0 && get32(info + 4) == 1 && memory[info + 521] == 0,
+          "no more controllers than were asked for");
 }

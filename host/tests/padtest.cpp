@@ -194,9 +194,34 @@ int main() {
     SDL_SetJoystickVirtualButton(jo, SDL_GAMEPAD_BUTTON_NORTH, false);
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, false);
     check(reaches(d, 0), "let go of both");
+    // Two players: each controller's buttons are its own player's, all of them together what one player gets.
+    check(!d.second_player_there() && d.player_of(first) == 1 && d.player_of(other) == 1, "every controller is player one's until two are asked for");
+    d.set_second_player(h::SecondPlayer::second_controller);
+    check(d.second_player_there() && d.player_of(first) == 1 && d.player_of(other) == 2, "two players: by the order of their first buttons");
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    SDL_SetJoystickVirtualButton(jo, SDL_GAMEPAD_BUTTON_NORTH, true);
+    SDL_SetJoystickVirtualAxis(jo, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(32767));
+    check(reaches(d, h::kPadA | h::kPadY | h::kPadRight | h::kPadRT), "both press");
+    {
+        const auto one = d.player_pads(1), two = d.player_pads(2);
+        check(one.buttons == (h::kPadA | h::kPadRT) && two.buttons == (h::kPadY | h::kPadRight), "each player's own buttons");
+        check(one.right_trigger > 0.99f && one.left_x == 0 && two.right_trigger == 0 && two.left_x > 0.99f, "and stick and trigger");
+    }
+    SDL_SetJoystickVirtualAxis(jo, SDL_GAMEPAD_AXIS_LEFTX, 0);
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(0));
+    SDL_SetJoystickVirtualButton(jo, SDL_GAMEPAD_BUTTON_NORTH, false);
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    check(reaches(d, 0), "both let go");
     SDL_CloseJoystick(jo);
     SDL_DetachVirtualJoystick(other);
     d.poll();
+    check(!d.second_player_there() && d.player_pads(2).buttons == 0, "player two's unplugged");
+    const SDL_JoystickID back = attach_pad("Other virtual controller");
+    check(reaches(d, 0) && d.second_player_there() && d.player_of(back) == 2 && d.player_of(first) == 1, "connected again: player two's as before");
+    SDL_DetachVirtualJoystick(back);
+    d.poll();
+    d.set_second_player(h::SecondPlayer::none);
 
     // Unplugged with a button held: the button lets go (a held throttle must not stay on), then another plugged in
     // takes over.

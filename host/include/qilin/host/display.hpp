@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "qilin/host/pad.hpp"
+#include "qilin/host/player_places.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -74,6 +75,21 @@ public:
     // sticks and triggers are whichever is pushed furthest). Nothing is held
     // while another window has the keyboard's focus.
     uint32_t buttons() const;
+    // What one player's controllers do, as of the last poll, where the game takes two (player_places.hpp): each as the
+    // functions here give it of all the controllers together. The mouse's button and the keys are player one's or nobody's:
+    // they aren't in it.
+    struct PadsHeld {
+        uint32_t buttons = 0;
+        float left_x = 0, left_y = 0, right_x = 0, right_y = 0;
+        float left_trigger = 0, right_trigger = 0, gas = 0, brake = 0;
+    };
+    PadsHeld player_pads(int player) const;
+    // Who the second player is; whether a controller of theirs is connected; whose the controller `id` (SDL's) is (1, 2, or
+    // 0: neither's while two play); and the players' order forgotten, to be made anew by the next buttons pressed.
+    void set_second_player(SecondPlayer who);
+    bool second_player_there() const;
+    int player_of(uint32_t id) const;
+    void reset_player_order();
     // Physical mouse input also remains available to the settings controls.
     uint32_t buttons_for_menu() const;
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,

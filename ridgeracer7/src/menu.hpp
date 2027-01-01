@@ -170,6 +170,7 @@ private:
     void toggle_mute();
     uint32_t mute_held_ = 0;     // the pads' buttons held at the last look for the player's mute
     void live_input();
+    void second_player_settings();
     bool testing_ = false;       // its part of the page is open: drawn all the time
     bool was_testing_ = false;   // and was when the menu was last drawn: the controller is the test's, and moves nothing here
     bool test_over_ = false;     // B held for a second: ended

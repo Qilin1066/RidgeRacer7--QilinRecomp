@@ -136,6 +136,13 @@ void test_code_shape() {
     CHECK(with(3, 0x4182000C) != shape(usa));  // another branch inside it
     CHECK(with(4, 0xE8820011) != shape(usa));  // ldu
     CHECK(with(5, 0x80030008) != shape(usa));  // another field
+    // Where a function's variable is, from the two loads that reach it (r30 from the table of contents, then r8 at -0x7ff4).
+    const auto read = [](uint32_t at) { return at == 0x4d6e70 ? std::optional(0x4c6990u) : at == 0x4be99c ? std::optional(0x106ad36cu) : std::nullopt; };
+    CHECK(loaded_address(0x4de880, 0x83C285F0, 0x811E800C, read) == 0x106ad36c);
+    CHECK(loaded_address(0x4de884, 0x83C285F0, 0x811E800C, read) == 0);  // nothing there
+    CHECK(loaded_address(0x4de880, 0x83C285F0, 0x811D800C, read) == 0);  // by another register
+    CHECK(loaded_address(0x4de880, 0x83C385F0, 0x811E800C, read) == 0);  // not from the table
+    CHECK(loaded_address(0x4de880, 0x83C285F0, 0x911E800C, read) == 0);  // a store
     // A mend that needs several functions: each found, and once.
     CHECK(each_found_once(std::vector<size_t>{1, 1, 1}));
     CHECK(!each_found_once(std::vector<size_t>{1, 0, 1}));

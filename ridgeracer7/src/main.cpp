@@ -85,6 +85,7 @@
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
+#include "two_players.hpp"
 #include "usb_wheel.hpp"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
@@ -233,18 +234,34 @@ struct StartTimes {
 // The file a start leaves in the data folder until the game's first picture (main, below).
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
 
+// One player's controllers, as the bindings take them.
+rr7::HostInput pads_input(const qilin::host::Display::PadsHeld& held) {
+    rr7::HostInput in;
+    in.buttons = held.buttons;
+    in.left_x = held.left_x, in.left_y = held.left_y, in.right_x = held.right_x, in.right_y = held.right_y;
+    in.left_trigger = held.left_trigger, in.right_trigger = held.right_trigger;
+    in.gas = held.gas, in.brake = held.brake;
+    return in;
+}
+
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
 // buttons a test asks for (RR7_PRESS). `wheel`, if the game reads a steering wheel (usb_wheel.hpp), is given the same as one.
+// `split`: two play (two_players.hpp), and this is player one's: the keyboard, the mouse, the touch controls and their own controller.
 rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed,
-                       const rr7::TouchState& touch, rr7::WheelState* wheel = nullptr) {
+                       const rr7::TouchState& touch, rr7::WheelState* wheel = nullptr, bool split = false) {
     rr7::HostInput in;
-    in.buttons = display.buttons();
+    if (split) {
+        in = pads_input(display.player_pads(1));
+        in.buttons |= display.buttons() & qilin::host::kPadClick;
+    } else {
+        in.buttons = display.buttons();
+        display.left_stick(in.left_x, in.left_y);
+        display.right_stick(in.right_x, in.right_y);
+        display.triggers(in.left_trigger, in.right_trigger);
+        display.pedals(in.gas, in.brake);
+    }
     const auto keyboard = display.keyboard_state();
     in.key_down = [&](int code) { return keyboard.down(code); };
-    display.left_stick(in.left_x, in.left_y);
-    display.right_stick(in.right_x, in.right_y);
-    display.triggers(in.left_trigger, in.right_trigger);
-    display.pedals(in.gas, in.brake);
     in.game_config = rr7::game_controller_config();
     rr7::touch_input(in, touch);
     // (The game reads a steering wheel's pedals as pedals: they press no button then.)
@@ -409,8 +426,8 @@ public:
         const char* const file = rr7::driver_file(std::getenv("RR7_DRIVER"), std::getenv("RR7_SECONDS"));
         return file ? std::unique_ptr<DriverRun>(new DriverRun(qilin::native_path(file), std::move(picture))) : nullptr;
     }
-    // The buttons its commands hold now, added to `pad`.
-    void step(uint64_t flip, rr7::PadState& pad) {
+    // The buttons its commands hold now, added to `pad`; `second` is given those of the second controller.
+    void step(uint64_t flip, rr7::PadState& pad, rr7::PadState& second) {
         if (const auto now = std::chrono::steady_clock::now(); now >= next_look_) {
             next_look_ = now + std::chrono::milliseconds(50);
             if (std::FILE* const f = qilin::open_file(file_, "rb")) {
@@ -420,10 +437,11 @@ public:
                 std::fclose(f);
             }
         }
-        rr7::PadState second;
+        unplugged_ = false;
         for (std::string_view held : driver_.step(flip)) {
             const bool other = held.starts_with("2.");
             if (other) held.remove_prefix(2), two_ = true;
+            if (other && held == kUnplugged) unplugged_ = true;
             rr7::PadState& its = other ? second : pad;
             for (const ButtonName& n : kButtonNames)
                 if (held == n.name) {
@@ -431,10 +449,11 @@ public:
                     if (n.pressure >= 0) its.pressure[n.pressure] = 255;
                 }
         }
-        if (two_) rr7::set_second_pad(second);
     }
+    bool second_there() const { return two_ && !unplugged_; }
 
 private:
+    static constexpr std::string_view kUnplugged = "unplugged";  // (as a button: the second controller is gone while it is held)
     DriverRun(std::filesystem::path file, std::function<void(uint64_t)> picture)
         : file_(std::move(file)), driver_({.readable = [](uint32_t at) { return there(at, 4) == 4; },
                                            .read = [](uint32_t at) { return rr7::load32(at); },
@@ -449,6 +468,7 @@ private:
     static std::vector<std::string> names() {
         std::vector<std::string> out;
         for (const ButtonName& n : kButtonNames) out.emplace_back(n.name), out.push_back(std::string("2.") + n.name);  // (2.: the second controller's)
+        out.push_back("2." + std::string(kUnplugged));
         return out;
     }
     // How many of the game's `bytes` from `at` can be read (known on Windows only; elsewhere nothing is).
@@ -483,6 +503,7 @@ private:
     std::filesystem::path file_;
     long read_ = 0;
     bool two_ = false;  // a second controller is there, from its first button on
+    bool unplugged_ = false;
     std::chrono::steady_clock::time_point next_look_{};
     rr7::TestDriver driver_;
 };
@@ -1532,18 +1553,37 @@ int main(int argc, char** argv) {
                     (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
-            if (driver) driver->step(now, pressed);
+            rr7::PadState pressed_second;
+            if (driver) driver->step(now, pressed, pressed_second);
             rr7::heap_marks_look(now);
             // The menu's input does not reach the game.
-            static rr7::LetGo let_go;  // (the press that closes the menu isn't the game's)
-            if (menu.is_open()) let_go.ask();
+            static rr7::LetGo let_go, let_go_second;  // (the press that closes the menu isn't the game's)
+            if (menu.is_open()) let_go.ask(), let_go_second.ask();
+            // A second player's controller is there for the game as soon as it is connected, but is player one's too until the
+            // game is in Multi Battle or Pair Time Attack (two_players.hpp).
+            display.set_second_player(settings.second_player);
+            const bool second_pad = !quiet && display.second_player_there();
+            const bool second_there = second_pad || (driver && driver->second_there());
+            const bool split = second_there && rr7::two_players_now().value_or(true);
+            static bool was_split = false;
+            if (split != was_split) {
+                was_split = split;
+                let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
+                qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
+            }
+            const rr7::PlayersPads asked_for = rr7::players_pads(pressed, pressed_second, split);
+            pressed = asked_for.first, pressed_second = asked_for.second;
             // A steering wheel that can be given forces is the game's own to read and to push; while the menu is open, or
             // the game doesn't run, nothing pushes it.
             const bool forces = display.use_wheel_forces(settings.wheel_force && !quiet);
             rr7::set_wheel(forces);
             const bool as_wheel = rr7::wheel_read();
             rr7::WheelState wheel = rr7::compose_wheel(pressed, {});
-            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state(), as_wheel ? &wheel : nullptr), SDL_GetTicks());
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state(), as_wheel ? &wheel : nullptr, split), SDL_GetTicks());
+            rr7::PadState second = pressed_second;
+            if (second_pad && split && !menu.is_open())
+                second = let_go_second.look(rr7::players_pads(rr7::compose(controls, pads_input(display.player_pads(2))), pressed_second, false).first, SDL_GetTicks());
+            rr7::set_second_pad(second_there ? &second : nullptr);
             if (as_wheel) {
                 wheel.digital1 = current.digital1, wheel.digital2 = current.digital2;  // (let_go's and RR7_PRESS's)
                 rr7::set_wheel_state(wheel);

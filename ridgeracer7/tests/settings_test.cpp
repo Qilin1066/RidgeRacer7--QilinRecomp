@@ -130,6 +130,7 @@ int main() {
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
     changed.stick_deadzone = 10;
+    changed.second_player = host::SecondPlayer::first_controller;
     changed.wheel_force = false, changed.wheel_force_strength = 35, changed.wheel_force_reverse = true;
     changed.touch = TouchMode::always, changed.touch_size = 120, changed.touch_opacity = 45, changed.touch_left_handed = true;
     changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
@@ -164,6 +165,24 @@ int main() {
     check(back.hud == "stretched" && back.hud_placement == "custom" && back.hud_inset_x == 12 && back.hud_inset_y == 25, "the HUD's place");
     check(back.touch == TouchMode::always && back.touch_size == 120 && back.touch_opacity == 45 && back.touch_left_handed, "the controls on the screen");
     check(back.stick_deadzone == 10, "the sticks' dead zone");
+    check(back.second_player == host::SecondPlayer::first_controller && d.second_player == host::SecondPlayer::second_controller, "the second player, by default the second controller");
+    {
+        Settings t;
+        for (const auto who : {host::SecondPlayer::none, host::SecondPlayer::second_controller, host::SecondPlayer::first_controller}) {
+            changed.second_player = who;
+            check(parse_settings(settings_text(changed), t, error) && t.second_player == who, "each choice of the second player reads back");
+        }
+        changed.second_player = host::SecondPlayer::first_controller;
+        // A file from before there was one, and its other settings; one with a choice this version doesn't know.
+        std::string old = settings_text(changed);
+        const size_t at = old.find("second_player = ");
+        old.erase(at, old.find('\n', at) + 1 - at);
+        check(parse_settings(old, t, error) && t.second_player == host::SecondPlayer::second_controller && t.stick_deadzone == 10, "a file without the setting: the default, the rest kept");
+        std::vector<std::string> errors;
+        t = parse_settings_keeping_going("[controls]\nsecond_player = both\nstick_deadzone = 10\n", errors);
+        check(errors.size() == 1 && t.second_player == host::SecondPlayer::second_controller && t.stick_deadzone == 10, "a choice that isn't one: said, the default, the rest kept");
+        check(!parse_settings("[controls]\nsecond_player = off\nsecond_player = off\n", t, error), "the second player set twice, as every other setting");
+    }
     check(!back.wheel_force && back.wheel_force_strength == 35 && back.wheel_force_reverse, "the steering wheel's forces");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");

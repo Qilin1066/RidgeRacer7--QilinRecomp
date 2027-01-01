@@ -219,6 +219,11 @@ add_executable(ridgeracer7_pad_import_test ridgeracer7/tests/pad_import_test.cpp
 target_include_directories(ridgeracer7_pad_import_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_pad_import_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_pad_import_test COMMAND ridgeracer7_pad_import_test)
+# When a second controller is player two's (two_players_test.cpp).
+add_executable(ridgeracer7_two_players_test ridgeracer7/tests/two_players_test.cpp ridgeracer7/src/two_players.cpp)
+target_include_directories(ridgeracer7_two_players_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_two_players_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_two_players_test COMMAND ridgeracer7_two_players_test)
 add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_test.cpp
     ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/computer.cpp
     runtime/src/memory.cpp runtime/src/report.cpp)
@@ -657,6 +662,11 @@ add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)
 target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
 add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
+# Whose a controller is where two play (player_places.hpp).
+add_executable(qilin_player_places_test host/tests/player_places_test.cpp)
+target_include_directories(qilin_player_places_test PRIVATE host/include)
+target_link_libraries(qilin_player_places_test PRIVATE qilin_warnings)
+add_test(NAME qilin_player_places_test COMMAND qilin_player_places_test)
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths Threads::Threads)  # (F9's PNGs made on a thread, as the file worker does)
@@ -764,6 +774,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/late_frame.cpp
     ridgeracer7/src/car_scene.cpp
     ridgeracer7/src/heap_guard.cpp
+    ridgeracer7/src/two_players.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
     ridgeracer7/src/texture_packs.cpp

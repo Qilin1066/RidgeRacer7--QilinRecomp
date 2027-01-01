@@ -326,8 +326,16 @@ struct Display::Impl {
         uint32_t consumed_buttons = 0, menu_tapped = 0;
         uint32_t tapped = 0;  // pressed in this poll's events, for the game (a press and release within one poll was lost)
         uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
+        PadsHeld now;            // what it does as of the last poll (player_pads)
     };
     std::vector<Pad> pads;  // every controller, as opened
+    PlayerPlaces places;    // and whose it is, where two play
+    // The light a controller has for its player, where two can play; left as it is for one that is nobody's yet.
+    void show_players() {
+        for (const Pad& pad : pads)
+            if (const int player = places.player(pad.id); places.second_there() && player && SDL_GetGamepadPlayerIndex(pad.pad) != player - 1)
+                SDL_SetGamepadPlayerIndex(pad.pad, player - 1);
+    }
     WheelForceTest wheel_force_test;
     WheelForcePlayer wheel_player;
     std::vector<SDL_JoystickID> forceless_wheels;  // wheels that couldn't be given a game's forces: each asked once
@@ -403,6 +411,12 @@ struct Display::Impl {
         entry.gyro = options.gyro && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
         if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
         pads.push_back(entry);
+        {
+            char guid[33]{};
+            SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
+            const char *const serial = SDL_GetGamepadSerial(pad), *const path = SDL_GetGamepadPath(pad);
+            places.connected(id, std::string(guid) + ' ' + (serial && *serial ? serial : name ? name : ""), path ? path : "", entry.wheel);
+        }
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
     void close_pad(SDL_JoystickID id) {
@@ -414,6 +428,7 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                places.disconnected(id);
                 return;
             }
     }
@@ -1272,6 +1287,29 @@ Display::~Display() {
     }
 }
 
+// Two controllers as one.
+static void add_pad(Display::PadsHeld& to, const Display::PadsHeld& more) {
+    const auto stick = [](float& x, float& y, float other_x, float other_y) {
+        if (other_x * other_x + other_y * other_y > x * x + y * y) x = other_x, y = other_y;
+    };
+    to.buttons |= more.buttons;
+    stick(to.left_x, to.left_y, more.left_x, more.left_y);
+    stick(to.right_x, to.right_y, more.right_x, more.right_y);
+    to.left_trigger = std::max(to.left_trigger, more.left_trigger), to.right_trigger = std::max(to.right_trigger, more.right_trigger);
+    to.gas = std::max(to.gas, more.gas), to.brake = std::max(to.brake, more.brake);
+}
+
+Display::PadsHeld Display::player_pads(int player) const {
+    PadsHeld out;
+    for (const Impl::Pad& pad : impl_->pads)
+        if (impl_->places.player(pad.id) == player) add_pad(out, pad.now);
+    return out;
+}
+void Display::set_second_player(SecondPlayer who) { impl_->places.set(who); }
+bool Display::second_player_there() const { return impl_->places.second_there(); }
+int Display::player_of(uint32_t id) const { return impl_->places.player(id); }
+void Display::reset_player_order() { impl_->places.reset(); }
+
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
@@ -1408,7 +1446,7 @@ bool Display::poll() {
     d.gyro_ready = false;
     if (!focused()) {  // nothing is held while another window has the focus
         d.buttons = 0;
-        for (Impl::Pad& pad : d.pads) pad.axis_held = 0;
+        for (Impl::Pad& pad : d.pads) pad.axis_held = 0, pad.now = {};
         d.mouse_right = false;
         d.moved = false;
         d.mouse_dx = d.mouse_dy = 0;
@@ -1454,15 +1492,18 @@ bool Display::poll() {
         const auto stick = [&](int sx, int sy, float& out_x, float& out_y, unsigned zone) {
             float fx = std::clamp(sx / 32767.0f, -1.0f, 1.0f), fy = std::clamp(sy / 32767.0f, -1.0f, 1.0f);
             stick_deadzone(fx, fy, zone);
-            if (fx * fx + fy * fy > out_x * out_x + out_y * out_y) out_x = fx, out_y = -fy;
+            out_x = fx, out_y = -fy;
         };
-        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y, d.deadzone);
+        PadsHeld now;
+        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), now.right_x, now.right_y, d.deadzone);
         // (A wheel has no dead zone: the first quarter of its turn did nothing.)
-        stick(x, y, d.left_x, d.left_y, pad.wheel ? 0 : d.deadzone);
-        float& left = pad.wheel ? d.brake : d.left_trigger;
-        float& right = pad.wheel ? d.gas : d.right_trigger;
-        left = std::max(left, std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f));
-        right = std::max(right, std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f));
+        stick(x, y, now.left_x, now.left_y, pad.wheel ? 0 : d.deadzone);
+        (pad.wheel ? now.brake : now.left_trigger) = std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f);
+        (pad.wheel ? now.gas : now.right_trigger) = std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f);
+        now.buttons = held;
+        pad.now = now;
+        // (A press in the menu counts as well, and a wheel's pedal, well down: it is driven without a button.)
+        if (physical_buttons || pad.tapped || axis || std::max(now.gas, now.brake) > 0.75f) d.places.used(pad.id);
         // Use the first controller with a readable, finite sample.
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};
@@ -1472,12 +1513,18 @@ bool Display::poll() {
                 d.gyro_ready = true;
             }
         }
-        b |= held;
         if (!pad.pressed && held) {
             pad.pressed = true;
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
+    d.show_players();
+    // All of them together: whichever stick and trigger is pushed furthest.
+    PadsHeld all;
+    for (const Impl::Pad& pad : d.pads) add_pad(all, pad.now);
+    b |= all.buttons;
+    d.left_x = all.left_x, d.left_y = all.left_y, d.stick_x = all.right_x, d.stick_y = all.right_y;
+    d.left_trigger = all.left_trigger, d.right_trigger = all.right_trigger, d.gas = all.gas, d.brake = all.brake;
     // (The mouse's buttons only while it is over this window: a click on another window isn't the game's.)
     const bool mouse_here = SDL_GetMouseFocus() == d.window;
     const SDL_MouseButtonFlags physical_mouse = mouse_here ? SDL_GetMouseState(nullptr, nullptr) : 0;

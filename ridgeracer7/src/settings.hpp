@@ -24,6 +24,7 @@
 
 #include "machine.hpp"
 #include "qilin/host/picture.hpp"
+#include "qilin/host/player_places.hpp"
 #include "usb_wheel.hpp"
 
 namespace rr7 {
@@ -183,6 +184,7 @@ struct Settings {
     unsigned sound_extra_ms = 0;      // sound kept queued for the device beyond the usual, 0 to kSoundExtraMost
     // [controls]
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
+    qilin::host::SecondPlayer second_player = qilin::host::SecondPlayer::second_controller;  // who plays the split screen's other half
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     bool wheel_force = true;          // a steering wheel is given the game's forces
     unsigned wheel_force_strength = 30;  // of the wheel's own most, 0-100

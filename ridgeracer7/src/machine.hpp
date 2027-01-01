@@ -253,8 +253,8 @@ struct PadState {
     bool operator==(const PadState&) const = default;
 };
 void set_pad_state(const PadState& state);
-// A test run's second controller (RR7_DRIVER): there from the first call on. A player's is the first only.
-void set_second_pad(const PadState& state);
+// The second player's controller, or null while they have none (two_players.hpp).
+void set_second_pad(const PadState* state);
 // SPURS's tasks (spurs.cpp), run as SPU programs on host threads (spu.cpp), with a SPURS kernel of the runtime's in their
 // memory (spu.cpp: what of it the tasks use). A task is started from:
 struct SpuTaskSetup {

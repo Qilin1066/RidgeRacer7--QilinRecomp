@@ -573,7 +573,9 @@ void Menu::draw_arranging() {
 bool Menu::update_touch() {
     if (touch_device_ || s_.touch == TouchMode::always || touch_.show() != TouchControls::Show::None) {
         place_touch();
-        touch_.update(s_.touch, touch_device_, controller_connected(), SDL_GetTicks());
+        // (With player one on the screen, a controller is player two's and leaves them their controls.)
+        const bool theirs = s_.second_player != qilin::host::SecondPlayer::first_controller || display_.has_wheel();
+        touch_.update(s_.touch, touch_device_, theirs && controller_connected(), SDL_GetTicks());
     }
     return touch_.show() != TouchControls::Show::None;
 }
@@ -1355,6 +1357,36 @@ void Menu::live_input() {
     ImGui::TreePop();
 }
 
+// Who the second player is: the sister projects' entry, in its words.
+void Menu::second_player_settings() {
+    using qilin::host::SecondPlayer;
+    static constexpr const char* kSecond[] = {"None: every controller is player one's", "The second controller to press a button",
+                                              "The first controller (player one on the keyboard)"};
+    const auto now = static_cast<size_t>(s_.second_player);
+    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x * 0.6f, ImGui::GetFontSize() * 26.0f));
+    if (ImGui::BeginCombo("Second player", kSecond[now])) {
+        for (size_t i = 0; i < std::size(kSecond); ++i)
+            if (ImGui::Selectable(kSecond[i], i == now)) s_.second_player = static_cast<SecondPlayer>(i);
+        ImGui::EndCombo();
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("For Multi Battle and Pair Time Attack. Everywhere else every controller is player one's.");
+    if (s_.second_player == SecondPlayer::second_controller) {
+        ImGui::TextDisabled("Player one: the first controller to have a button pressed, and the keyboard and mouse.");
+        ImGui::TextDisabled("Player two: the next controller.");
+    } else if (s_.second_player == SecondPlayer::first_controller) {
+        ImGui::TextDisabled("Player one: the keyboard and mouse.");
+        ImGui::TextDisabled("Player two: the first controller to have a button pressed.");
+    }
+    if (s_.second_player != SecondPlayer::none) {
+        ImGui::TextDisabled("A steering wheel and the controls on the screen are always player one's.");
+        if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
+        ImGui::SameLine();
+        ImGui::TextDisabled("Automatic slots stay reserved while unplugged.");
+    }
+    ImGui::PopTextWrapPos();
+}
+
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
@@ -1375,10 +1407,15 @@ void Menu::controls_page() {
         }
         if (same > 1) ImGui::BulletText("%s (%d)", shown.c_str(), place);
         else ImGui::BulletText("%s", shown.c_str());
+        if (const int player = display_.player_of(ids[i]); display_.second_player_there() && player) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(player == 1 ? "(player one)" : "(player two)");
+        }
     }
     // (Every one plays, together: it said only the first did.)
     if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
+    second_player_settings();
     ImGui::PushTextWrapPos(0.0f);
     if (display_.has_wheel()) {
         ImGui::BulletText("A steering wheel: it steers as the left stick, and its pedals accelerate and brake in every configuration of the game's.");

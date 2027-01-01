@@ -510,8 +510,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
-        // (stick_deadzone and pause_on_disconnect too, the settings of [controls] that aren't controls: set twice, the last one was taken unsaid.)
-        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect" || name.starts_with("touch_") || name.starts_with("wheel_"))) {
+        // (stick_deadzone, second_player and pause_on_disconnect too, the settings of [controls] that aren't controls: set twice, the last one was taken unsaid.)
+        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "second_player" || name == "pause_on_disconnect" || name.starts_with("touch_") || name.starts_with("wheel_"))) {
             setting = section + "." + name;
             if (scalar_seen.contains(setting)) return fail("'" + name + "' is set twice");
         }
@@ -732,6 +732,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!number(s.stick_deadzone, 0, 50)) return false;
             return true;
         }
+        if (name == "second_player") {
+            using qilin::host::SecondPlayer;
+            if (v == "off") s.second_player = SecondPlayer::none;
+            else if (v == "second controller") s.second_player = SecondPlayer::second_controller;
+            else if (v == "first controller") s.second_player = SecondPlayer::first_controller;
+            else return fail("second_player is off, second controller or first controller");
+            return true;
+        }
         if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
         if (name == "wheel_force") return boolean(s.wheel_force);
         if (name == "wheel_force_strength") {
@@ -939,6 +947,11 @@ std::string settings_text(const Settings& s) {
         "[controls]\n"
         "# The sticks' dead zone: this much of their travel from the centre, 0 to 50, reads as the centre.\n"
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
+        "# The second player, in Multi Battle and Pair Time Attack: the second controller to have a button pressed\n"
+        "# (second controller: player one has the first one, the keyboard, the mouse and the touch controls), the first\n"
+        "# one (first controller: player one has only the others), or nobody (off: every controller is player one's). A\n"
+        "# steering wheel is always player one's. Everywhere else in the game every controller is player one's.\n"
+        "second_player = " + (s.second_player == qilin::host::SecondPlayer::none ? "off" : s.second_player == qilin::host::SecondPlayer::first_controller ? "first controller" : "second controller") + "\n"
         "# pause_on_disconnect: the settings menu opens, pausing the game, when a controller is unplugged or its battery ends.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
         "# wheel_force: a steering wheel is given the game's own forces, wheel_force_strength percent (0 to 100) of its\n"

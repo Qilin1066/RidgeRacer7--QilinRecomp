@@ -982,6 +982,13 @@ target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)
 set_tests_properties(ridgeracer7_settings_test PROPERTIES TIMEOUT 60)
+# A save of the settings still under way as the program leaves main. (The test's own file first: its static goes last.)
+add_executable(ridgeracer7_settings_exit_test ridgeracer7/tests/settings_exit_test.cpp ridgeracer7/src/settings.cpp
+               host/src/cache_file.cpp host/src/file_worker.cpp host/src/writes_under_way.cpp)
+target_include_directories(ridgeracer7_settings_exit_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_settings_exit_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_settings_exit_test COMMAND ridgeracer7_settings_exit_test)
+set_tests_properties(ridgeracer7_settings_exit_test PROPERTIES TIMEOUT 60)
 # The controls on a phone's screen and the menu under a finger: no window needed.
 add_executable(ridgeracer7_touch_test ridgeracer7/tests/touch_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp
                ridgeracer7/src/kernel_sched.cpp host/src/cache_file.cpp)

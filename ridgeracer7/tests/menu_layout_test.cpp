@@ -450,6 +450,7 @@ int main() {
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
     test.first_press();
     test.deleting();
+    (void)qilin::host::wait_for_files();  // (the settings the Display page saved, as the game's own end waits for them)
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;
 }

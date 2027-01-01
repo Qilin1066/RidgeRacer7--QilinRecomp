@@ -1026,8 +1026,9 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.ini"; }
 
 // Each settings file's bytes as this program last read or wrote them, to tell another program's change.
-static std::mutex g_seen_mutex;
-static std::map<std::filesystem::path, std::string> g_seen;
+// (Neither is ever destroyed: the file worker's thread can be saving as the program's statics are let go of.)
+static std::mutex& g_seen_mutex = *new std::mutex;
+static std::map<std::filesystem::path, std::string>& g_seen = *new std::map<std::filesystem::path, std::string>;
 
 // The file open to read. One that another program holds just now (a sync client, a backup, a virus scanner) is waited
 // for up to half a second on Windows, the one system where that stops an open: a start then ended with "cannot read".

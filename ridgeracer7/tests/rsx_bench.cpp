@@ -2680,12 +2680,45 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes, bool between = false) {
     const uint64_t vk_draws = g_vk_draws;
     const bool digesting = std::exchange(g_digesting, false);
     size_t checked = 0;
+    const auto right = [&](const std::vector<ListGiven>& given, size_t from) {
+        for (size_t n = from; n < given.size(); ++n, ++checked) {
+            const ListGiven& list = given[n];
+            bool same = list.count == list.wanted.size();
+            for (uint32_t i = 0; i < list.count && same; ++i) {
+                uint32_t index = 0;
+                std::memcpy(&index, list.given + size_t{i} * (list.narrow ? 2 : 4), list.narrow ? 2 : 4);  // (a little-endian host's, as Vulkan's)
+                same = index == list.wanted[i];
+                if (!same) std::fprintf(stderr, "index %u of %u is %u, not %u\n", i, list.count, index, list.wanted[i]);
+            }
+            if (!same)
+                return std::fprintf(stderr, "frame %u: indexed draw %zu%s is given %u indices other than the %zu guest memory holds\n", frame, n, &given == &replayed ? " of the pictures in between" : "",
+                                    list.count, list.wanted.size()), false;
+        }
+        return true;
+    };
     for (; frame < 12; ++frame) {
         for (uint32_t d = 0; d < kDraws; d += 2)
             if (const uint32_t kind = d / 2 % 8; kind == 2 || (kind == 1 && frame == 4) || (kind == 3 && frame % 2 == 1)) change(d);
         lists.clear(), acts.draws = 0;
         g_lists = &lists;
         run_frame(s, acts, bytes);
+        if (!right(lists, 0)) return false;
+        if (between) {
+            // (More of the frame, its first lists written over, and batches enough that the places let go are free: what is kept next
+            // would take them, which the pictures in between are still to be drawn from.)
+            for (uint32_t part = 0; part < 2; ++part) {
+                for (uint32_t d = 0; d < kDraws; d += 2)
+                    if (d / 2 % 8 >= 5 && d / 16 % 2 == part) change(d);
+                for (uint32_t i = 0; i < 6; ++i) {
+                    rr7::Clear c;
+                    c.color = true, c.color_surface = {rr7::kRsxLocal + kColour, kPitch, 8, kWidth, kHeight}, c.x1 = c.y1 = 1;
+                    rr7::renderer_clear(c), rr7::renderer_flush("a label");
+                }
+                const size_t before = lists.size();
+                acts.draws = 0, run_frame(s, acts, bytes);
+                if (!right(lists, before)) return false;
+            }
+        }
         g_lists = nullptr;
         if (between) {
             rr7::renderer_set_interpolation(true, 240), rr7::set_present_sink([](const rr7::Frame&) {});
@@ -2695,20 +2728,7 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes, bool between = false) {
             if (!replayed.empty() && replayed.size() != lists.size()) return std::fprintf(stderr, "frame %u: %zu indexed draws in the pictures in between, %zu in the frame\n", frame, replayed.size(), lists.size()), false;
             for (size_t i = 0; i < replayed.size(); ++i) replayed[i].wanted = lists[i].wanted;
             again += replayed.size();
-            lists.insert(lists.end(), replayed.begin(), replayed.end());
-        }
-        for (const ListGiven& list : lists) {
-            bool same = list.count == list.wanted.size();
-            for (uint32_t i = 0; i < list.count && same; ++i) {
-                uint32_t index = 0;
-                std::memcpy(&index, list.given + size_t{i} * (list.narrow ? 2 : 4), list.narrow ? 2 : 4);  // (a little-endian host's, as Vulkan's)
-                same = index == list.wanted[i];
-                if (!same) std::fprintf(stderr, "index %u of %u is %u, not %u\n", i, list.count, index, list.wanted[i]);
-            }
-            if (!same)
-                return std::fprintf(stderr, "frame %u: indexed draw %zu is given %u indices other than the %zu guest memory holds\n", frame, static_cast<size_t>(&list - lists.data()),
-                                    list.count, list.wanted.size()), false;
-            ++checked;
+            if (!right(replayed, 0)) return false;
         }
     }
     g_digesting = digesting, g_vk_draws = vk_draws;
@@ -2722,7 +2742,8 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes, bool between = false) {
     if (keep && std::strcmp(keep, "0") == 0) return from_before == 0;
     // (Of a dozen frames each list the game leaves alone misses two at most: one kept as it was first seen, unhashed, is read
     // again when something beside it on its page is first written, and once more to be kept.)
-    return from_before > checked * 2 / 5 && from_before < checked * 3 / 4;
+    // (With pictures in between a third of them is written over in each frame.)
+    return from_before > checked * (between ? 1 : 2) / (between ? 4 : 5) && from_before < checked * 3 / 4;
 }
 
 bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
@@ -2941,6 +2962,8 @@ bool verify_surfaces(rr7::RsxState& state) {
     };
     double hz = 120;       // the display's
     bool moving = false;   // the vertex constants change every frame
+    bool sampled_before = false;  // the picture samples what it draws on only later
+    uint32_t many = 0;            // draws more, each with constants of its own, and a second one that reads others of them
     const auto run = [&](uint32_t number, bool copy) {
         rr7::renderer_set_copy_surfaces(copy);
         model::seen = 1, model::copies = model::barriers = model::sampled = model::cubes_drawn = 0, shown = between = 0;
@@ -2951,7 +2974,12 @@ bool verify_surfaces(rr7::RsxState& state) {
             const uint32_t screen = kShown + frame % 2 * 0x10000;
             rr7::renderer_set_interpolation(frame >= 2 && frame < 5, hz);
             if (moving) set(0x1efc, {1}), set(0x1f00, {f(static_cast<float>(frame) * 1.25f)});
+            if (sampled_before) draw(screen, 0, a);
             clear(kA, 0xff102030u + frame), clear(kB, 0xff405060u);
+            for (uint32_t i = 0; i < many; ++i) {
+                for (const uint32_t constant : {1u, 20u, 40u, 100u}) set(0x1efc, {constant}), set(0x1f00, {f(static_cast<float>(i) + static_cast<float>(frame * constant) * 0.75f)});
+                draw(kB, 0, {}, {}, false, kSide, i % 4), draw(kB, 0, {}, {}, false, kSide, (i + 1 + i / 4 % 3) % 4);
+            }
             if (frame == 0) clear(kC, 0xff0a0b0cu);
             draw(kC, 0, {kC, kSide});     // the last frame's picture, drawn on from itself
             draw(kA, 0, {});              // the game's texture
@@ -3205,21 +3233,31 @@ bool verify_surfaces(rr7::RsxState& state) {
     };
     rr7::set_present_sink(as_seen);
     hz = 240, moving = true;
-    std::array<Result, 2> pictures;
-    std::array<uint64_t, 2> recorded{};
-    record_each(true), run(4, false);
-    for (uint32_t each = 0; each < 2; ++each) {
-        record_each(each != 0);
-        const uint64_t before = g_vk_draws;
-        pictures[each] = run(5 + each, false), recorded[each] = g_vk_draws - before;
-    }
-    record_each(false);
-    hz = 120, moving = false;
-    std::printf("pictures in between drawn again: %llu draws recorded, %llu with each recorded; digest %016llx, %016llx; %u pictures shown, %u of them between\n", static_cast<unsigned long long>(recorded[0]),
-                static_cast<unsigned long long>(recorded[1]), static_cast<unsigned long long>(pictures[0].seen), static_cast<unsigned long long>(pictures[1].seen), pictures[0].shown, pictures[0].between);
-    if (pictures[0].seen != pictures[1].seen || pictures[0].memory != pictures[1].memory || pictures[0].shown != pictures[1].shown || pictures[0].between != pictures[1].between)
-        return std::fprintf(stderr, "pictures in between drawn by the first one's commands again aren't what they are recorded one by one\n"), false;
-    if (!pictures[0].between || recorded[0] * 4 > recorded[1] * 3) return std::fprintf(stderr, "the pictures in between are recorded one by one\n"), false;
+    uint32_t number = 4;
+    // `again`: they can be done again (else each must be recorded: a texture is written that an earlier draw has sampled).
+    const auto same_pictures = [&](const char* what, bool copy, bool again_too) {
+        std::array<Result, 2> pictures;
+        std::array<uint64_t, 2> recorded{};
+        record_each(true), run(number++, copy);
+        for (uint32_t each = 0; each < 2; ++each) {
+            record_each(each != 0);
+            const uint64_t before = g_vk_draws;
+            pictures[each] = run(number++, copy), recorded[each] = g_vk_draws - before;
+        }
+        record_each(false);
+        std::printf("pictures in between drawn again, %s: %llu draws recorded, %llu with each recorded; digest %016llx, %016llx; %u pictures shown, %u of them between\n", what, static_cast<unsigned long long>(recorded[0]),
+                    static_cast<unsigned long long>(recorded[1]), static_cast<unsigned long long>(pictures[0].seen), static_cast<unsigned long long>(pictures[1].seen), pictures[0].shown, pictures[0].between);
+        if (pictures[0].seen != pictures[1].seen || pictures[0].memory != pictures[1].memory || pictures[0].shown != pictures[1].shown || pictures[0].between != pictures[1].between)
+            return std::fprintf(stderr, "pictures in between drawn by the first one's commands again aren't what they are recorded one by one (%s)\n", what), false;
+        if (!pictures[0].between || (again_too && recorded[0] * 4 > recorded[1] * 3)) return std::fprintf(stderr, "the pictures in between are recorded one by one (%s)\n", what), false;
+        return true;
+    };
+    if (!same_pictures("surfaces sampled as they are", false, true) || !same_pictures("surfaces copied", true, true)) return false;
+    many = 400;  // (their constants: more than one piece of the arena)
+    if (!same_pictures("many constants", false, true)) return false;
+    many = 0, sampled_before = true;
+    if (!same_pictures("a texture written once sampled", true, false)) return false;
+    rr7::renderer_set_copy_surfaces(false);
     rr7::set_present_sink({});
     return true;
 }

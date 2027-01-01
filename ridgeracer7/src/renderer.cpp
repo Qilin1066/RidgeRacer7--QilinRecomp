@@ -5219,11 +5219,12 @@ void replay_frame(Renderer& r, float phase, bool others_follow) {
     }
     if (noted.noting && r.recording && r.flushes == noted.batch && r.images_gone == noted.images_gone) {
         noted.whole = true;
-        for (SurfaceEntry* s : r.relaid) noted.surfaces.push_back({s, s->submitted, s->layout});
+        for (SurfaceEntry* s : r.relaid) noted.surfaces.push_back({s, s->submitted, {}});
         for (SurfaceEntry* s : r.touched)
-            if (!s->relaid) noted.surfaces.push_back({s, s->layout, s->layout});
+            if (!s->relaid) noted.surfaces.push_back({s, s->layout, {}});
     }
     renderer_flush("an interpolated frame");
+    for (Renderer::Replay::Surface& s : noted.surfaces) s.ended = s.entry->layout;  // (the flush may move them once more)
     noted.noting = false;
     r.replaying = false;
 }

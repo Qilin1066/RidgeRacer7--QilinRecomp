@@ -41,6 +41,7 @@ struct Lane {
     static constexpr uint8_t kScalar = 0xff;
     uint32_t id = 0;
     uint8_t c = kScalar;
+    bool loose = false;  // on the console rounded to fp16, and not yet here (FragmentTranslator::instruction)
     auto operator<=>(const Lane&) const = default;
 };
 using Lanes = std::array<Lane, 4>;
@@ -96,6 +97,32 @@ struct Common {
         if (halves_.contains(l.id)) halves_.insert(r);
         if (units_.contains(l.id)) units_.insert(r);
         return r;
+    }
+    // Rounded to fp16, half to even: eleven bits, multiples of 2^-24 below 2^-14, and infinite from 65520 on. (OpQuantizeToF16 is some
+    // 25 instructions a component on some GPUs, and may make 0 of all below 2^-14, which the RSX keeps.)
+    uint32_t to_half(uint32_t v, size_t n) {
+        const uint32_t whole = m.type_int(false), type = n == 1 ? whole : m.type_vector(whole, static_cast<uint32_t>(n));
+        const auto every = [&](uint32_t k) {
+            const uint32_t c = m.constant_uint(k);
+            return n == 1 ? c : n == 2 ? m.constant_composite(type, {c, c}) : n == 3 ? m.constant_composite(type, {c, c, c}) : m.constant_composite(type, {c, c, c, c});
+        };
+        const uint32_t bits = m.op(OpBitcast, type, {v});
+        const uint32_t odd = m.op(OpBitwiseAnd, type, {m.op(OpShiftRightLogical, type, {bits, every(13)}), every(1)});
+        const uint32_t up = m.op(OpIAdd, type, {m.op(OpIAdd, type, {bits, every(0xfff)}), odd});
+        const uint32_t normal = op(OpBitcast, n, {m.op(OpBitwiseAnd, type, {up, every(~0x1fffu)})});
+        const uint32_t small = op(OpFMul, n, {glsl(GlslRoundEven, n, {op(OpFMul, n, {v, numbers(0x1p24f, n)})}), numbers(0x1p-24f, n)});
+        const uint32_t r = bounded(v, op(OpSelect, n, {below(v, 0x1p-14f, n), small, normal}), n);
+        halves_.insert(r);
+        return r;
+    }
+    // `within`, which was made from `v`; but infinite where that is past what fp16 holds (and no number where it is none).
+    uint32_t bounded(uint32_t v, uint32_t within, size_t n) {
+        const uint32_t holds = below(v, 65520.0f, n);
+        return op(OpSelect, n, {holds, within, op(OpFMul, n, {v, numbers(0x1p127f, n)})});
+    }
+    uint32_t below(uint32_t v, float limit, size_t n) {
+        const uint32_t size = glsl(GlslFAbs, n, {v}), most = numbers(limit, n), type = bools(n);
+        return m.op(OpFOrdLessThan, type, {size, most});
     }
     // These components as one value: the vector they are already, one shuffle of it or of two, or put together.
     uint32_t gather(std::span<const Lane> lanes) {
@@ -212,7 +239,10 @@ struct Common {
         if (halves) halves_.insert(r);
         if (units) units_.insert(r);
         for (size_t p = 0; p < 4; ++p)
-            if (mask & (8u >> p)) out[p] = lane(r, n, which[p]);
+            if (mask & (8u >> p)) {
+                out[p] = lane(r, n, which[p]);
+                out[p].loose = kind == Result::among && !halves && std::ranges::all_of(operands, [&](const Operand& o) { return o.lane[p].loose || half(o.lane[p]); });
+            }
         return out;
     }
     // One change (scale, saturation, rounding) to the result's components of `mask` that `needs` it: each distinct one once.
@@ -227,12 +257,19 @@ struct Common {
             if (const auto at = std::ranges::find(wanted, result[p]); (mask & (8u >> p)) && at != wanted.end())
                 result[p] = lane(r, wanted.size(), static_cast<size_t>(at - wanted.begin()));
     }
+    // An operand of an operation fp16's rounding shows in: its components of `mask` rounded, those that are still to be (Lane::loose).
+    void round(Operand& o, unsigned mask) {
+        change(o.lane, mask, [](const Lane& l) { return l.loose; }, [&](uint32_t v, size_t n) { return to_half(v, n); });
+    }
     void saturate(Lanes& result, unsigned mask) {
+        const Lanes before = result;
         change(result, mask, [&](const Lane& l) { return !unit(l); }, [&](uint32_t v, size_t n) {
             const uint32_t r = glsl(GlslFClamp, n, {v, numbers(0.0f, n), numbers(1.0f, n)});
             units_.insert(r);
             return r;
         });
+        for (size_t p = 0; p < 4; ++p)
+            if (mask & (8u >> p)) result[p].loose = before[p].loose || (half(before[p]) && !half(result[p]));  // (0 and 1 are fp16 numbers)
     }
     // 1.0 where the comparison holds, 0.0 elsewhere.
     uint32_t set_if(uint16_t comparison, uint32_t a, uint32_t c, size_t n) {
@@ -268,7 +305,11 @@ struct Common {
             const auto both = [&](auto known) { return std::ranges::all_of(then, known) && std::ranges::all_of(otherwise, known); };
             if (both([&](const Lane& l) { return half(l); })) halves_.insert(r2);
             if (both([&](const Lane& l) { return unit(l); })) units_.insert(r2);
-            for (size_t i = 0; i < at.size(); ++i) now[at[i]] = lane(r2, at.size(), i);
+            const auto is_half = [&](const Lane& l) { return l.loose || half(l); };
+            for (size_t i = 0; i < at.size(); ++i) {
+                now[at[i]] = lane(r2, at.size(), i);
+                now[at[i]].loose = !halves_.contains(r2) && is_half(then[i]) && is_half(otherwise[i]);
+            }
         }
         r.lane = now, r.known = true, r.changed = true;
     }
@@ -1013,7 +1054,9 @@ public:
         }
         // The colour: R0, or H0 when the header says.
         const Lanes colour = from_h0 ? read(h_[0]) : read(r_[0]);
-        alpha_test(scalar(colour[3]));
+        Operand alpha{colour};
+        round(alpha, 1);
+        alpha_test(scalar(alpha.lane[3]));
         m.emit(OpStore, {colour_var_, gather(colour)});
         m.emit(OpReturn, {});
         m.end_function();
@@ -1147,10 +1190,24 @@ private:
             const std::array<Operand, 1> o{source(in, 0, slot)};
             return each(mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], n); });
         };
+        // A source of an operation that makes a small difference a large one: fp16's rounding shows there, and is made there
+        // (FLR and FRC step, a comparison turns, 1/x, 1/sqrt(x) and log2(x) run off at 0, a texture's place may be a step
+        // of a curve). Everywhere else it is left out: one part in 2048 of a colour, of which an 8-bit surface keeps one in 255.
+        const auto rounded = [&](unsigned k, unsigned which) {
+            Operand o = source(in, k, slot);
+            round(o, which);
+            return o;
+        };
         const auto comparison = [&](uint16_t compare) {
-            return two(Result::flag, [&](uint32_t a, uint32_t c, size_t n) { return set_if(compare, a, c, n); });
+            const std::array<Operand, 2> o{rounded(0, mask), rounded(1, mask)};
+            return each(mask, o, Result::flag, [&](const std::array<uint32_t, 3>& v, size_t n) { return set_if(compare, v[0], v[1], n); });
+        };
+        const auto stepped = [&](Result kind, auto f) {
+            const std::array<Operand, 1> o{rounded(0, mask)};
+            return each(mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], n); });
         };
         const auto first = [&](unsigned k) { return value(source(in, k, slot), 1); };  // (a source's first component)
+        const auto first_rounded = [&](unsigned k) { return value(rounded(k, 8), 1); };
         Lanes r{};
         switch (in.op) {
         case kFpMov: {
@@ -1175,12 +1232,12 @@ private:
         case kFpSle: r = comparison(OpFOrdLessThanEqual); break;
         case kFpSeq: r = comparison(OpFOrdEqual); break;
         case kFpSne: r = comparison(OpFUnordNotEqual); break;
-        case kFpFrc: r = alone(Result::any, [&](uint32_t a, size_t n) { return op(OpFSub, n, {a, glsl(GlslFloor, n, {a})}); }); break;
-        case kFpFlr: r = alone(Result::among, [&](uint32_t a, size_t n) { return glsl(GlslFloor, n, {a}); }); break;
-        case kFpRcp: r = same(op(OpFDiv, 1, {one.id, first(0)})); break;
-        case kFpRsq: r = same(glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first(0)})})); break;
+        case kFpFrc: r = stepped(Result::any, [&](uint32_t a, size_t n) { return op(OpFSub, n, {a, glsl(GlslFloor, n, {a})}); }); break;
+        case kFpFlr: r = stepped(Result::among, [&](uint32_t a, size_t n) { return glsl(GlslFloor, n, {a}); }); break;
+        case kFpRcp: r = same(op(OpFDiv, 1, {one.id, first_rounded(0)})); break;
+        case kFpRsq: r = same(glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first_rounded(0)})})); break;
         case kFpEx2: r = same(glsl(GlslExp2, 1, {first(0)})); break;
-        case kFpLg2: r = same(glsl(GlslLog2, 1, {glsl(GlslFAbs, 1, {first(0)})})); break;  // (of |x|, as the vertex unit's)
+        case kFpLg2: r = same(glsl(GlslLog2, 1, {glsl(GlslFAbs, 1, {first_rounded(0)})})); break;  // (of |x|, as the vertex unit's)
         // DIV and DIVSQ divide by their second source's first component (or its square root), as a scalar: the game computes
         // a length with DP3 into one component and then divides a vector by it (DP3R R1.x, R2, R2; DIVSQR R3.xyz, R2, R1).
         case kFpDiv:
@@ -1189,7 +1246,7 @@ private:
             // (By the reciprocal square root, a multiplication: what a GPU makes a square root and a division from, with two
             // reciprocals more, each rounding again.)
             const bool root = in.op == kFpDivsq;
-            const uint32_t divisor = root ? glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first(1)})}) : first(1);
+            const uint32_t divisor = root ? glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first_rounded(1)})}) : first_rounded(1);
             r = each(mask, std::span(&a, 1), Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) {
                 const std::array<Lane, 4> repeated{Lane{divisor}, Lane{divisor}, Lane{divisor}, Lane{divisor}};
                 return op(root ? OpFMul : OpFDiv, n, {v[0], gather(std::span(repeated).first(n))});
@@ -1205,7 +1262,7 @@ private:
                 r = lanes_of(sample_round(sampler, source(in, 0, slot)));
                 break;
             }
-            r = lanes_of(op(OpImageSampleImplicitLod, 4, {sampler, value(source(in, 0, slot), cube ? 3 : 2)}));
+            r = lanes_of(op(OpImageSampleImplicitLod, 4, {sampler, value(rounded(0, cube ? 14 : 12), cube ? 3 : 2)}));
             break;
         }
         default: refuse("an unexpected operation");
@@ -1220,18 +1277,19 @@ private:
             change(r, mask, [&](const Lane& l) { return !unit(l); },
                    [&](uint32_t v, size_t n) { return glsl(GlslFClamp, n, {v, numbers(-2.0f, n), numbers(2.0f - 1.0f / 1024.0f, n)}); });
             change(r, mask, every, [&](uint32_t v, size_t n) {
-                const uint32_t rounded = op(OpFMul, n, {glsl(GlslRound, n, {op(OpFMul, n, {v, numbers(1024.0f, n)})}), numbers(1.0f / 1024, n)});
-                halves_.insert(rounded);  // (at most eleven bits of whole 1024ths: an fp16 number as it is)
-                return rounded;
+                const uint32_t fixed = op(OpFMul, n, {glsl(GlslRound, n, {op(OpFMul, n, {v, numbers(1024.0f, n)})}), numbers(1.0f / 1024, n)});
+                halves_.insert(fixed);  // (at most eleven bits of whole 1024ths: an fp16 number as it is)
+                return fixed;
             });
         }
-        if (in.precision == 1 || in.out_half)
-            change(r, mask, [&](const Lane& l) { return !half(l); }, [&](uint32_t v, size_t n) {
-                const uint32_t rounded = op(OpQuantizeToF16, n, {v});
-                halves_.insert(rounded);
-                if (units_.contains(v)) units_.insert(rounded);
-                return rounded;
-            });
+        // fp16: noted, and rounded where it shows (above, and the alpha test). What can grow past 65504 from small numbers is
+        // infinite from there on, as on the console.
+        if (in.precision == 1 || in.out_half) {
+            const bool grows = in.op == kFpRcp || in.op == kFpRsq || in.op == kFpEx2 || in.op == kFpDiv || in.op == kFpDivsq;
+            if (grows) change(r, mask, [&](const Lane& l) { return !half(l) && !unit(l); }, [&](uint32_t v, size_t n) { return bounded(v, v, n); });
+            for (size_t p = 0; p < 4; ++p)
+                if (mask & (8u >> p)) r[p].loose = !half(r[p]);
+        }
         // (`write` tests the condition codes as they were: its test is made before they are written below.)
         if (!in.no_dest) write(temp(in.out_half, in.out), r, mask, test(in.cond, in.cond_swizzle, mask, cc_));
         if (in.cond_write) write(cc_, r, mask);

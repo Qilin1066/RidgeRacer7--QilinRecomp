@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "gcm.hpp"
+#include "interpolation_cadence.hpp"
 #include "kernel_sched.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -3214,6 +3215,32 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
     rr7::renderer_set_interpolation(false), frames(2);
     rr7::renderer_set_interpolation(true), frames(12);
     if (!between) return std::fprintf(stderr, "turned on again with memory there is no picture between\n"), false;
+    // The window's pictures at each rate of a display, one after another: as many as three flips show, none of them one of the last two
+    // flips', and the more a higher rate had are let go of.
+    {
+        std::array<uint64_t, 16> made{};
+        uint64_t flips = 3;
+        int highest = 0;
+        bool early = false;
+        rr7::set_present_sink([&](const rr7::Frame& frame) {
+            uint64_t& at = made[static_cast<size_t>(frame.gpu_frame)];
+            early = early || (at && flips - at < 3), at = rr7::InterpolationCadence::kept_from(flips, !frame.between_samples), highest = std::max(highest, frame.gpu_frame);
+            if (!frame.between) ++flips;
+        });
+        const auto pictures = [&](double hz, uint32_t count) {
+            rr7::renderer_set_interpolation(hz > 60, hz);
+            for (uint32_t i = 0; i < count; ++i) highest = i < 3 ? 0 : highest, run_frame(s, acts, bytes), static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+            return highest + 1;
+        };
+        for (const auto& [hz, most] : std::initializer_list<std::pair<double, int>>{{144, 8}, {90, 5}, {240, 12}, {60, 3}, {165, 9}, {120, 6}, {240, 12}, {75, 5}, {144, 8}})
+            if (const int kept = pictures(hz, 24); kept != most || early)
+                return std::fprintf(stderr, "at %.0f Hz %d pictures are kept for the window, not %d%s\n", hz, kept, most, early ? ", and one still to be shown is drawn over" : ""), false;
+        static_cast<void>(pictures(240, 24));
+        const size_t high = had();
+        static_cast<void>(pictures(120, 400));
+        if (had() != high - 6) return std::fprintf(stderr, "a lower rate keeps the pictures a higher one had: %zu pieces of memory, %zu before\n", had(), high), false;
+        rr7::set_present_sink([&](const rr7::Frame& frame) { ++(frame.between ? between : shown); });
+    }
     // Off because this computer is late with them, not by the setting: they may be back in a moment, and keep their memory.
     const size_t with = had();
     rr7::renderer_expect_interpolation(120.0), rr7::renderer_set_interpolation(false), frames(400);

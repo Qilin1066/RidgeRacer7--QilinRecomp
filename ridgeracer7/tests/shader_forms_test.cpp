@@ -595,10 +595,14 @@ void test_fragment_results() {
                 break;
             }
             digest_module(t->spirv);
+            // (OpQuantizeToF16 after every fp16 result took nine tenths of such a program's time: rounding is done where it shows.)
+            for (const auto& in : instructions(t->spirv)) as_said &= (in[0] & 0xffff) != 116;
+            if (!as_said) std::fprintf(stderr, "fragment program %u rounds with OpQuantizeToF16\n", n);
             for (uint32_t run = 0; run < 8 && as_said; ++run) {
                 shader_eval::Inputs in = any_inputs(random);
                 in.front = run % 2 == 0 || form < 2;
-                const shader_eval::Vec4 expected = shader_eval::run_fragment(insns, in, from_half, t->cube_textures);
+                float alpha = 0;
+                const shader_eval::Vec4 expected = shader_eval::run_fragment(insns, in, from_half, t->cube_textures, &alpha);
                 // The alpha test: off by its constants, on, and off by the pipeline's specialisation, whatever the constants say.
                 const uint32_t passes = run < 2 ? 7 : random.below(8);
                 const bool as_stored = random.one_in(2);
@@ -606,7 +610,7 @@ void test_fragment_results() {
                 in.push = {};
                 in.push[8] = reference, in.push[9] = as_stored ? 255.0f : 0.0f;
                 for (uint32_t k = 0; k < 3; ++k) in.push[12 + k] = (passes >> k) & 1 ? 1.0f : 0.0f;
-                const float a = as_stored ? std::nearbyint(std::fmin(std::fmax(expected[3], 0.0f), 1.0f) * 255.0f) : expected[3];
+                const float a = as_stored ? std::nearbyint(std::fmin(std::fmax(alpha, 0.0f), 1.0f) * 255.0f) : alpha;
                 const bool killed = (a < reference && !(passes & 1)) || (a == reference && !(passes & 2)) || (a > reference && !(passes & 4));
                 const auto got = shader_eval::run_spirv(t->spirv, in);
                 as_said &= got.killed == killed && (killed || (got.at.size() == 1 && same(got.at.at(0), expected)));
@@ -768,7 +772,7 @@ int main() {
     test_fragment_results();
     // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give
     // different ones have found two calls writing to a module in one call's arguments.)
-    constexpr uint64_t kDigest = 0x493f6a173246b1e4ull;
+    constexpr uint64_t kDigest = 0x0d33889abf6ab9a4ull;
     if (digest != kDigest) std::fprintf(stderr, "the modules' digest is %016llx\n", static_cast<unsigned long long>(digest));
     CHECK(digest == kDigest);
     if (failures) {

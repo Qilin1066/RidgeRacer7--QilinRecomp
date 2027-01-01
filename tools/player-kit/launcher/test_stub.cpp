@@ -292,6 +292,11 @@ int main(int argc, char** argv) {
         // The test changes the "compiler" by changing what it says it is.
         const char* version = std::getenv("QILIN_STUB_COMPILER");
         std::printf("stub clang version %s\n", version ? version : "1");
+        // Where it lies, or the configuration file it read, as Clang says them.
+        if (const char* place = std::getenv("QILIN_STUB_SAYS_PLACE")) {
+            const std::u8string folder = fs::absolute(native(args[0])).parent_path().generic_u8string();
+            std::printf("InstalledDir: %s\n", std::string_view(place) == "1" ? std::string(folder.begin(), folder.end()).c_str() : place);
+        }
         return 0;
     }
     if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
@@ -313,9 +318,9 @@ int main(int argc, char** argv) {
         }
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
-        lifted(dir / "fixture.cpp", "// fixture\n");
-        lifted(dir / "table.cpp", "// fixture table\n");
-        lifted(dir / "functions.hpp", "// fixture\n");
+        lifted(dir / "fixture.cpp", "#include \"stub.hpp\"\n// fixture\n");
+        lifted(dir / "table.cpp", "#include \"stub.hpp\"\n// fixture table\n");
+        lifted(dir / "functions.hpp", "#include \"stub.hpp\"\n// fixture\n");
         // runner_lib's contract: the lift names the game it lifted.
         if (const char* game = std::getenv("QILIN_STUB_LIFT_GAME")) std::ofstream(dir / "lift-game.txt", std::ios::binary) << game << "\n";
         return record("lift") ? 0 : 6;
@@ -328,7 +333,7 @@ int main(int argc, char** argv) {
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
         lifted(dir / "extra.cpp", "// fixture, in a subfolder\n");
-        lifted(dir / "extra.hpp", "// fixture\n");
+        lifted(dir / "extra.hpp", "#include \"stub.hpp\"\n// fixture\n");
         return record("sub") ? 0 : 6;
     }
     // Stand in for the compiler.

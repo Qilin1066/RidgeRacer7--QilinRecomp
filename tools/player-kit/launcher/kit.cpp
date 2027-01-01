@@ -330,6 +330,19 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     // input_inside (input = folder or either): what the game folder holds, so a choice of something
     // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
     k.input_inside = list("input_inside");
+    const std::string programs = get("input_program");  // (not by list(), which passes over what leaves the folder)
+    for (std::size_t at = 0; at <= programs.size();) {
+        const std::size_t end = std::min(programs.find(';', at), programs.size());
+        const std::string name(trim(std::string_view(programs).substr(at, end - at)));
+        at = end + 1;
+        if (name.empty()) continue;
+        if (!portable_plain_name(name)) return bad("has " + name + " in input_program (files' names, without their folders)");
+        k.input_program.push_back(name);
+    }
+    if (!trim(get("input_program")).empty()) {
+        if (k.input == InputKind::File) return bad("has input_program, which needs input = folder or either");
+        if (k.input_program.empty()) return bad("says input_program = " + get("input_program") + " (files' names, without their folders)");
+    }
     k.input_parent = get("input_parent");
     if (!k.input_parent.empty() && (k.input != InputKind::Folder || !portable_plain_name(k.input_parent)))
         return bad("says input_parent = " + k.input_parent + " (one folder's name, with input = folder)");

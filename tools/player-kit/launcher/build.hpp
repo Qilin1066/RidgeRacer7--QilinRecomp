@@ -16,6 +16,8 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -106,13 +108,17 @@ private:
 
 // The selected input's contents, including tracks named by a disc descriptor,
 // by the names the descriptor gives them: moved, it is the same input. `digests`: remembered digests used where they still hold.
-// `parent_set`: game.txt's input_parent.
+// `parent_set`: game.txt's input_parent. `program`: its input_program: of a folder holding files of these names
+// only they are read, and count.
 // `read`: counts the bytes read (and those of files whose digest is remembered).
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
                                                              const std::atomic<bool>* cancel = nullptr,
                                                              FileDigests* digests = nullptr,
                                                              std::atomic<std::uint64_t>* read = nullptr,
                                                              std::string_view parent_set = {});
+std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input, const std::atomic<bool>* cancel,
+                                                             FileDigests* digests, std::atomic<std::uint64_t>* read,
+                                                             std::string_view parent_set, std::span<const std::string> program);
 // Why the download's own file `path` couldn't be read (`why`: sha256_file's or read_file's words), for the
 // player: the download is incomplete only if the file is gone; one that is there is in another program's hands,
 // or this account may not read it.
@@ -171,6 +177,13 @@ private:
     std::ofstream file_;
 };
 
+// The files a C++ text may include, as it names them ("qilin/rt/cpu.hpp", '/' for '\'): those of any #include,
+// #include_next and __has_include in it, whatever #if it is under (and in its comments, which costs nothing but a
+// compile). Nothing where it can't be told from the text: an include by a macro, #pragma include_alias, #embed, a
+// module, a trigraph. What the compiler does read is always among them, or named by one of them.
+// `library`: a header of the toolchain's, which speaks of includes in its comments and error messages too.
+std::optional<std::set<std::string>> included_names(std::string_view text, bool library = false);
+
 // Compiling the lifted C++ (every .cpp under `gen`, in subfolders too, each
 // object at the same relative path under `obj`) with a pool of workers and
 // the object cache: the game's build for this computer, and the iPad's
@@ -188,9 +201,9 @@ struct CompileJob {
     // What the objects are for, first in each cache key: "cpu\n<cpu_identity()>\n"
     // for this computer's game, another target's name for another's.
     std::string target;
-    std::filesystem::path include;           // the kit's headers, which every object depends on
+    std::filesystem::path include;           // the kit's headers: an object depends on those its source includes
     // The toolchain's own folder (its headers, the compiler, its libraries), in
-    // each cache key by every file's path, size and time: a new toolchain whose
+    // each cache key by every file's path and contents: a new toolchain whose
     // `--version` says the same (patched headers, a rebuilt compiler) mustn't
     // reuse objects made by the old one. Empty: only the compiler file itself
     // (one outside the kit, such as Apple's).

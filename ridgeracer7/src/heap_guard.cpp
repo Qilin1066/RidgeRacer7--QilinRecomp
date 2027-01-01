@@ -54,8 +54,8 @@ bool heap_block_left(uint64_t chunk) {
         const auto at = static_cast<uint32_t>(chunk);
         qilin::rt::log("(memory) the mark of the game's block at %08x or of the next one was written over: the block is left as it is, and the game goes on (given back by %s)",
                        at + 8, callers().c_str());
-        // (The heap's places are the game's own memory: the block's 32 bytes before and 64 after are as well.)
-        if (at >= 32) qilin::rt::log("(memory) there, from %08x: %s", at - 32, words(at - 32, 24).c_str());
+        const MarkWords around = words_around(at);
+        qilin::rt::log("(memory) there, from %08x: %s", around.from, words(around.from, static_cast<int>(around.count)).c_str());
     }
     return true;
 }

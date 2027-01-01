@@ -9,6 +9,7 @@
 // way when its own turn comes, so nothing is ever made of the wrong size.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace rr7 {
@@ -19,6 +20,15 @@ uint64_t heap_blocks_left();  // how many were
 // A development aid: RR7_HEAP_MARKS=<where the program keeps the place of the library's state, hex> follows the marks from the
 // first block to the last at each turn of the window's loop, and logs the first that can't be (docs/runtime.md).
 void heap_marks_look(uint64_t flip);
+// What the log shows around a block's place: up to 32 bytes before it and 64 from it, but not past the 64 KB page it is in. The
+// game's memory is given in whole ones of those, and next to the heap's last may be none (a read there would end the game).
+struct MarkWords {
+    uint32_t from, count;  // of four bytes each
+};
+constexpr MarkWords words_around(uint32_t at) {
+    const uint32_t in_page = at & 0xffffu, before = std::min(in_page, 32u), after = std::min(0x10000u - in_page, 64u);
+    return {at - before, (before + after) / 4};
+}
 // As the program starts: what qilin lift found in it, and whether that is all the menus' cars need.
 void lifted_places(bool cars_mended, const char* found);
 

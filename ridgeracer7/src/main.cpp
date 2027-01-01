@@ -1655,6 +1655,17 @@ int main(int argc, char** argv) {
                 rr7::answer_dialog(dialog, chosen < 0 ? 3 : chosen);
             }
         }
+        // The game's Delete Data: the menu's screen for it (menu.cpp); answered by RR7_ANSWER too, the newest save deleted (1) or none.
+        if (static const char* const answer = std::getenv("RR7_ANSWER"); answer) {
+            static rr7::DeleteScreen asked;
+            static uint64_t answered = 0;
+            if (rr7::delete_screen(asked) && asked.id != answered) {
+                const bool deletes = answer[0] == '1' && std::getenv("RR7_SECONDS") && answered == 0 && !asked.saves.empty();
+                rr7::answer_delete_screen(answered = asked.id, deletes ? asked.saves.front().name : std::string());
+            }
+        } else {
+            menu.look_for_deletion();
+        }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
         static const uint64_t capture_at = number_asked("RR7_CAPTURE", 0);
         static bool captured = false;

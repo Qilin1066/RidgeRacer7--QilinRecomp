@@ -1,7 +1,7 @@
 // The save data utility's list and fixed forms (savedata.cpp), as the game's replays use them: a replay saved through
 // cellSaveDataListSave lands in a new save the game names while there is room and over the oldest when the list is
 // full, cellSaveDataListLoad loads the latest, cellSaveDataFixedSave writes the save the game names, and
-// cellSaveDataDelete backs out. (Each stopped the game: "which this runtime doesn't provide yet".) The game's own
+// cellSaveDataDelete deletes what the player chooses on its screen. (Each stopped the game: "which this runtime doesn't provide yet".) The game's own
 // functions are played here by native ones that read and answer the structures at the offsets the game's do (USA
 // 01.02: 00018b7c, 00018a6c, 00019fdc; savedata.cpp). Also: a save whose PARAM.SFO can't be read is new to the game
 // rather than stopping it. No game.
@@ -531,9 +531,66 @@ int main() {
         written_name = "DATA.BIN";
     }
 
-    // The console's screen for deleting saves: there is none; the game is told the player backed out.
-    check(call("cellSaveDataDelete", {0}) == 1, "deleting saves backs out");
-    check(stdfs::exists(saves() / names[1]), "nothing is deleted");
+    // The screen for deleting saves, answered from another thread as the window's does. The game is always told that the player
+    // backed out (1): at any other answer its Save menu waits for good.
+    {
+        const auto histories = saves().parent_path().parent_path().parent_path().parent_path() / "save-history";
+        std::vector<rr7::DeleteScreen> shown;
+        bool closed = false;
+        const auto deleting = [&](std::vector<std::string> answers) {
+            shown.clear();
+            uint64_t result = 0;
+            std::thread player([&] {
+                rr7::DeleteScreen screen;
+                for (const std::string& answer : answers) {
+                    const uint64_t last = screen.id;
+                    for (bool there; !(there = rr7::delete_screen(screen)) || screen.id == last;) closed = closed || (last && !there), std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    shown.push_back(screen);
+                    rr7::answer_delete_screen(screen.id + 1, "NOT-THIS-SCREEN");
+                    rr7::answer_delete_screen(screen.id, answer);
+                }
+            });
+            result = call("cellSaveDataDelete", {0});
+            player.join();
+            return result;
+        };
+        const auto lists = [](const rr7::DeleteScreen& screen, const std::string& name) { return std::ranges::any_of(screen.saves, [&](const rr7::DeletableSave& s) { return s.name == name; }); };
+        const auto load = [] { return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        const auto save = [] { return call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}); };
+        put_text(kFixedName, "BLUS30001GONE");
+        payload = "first";
+        check(save() == 0, "a save to delete");
+        payload = "second";
+        check(save() == 0, "written twice, so that it has a copy");
+        stdfs::create_directories(saves() / "BLUS30001BROKEN");
+        std::ofstream(saves() / "BLUS30001BROKEN" / "DATA.BIN") << "no description";
+        check(deleting({""}) == 1 && lists(shown[0], "BLUS30001GONE") && lists(shown[0], "BLUS30001BROKEN") && lists(shown[0], "BLJS10001GAME"), "backed out of: cancelled; every save was listed");
+        for (const auto& each : shown[0].saves) check(each.games_own == each.name.ends_with("GAME") && each.label.find(each.name) != std::string::npos && each.label.find(", saved 2") != std::string::npos, "each by name and date, the game's own known");
+        check(load() == 0 && read_back == "second", "nothing was deleted");
+        check(deleting({"SOMETHING-ELSE"}) == 1, "a save that isn't on the list isn't deleted");
+        check(deleting({"BLUS30001GONE", "BLUS30001BROKEN", ""}) == 1 && shown[1].note.starts_with("The save BLUS30001GONE was deleted.") && !lists(shown[1], "BLUS30001GONE") && !lists(shown[2], "BLUS30001BROKEN"), "two deleted, and the list shows it");
+        check(!closed, "the screen stays while a save is being deleted");
+        check(!stdfs::exists(saves() / "BLUS30001GONE") && file(histories / "BLUS30001GONE" / "1" / "DATA.BIN") == "second", "gone from the saves, kept in the history");
+        check(load() == 0x8002b40bu, "the game finds no such save");
+        payload = "anew";
+        check(save() == 0, "the game makes a new one");
+        stdfs::remove(saves() / "BLUS30001GONE" / "DATA.BIN");
+        check(load() != 0 && !stdfs::exists(saves() / "BLUS30001GONE" / "DATA.BIN"), "found damaged, it isn't followed by the deleted one");
+#if defined(_WIN32)
+        {
+            const HANDLE held = CreateFileW((saves() / "BLUS30001GONE" / "PARAM.SFO").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            check(deleting({"BLUS30001GONE", ""}) == 1 && shown[1].note.find("couldn't be deleted") != std::string::npos && lists(shown[1], "BLUS30001GONE"), "one another program holds: said, and it is still there");
+            CloseHandle(held);
+        }
+#endif
+        check(deleting({"BLUS30001GONE", ""}) == 1 && !stdfs::exists(saves() / "BLUS30001GONE"), "let go, it is deleted");
+        // None at all: the screen says so, and the game goes on as from a cancelled one.
+        const auto away = saves().parent_path() / "away";
+        stdfs::rename(saves(), away);
+        check(deleting({""}) == 1 && shown[0].saves.empty(), "nothing to delete");
+        stdfs::rename(away, saves());
+        (void)rr7::take_save_note();
+    }
 
     // The status function's "that's all" (OK_LAST): its file function isn't called. Loading a save that isn't there with
     // it is no error (it stopped the game), and saving writes the description only.

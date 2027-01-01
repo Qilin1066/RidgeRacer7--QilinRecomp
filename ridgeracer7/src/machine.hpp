@@ -242,6 +242,20 @@ int32_t console_summer_time_minutes();
 // is waiting to be shown (its text, and its buttons: 1 yes and no, 2 OK); and the player's answer (1 yes or OK, 2 no, 3 escaped).
 uint64_t take_dialog(std::string& text, uint32_t& buttons);
 void answer_dialog(uint64_t id, int32_t button);
+// The screen for deleting saves (savedata.cpp: the game's Delete Data), for the window's thread to show: whether the game
+// waits at one, and what is on it, `shown` changed only when that did (a save deleted: another id). Answered with the name of
+// the save to delete, once the player has said yes to it, or "" to go back to the game.
+struct DeletableSave {
+    std::string name, label;  // "Play Data (BLJS10001GAME), saved 2026-12-22 18:04:05"
+    bool games_own = false;   // what the player has reached, which the game has loaded (not a replay)
+};
+struct DeleteScreen {
+    uint64_t id = 0;
+    std::vector<DeletableSave> saves;
+    std::string note;  // what became of the last one
+};
+bool delete_screen(DeleteScreen& shown);
+void answer_delete_screen(uint64_t id, const std::string& save);
 // The player's controller as the console's first (pad.cpp): the buttons as the console has them (digital1: select 1, L3 2,
 // R3 4, start 8, up 0x10, right 0x20, down 0x40, left 0x80; digital2: L2 1, R2 2, L1 4, R1 8, triangle 0x10, circle 0x20,
 // cross 0x40, square 0x80), the sticks (0 to 255, 128 the middle, y down) and the pressures (right, left, up, down, triangle,

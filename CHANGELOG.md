@@ -14,6 +14,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a folder that lacks something the game needs is told before anything is copied, naming each missing file and how to get it, and a disc image in it is recognised. It copied everything first. The names may be in small letters (#46).
 - Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).
 - Display settings: the game's motion blur can be turned off. That takes away the streaks while the nitrous burns and, at night, the red trails of the cars' lights. It is on, as the game has it, unless you turn it off.
+- Save, Delete Data works: it lists your saves with their dates, and asks before it deletes one. A deleted save is kept under Save recovery on the settings menu's Game page, where you can bring it back until the game has saved it anew more than five times. Delete Data did nothing before.
 
 ### Changed
 

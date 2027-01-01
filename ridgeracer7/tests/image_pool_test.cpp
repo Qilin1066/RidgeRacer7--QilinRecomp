@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "blit_down.hpp"
 #include "image_pool.hpp"
 #include "qilin/host/vulkan.hpp"
 
@@ -32,6 +33,75 @@ bool vulkan_13_device() {
     }
     vkDestroyInstance(inst, nullptr);
     return ok;
+}
+
+// Lights of one pixel in a picture four times the size (blit_down.hpp), and one drawn small in its corner: each pixel of `to` after
+// the blit by halves, and of the whole after the stretch.
+int blits(const qilin::host::Gpu& gpu, VkCommandPool pool) {
+    using namespace qilin::host;
+    constexpr uint32_t kSmall = 16, kLarge = 4 * kSmall;
+    constexpr VkImageUsageFlags kUse = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    Image large, small;
+    Buffer up = Buffer::host_visible(gpu, kLarge * kLarge * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    Buffer back = Buffer::host_visible(gpu, kLarge * kLarge * 4 + kSmall * kSmall * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (!Image::try_create(large, gpu, kLarge, kLarge, VK_FORMAT_R8G8B8A8_UNORM, kUse) || !Image::try_create(small, gpu, kSmall, kSmall, VK_FORMAT_R8G8B8A8_UNORM, kUse)) return 1;
+    // (One pixel of each four by four, its corner, is lit: a sixteenth of the light.)
+    auto* const px = static_cast<uint32_t*>(up.mapped);
+    for (uint32_t y = 0; y < kLarge; ++y)
+        for (uint32_t x = 0; x < kLarge; ++x) px[y * kLarge + x] = x % 4 == 0 && y % 4 == 0 ? 0xffffffffu : 0xff000000u;
+    rr7::BlitDown down;
+    const rr7::HalfSteps steps = rr7::half_steps(kLarge, kLarge, kSmall, kSmall);
+    if (steps.count != 1 || !down.ready(gpu, steps, [](const Image&) {})) return 1;
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool, cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, cai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (vkAllocateCommandBuffers(gpu.device, &cai, &cmd) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return 1;
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {kLarge, kLarge, 1};
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cmd, up.buffer, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(cmd, small.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = copy.imageSubresource;
+    blit.srcOffsets[1] = {static_cast<int32_t>(kLarge), static_cast<int32_t>(kLarge), 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(kSmall), static_cast<int32_t>(kSmall), 1};
+    down.record(cmd, large.image, small.image, blit, steps);
+    transition(cmd, small.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    copy.bufferOffset = kLarge * kLarge * 4, copy.imageExtent = {kSmall, kSmall, 1};
+    vkCmdCopyImageToBuffer(cmd, small.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, 1, &copy);
+    // The stretch: the picture's corner white by half its width, the rest as it was; afterwards white to the last pixel.
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkClearColorValue grey{{0.2f, 0.2f, 0.2f, 1.0f}};
+    const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &whole);
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    // (White by a copy: the left top quarter.)
+    VkBufferImageCopy corner{};
+    corner.imageSubresource = copy.imageSubresource, corner.bufferRowLength = 1, corner.imageExtent = {1, kLarge / 2, 1};
+    std::vector<VkBufferImageCopy> columns(kLarge / 2, corner);
+    for (uint32_t x = 0; x < kLarge / 2; ++x) columns[x].imageOffset.x = static_cast<int32_t>(x), columns[x].bufferOffset = 0;
+    Buffer white = Buffer::host_visible(gpu, kLarge * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    for (uint32_t i = 0; i < kLarge; ++i) static_cast<uint32_t*>(white.mapped)[i] = 0xffffffffu;
+    vkCmdCopyBufferToImage(cmd, white.buffer, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(columns.size()), columns.data());
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    down.stretch(cmd, large.image, kLarge / 2, kLarge / 2, kLarge, kLarge);
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    copy.bufferOffset = 0, copy.imageExtent = {kLarge, kLarge, 1};
+    vkCmdCopyImageToBuffer(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, 1, &copy);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1, si.pCommandBuffers = &cmd;
+    int wrong = vkEndCommandBuffer(cmd) != VK_SUCCESS || vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS || vkQueueWaitIdle(gpu.queue) != VK_SUCCESS;
+    const auto* const got = static_cast<const uint32_t*>(back.mapped);
+    for (uint32_t i = 0; i < kSmall * kSmall && !wrong; ++i)
+        if (const uint32_t v = got[kLarge * kLarge + i] & 0xff; v < 12 || v > 20) std::printf("image pool test: a light of one pixel in 16 is %u of 255, not 16\n", v), ++wrong;
+    for (uint32_t i = 0; i < kLarge * kLarge && !wrong; ++i)
+        if (got[i] != 0xffffffffu) std::printf("image pool test: a picture stretched from its corner isn't whole at %u, %u\n", i % kLarge, i / kLarge), ++wrong;
+    white.destroy(gpu), up.destroy(gpu), back.destroy(gpu), large.destroy(gpu), small.destroy(gpu), down.let_go(gpu);
+    return wrong;
 }
 }  // namespace
 
@@ -126,6 +196,7 @@ int main() {
             ++failures;
         }
     }
+    if (!failures) failures += blits(gpu, pool);
     vkDeviceWaitIdle(gpu.device);
     for (Image& im : images) im.destroy(gpu);
     for (const auto& [buffer, memory] : buffers) {

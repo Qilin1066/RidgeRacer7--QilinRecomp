@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "banner.hpp"
+#include "blit_down.hpp"
 #include "camera_constants.hpp"
 #include "camera_motion.hpp"
 #include "camera_width.hpp"
@@ -18,9 +19,11 @@
 #include "graphics_care.hpp"
 #include "heap_guard.hpp"
 #include "hud_groups.hpp"
+#include "left_out.hpp"
 #include "picture_memory.hpp"
 #include "render_formats.hpp"
 #include "renderer_pipelines.hpp"
+#include "spare_memory.hpp"
 
 namespace {
 int g_failures = 0;
@@ -322,6 +325,52 @@ void mark_words() {
     check(is(0x10020008, 0x10020000, 18) && is(0x10020000, 0x10020000, 16), "none of the page before");
     check(is(0x1002fff8, 0x1002ffd8, 10) && is(0xfffffff8, 0xffffffd8, 10), "none of the page after");
 }
+// A picture made smaller is never so by more than half at a time; at 2x it is one blit, as ever.
+void halves() {
+    check(rr7::half_steps(2560, 1440, 1280, 720).count == 0 && rr7::half_steps(1280, 720, 1280, 720).count == 0, "twice the size at once");
+    for (const uint32_t k : {3u, 4u, 5u, 8u}) {
+        const rr7::HalfSteps s = rr7::half_steps(1280 * k * 4 / 3, 720 * k, 1280, 720);
+        uint32_t w = 1280 * k * 4 / 3, h = 720 * k;
+        bool right = s.count > 0;
+        for (uint32_t i = 0; i < s.count; ++i) right = right && 2 * s.size[i][0] >= w && 2 * s.size[i][1] >= h, w = s.size[i][0], h = s.size[i][1];
+        check(right && 2 * 1280 >= w && 2 * 720 >= h, "larger ones by halves");
+    }
+}
+// What is given back first where the graphics memory is short.
+void short_memory() {
+    const std::array<rr7::UnusedTexture, 3> unused{rr7::UnusedTexture{900, 100}, {800, 50}, {700, 1000}};
+    check(rr7::textures_to_let_go(unused, 0, 0) == 0 && rr7::textures_to_let_go(unused, 2, 0) == 2 && rr7::textures_to_let_go(unused, 0, 120) == 2 && rr7::textures_to_let_go(unused, 1, 5000) == 3,
+          "textures long unused, by their number and by their bytes");
+    rr7::GraphicsMemory card{};
+    card.may = uint64_t{8} << 30;
+    check(rr7::most_texture_bytes(card) == uint64_t{4} << 30, "half of a card's memory for textures");
+    card.may = uint64_t{100} << 20;
+    check(rr7::most_texture_bytes(card) == uint64_t{256} << 20, "and no less than 256 MB");
+    using enum rr7::MemoryStep;
+    check(rr7::memory_step(0, true) == none && rr7::memory_step(1, true) == textures && rr7::memory_step(4, true) == textures && rr7::memory_step(5, true) == smaller &&
+              rr7::memory_step(5, false) == say && rr7::memory_step(6, false) == none, "textures first, then the picture's size, or said once");
+    rr7::OffFor off;
+    uint32_t turns = 0;
+    for (int i = 0; i < 1000; ++i) turns += off.turn(true);
+    check(turns == 0, "what was never on isn't given back");
+    off.turn(false);
+    for (int i = 0; i < 299; ++i) turns += off.turn(true);
+    check(turns == 0 && off.turn(true) && !off.turn(true), "what is off is given back once, after 300 flips");
+    rr7::PackRoom room;
+    uint32_t up = 0;
+    for (int i = 0; i < 100; ++i)
+        if (room.holds(7, 4 << 20)) room.add(4 << 20), ++up;
+    check(up == 8 && room.holds(8, 100 << 20), "32 MB of a texture pack's pictures a frame, and any one of them");
+    room.add(100 << 20);
+    check(!room.holds(8, 1) && room.holds(9, 1), "after a large one none, until the next frame");
+}
+void left_out() {
+    for (int i = 0; i < 20; ++i) rr7::note_left_out("a thing of kind %d", 1);
+    for (int i = 0; i < 30; ++i) rr7::note_left_out("another, number %d", i);
+    rr7::note_left_out("a third");
+    const auto counts = rr7::left_out_counts(2);
+    check(counts.size() == 2 && counts[0].first == 30 && counts[0].second == "another, number 0" && counts[1].first == 20, "what was left out, and how often, most often first");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -336,7 +385,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words(), halves(), short_memory(), left_out();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

@@ -876,6 +876,9 @@ endif()
 add_executable(ridgeracer7_picture_rules_test ridgeracer7/tests/picture_rules_test.cpp)
 target_include_directories(ridgeracer7_picture_rules_test PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_picture_rules_test PRIVATE qilin_recomp qilin_host qilin_rt qilin_warnings)
+if(NOT QILIN_REAL_MSVC)
+    set_source_files_properties(ridgeracer7/tests/picture_rules_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+endif()
 add_test(NAME ridgeracer7_picture_rules_test COMMAND ridgeracer7_picture_rules_test)
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
@@ -923,6 +926,11 @@ add_test(NAME ridgeracer7_rsx_cold_16k COMMAND ridgeracer7_rsx_bench --cold --pa
 add_test(NAME ridgeracer7_rsx_cold_discrete_16k COMMAND ridgeracer7_rsx_bench --cold --discrete --page-size 16384)
 # The system out of memory: that of textures long unused goes back to it.
 add_test(NAME ridgeracer7_rsx_low_memory COMMAND ridgeracer7_rsx_bench --low-memory --discrete)
+# Memory refused for what the game can go on without: kept vertices' blocks, the pictures between its own.
+add_test(NAME ridgeracer7_rsx_short_memory COMMAND ridgeracer7_rsx_bench --short-memory)
+# The pipelines made are on the disk ten seconds later, with the game still running.
+add_test(NAME ridgeracer7_rsx_keys_kept COMMAND ridgeracer7_rsx_bench --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_keys_kept" --keys-kept)
+set_tests_properties(ridgeracer7_rsx_keys_kept PROPERTIES TIMEOUT 60)
 # Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
 add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
 add_test(NAME ridgeracer7_rsx_session_16k COMMAND ridgeracer7_rsx_bench --session --page-size 16384)

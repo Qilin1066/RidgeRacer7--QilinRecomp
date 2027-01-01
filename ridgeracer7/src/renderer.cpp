@@ -806,6 +806,9 @@ struct Fsr3State {
     using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // a surface's (Renderer::surfaces)
     int ready = -1;     // the upscaler and its inputs: -1 not tried yet, 0 not on this GPU, 1 made
     int fg_ready = -1;  // frame generation, likewise
+    // A scene it failed on (the graphics memory short for a moment, as the picture's size changed): its memory given back at the
+    // next flip and, once, tried again some flips later (fsr3_turn); failing again it is off for the run.
+    uint32_t failures = 0, retry_in = 0, good_since = 0;
     fsr3::Inputs inputs;
     // The settings, taken at each flip.
     float ratio = 0.0f, sharpness = 0.8f;
@@ -1166,7 +1169,7 @@ struct Renderer {
     };
     std::array<FragmentBlock, 64> fragment_blocks;
     std::vector<uint32_t> fragment_words;
-    uint64_t pack_flip = 0, pack_bytes = 0;  // the replacements gone up in this flip's frame (pack_room)
+    PackRoom pack_room;  // the replacements gone up in this flip's frame
     TexturePacks packs;  // replacements and dumps (texture_packs.hpp)
     // Texture images let go (a replacement of another size, or the original again), with the descriptor sets that held
     // them: freed once the batch that let them go is no longer in flight.
@@ -2134,14 +2137,8 @@ void destroy_evicted(Renderer& r, size_t most) {
     }
 }
 
-// Whether a texture pack's picture, read by now, goes up in this frame: at least one does, and others while those of the frame are no more than
-// kPackBytesPerFlip. (A course begins with hundreds ready at once: all in one frame, it stood still for them, and the arena
-// they go through grew to hundreds of MB for good. Their textures are drawn as the game has them for a few frames more.)
-constexpr uint64_t kPackBytesPerFlip = 32u << 20;
-bool pack_room(Renderer& r, const PackName& name) {
-    if (r.pack_flip != r.flips) r.pack_flip = r.flips, r.pack_bytes = 0;
-    return !r.pack_bytes || r.pack_bytes + r.packs.ready_bytes(name) <= kPackBytesPerFlip;
-}
+// Whether a texture pack's picture, read by now, goes up in this frame.
+bool pack_room(Renderer& r, const PackName& name) { return r.pack_room.holds(r.flips, r.packs.ready_bytes(name)); }
 bool pack_ready(Renderer& r, const PackName& name) { return r.packs.ready(name) && pack_room(r, name); }
 
 // The pictures for a blit in these steps, there or made now (those too small let go of once no batch in flight uses them).
@@ -2314,6 +2311,7 @@ std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<uint32_t> g_scale_now{1};     // ...and as it is drawn (Renderer::scale, for any thread)
 std::atomic<float> g_wide_now{1.0f};       // the width as it is drawn (Renderer::wide, for any thread)
 std::atomic<uint32_t> g_scale_lowered{0};  // renderer_take_lowered_scale
+std::atomic<bool> g_fsr3_given_up{false};  // renderer_take_fsr3_given_up
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) {
     if (g_renderer) g_renderer->copy_sampled_surfaces = copy;
@@ -2405,6 +2403,7 @@ static void say_scale_refused(const host::Gpu& gpu, uint32_t asked, uint32_t dra
     g_scale_refused.store(drawn, std::memory_order_relaxed);
 }
 uint32_t renderer_take_refused_scale() { return g_scale_refused.exchange(0, std::memory_order_relaxed); }
+bool renderer_take_fsr3_given_up() { return g_fsr3_given_up.exchange(false, std::memory_order_relaxed); }
 uint32_t renderer_take_lowered_scale() { return g_scale_lowered.exchange(0, std::memory_order_relaxed); }
 std::atomic<bool> g_motion_blur{true};
 void renderer_set_motion_blur(bool on) { g_motion_blur.store(on, std::memory_order_relaxed); }
@@ -5149,6 +5148,7 @@ bool fsr3_ready(Renderer& r) {
 // memory at 4K. Given back once it has stayed off this many flips (not at once: a player trying it on and off doesn't wait
 // for them made again each time); made again when it is turned on, as the first time.
 inline constexpr uint32_t kFsr3OffFlips = 300;
+inline constexpr uint32_t kFsr3RetryFlips = 120;  // (fsr3_failed)
 
 void fsr3_release(Renderer& r, bool upscaler) {
     Fsr3State& f = r.fsr3;
@@ -5191,6 +5191,10 @@ void fsr3_turn(Renderer& r) {
     f.known = most > 0;
     f.last_counted_scene = nullptr;
     f.counts.clear();
+    if (f.retry_in && f.ready == 0) {
+        if (f.retry_in == kFsr3RetryFlips) fsr3_release(r, true);
+        if (!--f.retry_in && f.failures < 2) f.ready = 1;  // (made again as it is next used)
+    }
     if (f.ready == 1) {  // (turned off long enough: its images given back, once)
         const bool off = f.ratio <= 0.0f;
         f.off_flips = off ? std::min(f.off_flips + 1, kFsr3OffFlips + 1) : 0;
@@ -5527,6 +5531,13 @@ void fsr3_stretch_scene(Renderer& r, SurfaceEntry& colour, VkImageLayout is) {
     r.bound = {};
 }
 
+void fsr3_failed(Fsr3State& f, const char* why) {
+    f.ready = 0, f.retry_in = kFsr3RetryFlips, f.good_since = 0;
+    const bool again = ++f.failures < 2;
+    qilin::rt::log("FSR 3 is off%s: %s", again ? " for two seconds" : "", why);
+    if (!again) g_fsr3_given_up = true;
+}
+
 void fsr3_end_scene(Renderer& r) {
     Fsr3State& f = r.fsr3;
     if (!f.active || f.ended) return;
@@ -5552,8 +5563,7 @@ void fsr3_end_scene(Renderer& r) {
             host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");  // (the old images may be in use)
         }
         if (!f.inputs.make_images(r.cmd, f.render_w, f.render_h, f.out_w, f.out_h)) {
-            qilin::rt::log("FSR 3 is off: its images couldn't be made");
-            f.ready = 0;
+            fsr3_failed(f, "its images couldn't be made");
             return fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
         f.reset = true;
@@ -5596,6 +5606,7 @@ void fsr3_end_scene(Renderer& r) {
     const bool ran = fsr3_upscale_record(cmd, in);
     if (ran) {
         f.reset = false, f.ran = true, ++f.scenes;
+        if (f.failures && ++f.good_since > 3600) f.failures = 0;  // (a minute's scenes right since: the next is a first one again)
         // The output (RGBA8, GENERAL) into the surface, one to one.
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -5616,8 +5627,7 @@ void fsr3_end_scene(Renderer& r) {
         colour.add_drawn(0, 0, colour.desc.width, colour.desc.height);
     } else {
         // Off from the next frame (this one's scene as it was drawn, as large as its surface).
-        qilin::rt::log("FSR 3 is off: the upscaler failed");
-        f.ready = 0;
+        fsr3_failed(f, "the upscaler failed");
         fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_GENERAL);
     }
     host::transition(cmd, depth.image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, aspects(depth));
@@ -6284,7 +6294,7 @@ static void draw_now(const Draw& d) {
                     l.level_offset[level] = offset, offset += size_t{std::max(1u, l.width >> level)} * std::max(1u, l.height >> level) * 4;
                 l.bytes = offset, l.guest_bytes = up.texels.guest_bytes;
                 up.texels = l;
-                r.pack_bytes += offset, up.dump_name = name;
+                r.pack_room.add(offset), up.dump_name = name;
             } else if (up.cached->quick_dumps < kMostQuickDumps && r.packs.want_dump(name)) {
                 lay_out(0);
                 up.dump = true, up.dump_name = name;
@@ -7267,7 +7277,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
                 take_size(r);
                 fsr3_turn(r);
                 between_turn(r);
-                r.cache.keep_keys(std::chrono::seconds(20));
+                r.cache.keep_keys(kKeysQuiet);
             } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
             }
         }

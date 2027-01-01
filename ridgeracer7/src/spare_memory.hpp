@@ -66,6 +66,22 @@ constexpr MemoryStep memory_step(uint32_t over, bool can_shrink) {
     return over < kShrinkAfter ? MemoryStep::textures : MemoryStep::none;
 }
 
+// The replacements of a texture pack that go up in one flip's frame: at least one, and others while they are no more than kMost bytes
+// together. (A course begins with hundreds read at once: all in one frame, it stood still for them, and the memory they go through
+// grew to hundreds of MB for good. Their textures are drawn as the game has them for a few frames more.)
+class PackRoom {
+public:
+    static constexpr uint64_t kMost = uint64_t{32} << 20;
+    constexpr bool holds(uint64_t flip, uint64_t bytes) {
+        if (flip_ != flip) flip_ = flip, bytes_ = 0;
+        return !bytes_ || bytes_ + bytes <= kMost;
+    }
+    constexpr void add(uint64_t bytes) { bytes_ += bytes; }
+
+private:
+    uint64_t flip_ = UINT64_MAX, bytes_ = 0;
+};
+
 // Whether something that can be turned off has been off for so many flips: true once, at the flip its memory is given back.
 class OffFor {
 public:

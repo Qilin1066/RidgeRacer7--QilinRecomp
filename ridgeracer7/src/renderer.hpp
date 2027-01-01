@@ -212,6 +212,8 @@ void renderer_set_interpolation(bool on, double refresh_hz = 120.0);
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation);
 // Whether this GPU can run FSR 3 (storage images without a format); false before renderer_start.
 bool renderer_fsr3_available();
+// Whether FSR 3 was given up for the run since this was last asked: it failed twice, the second time some seconds after the first.
+bool renderer_take_fsr3_given_up();
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
 // that many times larger in each direction. Any thread; from the next flip, at the most that fits where the GPU's images or its
 // memory can't be that large.

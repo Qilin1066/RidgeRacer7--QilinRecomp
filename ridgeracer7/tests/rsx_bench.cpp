@@ -5,7 +5,7 @@
 // indices, constants and push constants, the texels uploaded, the pipelines' state, the surfaces written back), so that a
 // change meant to be faster can be shown to give the GPU exactly the same.
 //
-//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead|--no-memory-ahead]]
+//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead|--no-memory-ahead|--keys-kept]]
 //     --lazy       surfaces are written back when touched (as when faults are handled), not at every flush
 //     --touch      ...and touched after every frame, as the game reading a surface would (implies --lazy)
 //     --pipelines  the pipelines made are recorded in FOLDER (as the game records them in its data folder), and those an
@@ -91,7 +91,7 @@ constexpr uint32_t kCubeSpirv[] = {0x07230203u, 0x200301u};
 std::unordered_set<VkImageView> g_cube_views;
 VkShaderModule g_cube_module = VK_NULL_HANDLE;
 unsigned g_sampler_creations = 0, g_sampler_borders = 0;
-struct TextureUpload { uint32_t width, height; uint64_t digest; };
+struct TextureUpload { uint32_t width, height; uint64_t digest; bool native; };
 std::vector<TextureUpload>* g_texture_pack_uploads = nullptr;
 enum class DepthBoundsCase { none, supported, unavailable };
 DepthBoundsCase g_depth_bounds = DepthBoundsCase::none;
@@ -237,10 +237,12 @@ std::mutex g_pipelines_mutex;  // (pipelines may be made on the renderer's worke
 std::unordered_map<VkPipeline, PipelineRecord> g_pipelines;
 std::unordered_map<VkShaderModule, uint64_t> g_modules;  // each module's code, hashed (not its handle: modules may be made in any order)
 std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g_module_constants;  // a vertex program's constants read: runs, [first, end)
-uint64_t g_pipelines_made = 0;
+uint64_t g_pipelines_made = 0, g_depth_clears = 0;
+VkClearDepthStencilValue g_depth_clear{};
 uint32_t g_pipeline_cache_loads = 0;
 std::optional<std::thread::id> g_no_pipeline_memory;  // --no-memory-ahead: the graphics memory is full while pipelines are made ahead, not on this thread
 std::atomic<uint32_t> g_pipelines_refused{0};
+uint32_t g_modules_asked = 0, g_modules_refused = 0;
 bool g_scaled = false;  // --scaled: 2x and widescreen on a GPU that blits to no depth format (AMD's drivers)
 VkDeviceSize g_image_bytes = 256;  // what each image takes
 std::set<VkImage> g_copied_images;  // made for copies alone
@@ -496,6 +498,9 @@ void stub_vulkan() {
         g_buffers.at(b)->memory = reinterpret_cast<uint8_t*>(m) + offset;
         return VK_SUCCESS;
     };
+    vkCmdClearDepthStencilImage = [](VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue* value, uint32_t, const VkImageSubresourceRange*) {
+        ++g_depth_clears, g_depth_clear = *value;
+    };
     NOP(vkBindImageMemory);
     vkGetPhysicalDeviceMemoryProperties = [](VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p) {
         *p = {};
@@ -519,7 +524,7 @@ void stub_vulkan() {
     vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
         *out = fake_handle<VkImage>();
         if (!(info->usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) g_copied_images.insert(*out);
-        if (g_float_textures) g_image_formats[*out] = info->format;
+        if (g_float_textures || g_texture_pack_uploads) g_image_formats[*out] = info->format;
         if (g_float_textures && info->format == VK_FORMAT_R32_SFLOAT && info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ++g_float_images;
         return VK_SUCCESS;
     };
@@ -560,6 +565,8 @@ void stub_vulkan() {
     };
     vkCreateShaderModule = [](VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* out) {
         const std::lock_guard lock(g_pipelines_mutex);
+        // (Full memory refuses a shader as it does a pipeline: every other one here, for some pipelines to come as far as that.)
+        if (g_no_pipeline_memory && std::this_thread::get_id() != g_no_pipeline_memory && ++g_modules_asked % 2) return ++g_modules_refused, VK_ERROR_OUT_OF_DEVICE_MEMORY;
         *out = fake_handle<VkShaderModule>();
         if (g_verify_cube_shader && info->pCode == kCubeSpirv) g_cube_module = *out;
         uint64_t h = 0xcbf29ce484222325ull;
@@ -859,12 +866,14 @@ void stub_vulkan() {
         for (uint32_t i = 0; i < count; ++i) {
             const auto& copy = copies[i];
             const auto* bytes = from->memory + copy.bufferOffset;
-            const size_t size = size_t{copy.imageExtent.width} * copy.imageExtent.height * 4;
+            const auto form = g_image_formats.find(image);
+            const bool native = g_texture_pack_uploads && form != g_image_formats.end() && form->second == VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+            const size_t size = native ? size_t{(copy.imageExtent.width + 3) / 4} * ((copy.imageExtent.height + 3) / 4) * 8 : size_t{copy.imageExtent.width} * copy.imageExtent.height * 4;
             if (!g_digesting && !g_texture_pack_uploads) continue;
             uint64_t hash = 0xcbf29ce484222325ull;
             for (size_t j = 0; j < size; ++j) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
             g_upload_digest += hash * 0xff51afd7ed558ccdull;
-            if (g_texture_pack_uploads) g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
+            if (g_texture_pack_uploads) g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash, native});
         }
     };
 }
@@ -1037,6 +1046,13 @@ constexpr VkAccessFlags2 kDepthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_REA
 }  // namespace model
 
 void stub_images() {
+    vkCmdClearDepthStencilImage = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearDepthStencilValue* value, uint32_t, const VkImageSubresourceRange*) {
+        model::keep(cmd, [=, v = *value] {
+            model::Image& i = model::image_of(image, "a clear of a depth image");
+            model::use(i.each.at(0), "a clear of a depth image", layout, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            i.holds.at(0) = model::mix(1, model::mix(model::mix_bytes(4, &v.depth, 4), v.stencil));
+        });
+    };
     model::on = true;
     vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
         *out = fake_handle<VkImage>();
@@ -1983,6 +1999,14 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     for (size_t i = 0; i < before.size(); ++i) wrong += before[i] != depth[i];
     if (wrong) return std::fprintf(stderr, "%zu bytes of a depth surface changed on their way through a larger image\n", wrong), false;
     std::printf("2x and widescreen without depth blits: a depth surface in and out of its image, the same\n");
+    // All of it at the farthest, as the game leaves one it cleared: cleared on the GPU, with its stencil, and not a byte copied.
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x) put_be32(depth + size_t{y} * kPitch + size_t{x} * 4, 0xffffff05u);
+    const uint64_t cleared = g_depth_clears, uploaded = rr7::renderer_counters().copied_bytes;
+    run_frame(s, acts, bytes);
+    if (g_depth_clears != cleared + 1 || g_depth_clear.depth != 1.0f || g_depth_clear.stencil != 5 || rr7::renderer_counters().copied_bytes - uploaded > uint64_t{kPitch} * kHeight)
+        return std::fprintf(stderr, "a depth surface of one value isn't cleared on the GPU: %llu clears, %llu KB copied\n", static_cast<unsigned long long>(g_depth_clears - cleared),
+                            static_cast<unsigned long long>((rr7::renderer_counters().copied_bytes - uploaded) >> 10)), false;
 
     // The picture just drawn laid on another surface as large, as the game lays the race's scene on the screen: at the size it
     // was drawn, never made the game's own size on the way.
@@ -2600,11 +2624,19 @@ bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std:
     drawing.depth = Depth::draw;
     std::vector<TextureUpload> uploads;
     g_texture_pack_uploads = &uploads;
+    // As the game has it, in the GPU's own form; and still so with a pack on that has nothing for it.
+    run_frame(state, drawing, bytes);
+    if (uploads.size() != 1 || !uploads.front().native) return std::fprintf(stderr, "the texture isn't in the GPU's own form\n"), false;
+    const auto plain = uploads.front();
+    rr7::renderer_set_texture_packs(load, {});
+    for (int i = 0; i < 20; ++i) run_frame(state, drawing, bytes), std::this_thread::sleep_for(1ms);
+    for (const auto& up : uploads)
+        if (!up.native || up.digest != plain.digest) return std::fprintf(stderr, "a texture the pack doesn't replace is decoded with the pack on\n"), false;
+    uploads.clear();
     rr7::renderer_set_texture_packs({}, dump);
     run_frame(state, drawing, bytes);
     if (uploads.size() != 1 || uploads.front().width != 256 || uploads.front().height != 256)
         return std::fprintf(stderr, "the fixture did not upload the original 256x256 texture\n"), false;
-    const auto original = uploads.front();
     for (const auto deadline = Clock::now() + 5s; fixture.original.empty() && Clock::now() < deadline;) {
         for (const auto& entry : fs::directory_iterator(dump))
             if (entry.path().extension() == ".png") fixture.original = entry.path();
@@ -2627,8 +2659,8 @@ bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std:
     const size_t replaced = uploads.size();
     rr7::renderer_set_texture_packs({}, {});
     run_frame(state, drawing, bytes);
-    if (uploads.size() != replaced + 1 || uploads.back().width != original.width ||
-        uploads.back().height != original.height || uploads.back().digest != original.digest)
+    if (uploads.size() != replaced + 1 || uploads.back().width != plain.width ||
+        uploads.back().height != plain.height || uploads.back().digest != plain.digest)
         return std::fprintf(stderr, "disabling the pack did not restore the original texture bytes\n"), false;
     run_frame(state, drawing, bytes);
     return uploads.size() == replaced + 1;
@@ -2934,9 +2966,13 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (frames(1, true), frames(12, true)) return std::fprintf(stderr, "pictures are made between two players' views\n"), false;
     const size_t images = model::images.size();
     if (!frames(30, false)) return std::fprintf(stderr, "no picture is made between two frames after a split screen\n"), false;
+    // (Turned off, the pictures in between's own surfaces go too, after five seconds.)
     rr7::renderer_set_interpolation(false);
-    frames(620, false);
-    if (model::images.size() != images - 1) return std::fprintf(stderr, "a split screen's copy is kept after it: %zu images, %zu before\n", model::images.size(), images), false;
+    frames(310, false);
+    const size_t without = model::images.size();
+    if (without + 2 > images) return std::fprintf(stderr, "the memory of the pictures between the game's is kept with them off: %zu images, %zu before\n", without, images), false;
+    frames(310, false);
+    if (model::images.size() != without - 1) return std::fprintf(stderr, "a split screen's copy is kept after it: %zu images, %zu before\n", model::images.size(), images), false;
     if (!half(kScreens[0], 0)) return std::fprintf(stderr, "a second split screen's halves aren't copied on the GPU\n"), false;
     draw(kScreens[1], 0, kept), flip(kScreens[1]);
     rr7::set_present_sink({});
@@ -2944,9 +2980,68 @@ bool verify_surfaces(rr7::RsxState& state) {
     return true;
 }
 
+uint64_t g_drawn;
+// Memory refused for what the game can go on without (--short-memory): the blocks kept vertices are in, and the pictures between the
+// game's. All of the game's own draws and flips are there, and the pictures between come back once there is memory and they are
+// turned on again. And after a driver has stopped twice (care 2) none are made, whatever the settings say.
+std::function<bool(const VkMemoryAllocateInfo&)> g_refuse;
+uint64_t g_refused = 0;
+bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu, std::mutex& queue) {
+    static const auto allocate = vkAllocateMemory;
+    vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
+        if (g_refuse && g_refuse(*info)) return ++g_refused, VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return allocate(device, info, with, out);
+    };
+    static const auto draw_was = vkCmdDraw;
+    static const auto indexed_was = vkCmdDrawIndexed;
+    vkCmdDraw = [](VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { ++g_drawn, draw_was(c, a, b, d, e); };
+    vkCmdDrawIndexed = [](VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t g) { ++g_drawn, indexed_was(c, a, b, d, e, g); };
+    Acts acts;
+    acts.s = &s;
+    uint64_t shown = 0, between = 0;
+    rr7::set_present_sink([&](const rr7::Frame& frame) { ++(frame.between ? between : shown); });
+    const auto frames = [&](uint32_t count) {
+        shown = between = 0;
+        const uint64_t before = g_drawn;
+        for (uint32_t i = 0; i < count; ++i) {
+            run_frame(s, acts, bytes);
+            static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+        }
+        return g_drawn - before;
+    };
+    constexpr VkDeviceSize kKeptBlock = 32u << 20;
+    g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize == kKeptBlock; };
+    const uint64_t short_of = frames(8);
+    if (!g_refused) return std::fprintf(stderr, "no block for kept vertices was asked for\n"), false;
+    g_refuse = nullptr;
+    if (const uint64_t all = frames(8); short_of != all || !all || shown != 8)
+        return std::fprintf(stderr, "without memory for kept vertices %llu draws, %llu with it\n", static_cast<unsigned long long>(short_of), static_cast<unsigned long long>(all)), false;
+    // The pictures between: every image refused as they begin.
+    rr7::renderer_set_interpolation(true);
+    g_refused = 0, g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize <= g_image_bytes || info.allocationSize == kImageBlock; };
+    frames(12);
+    if (!g_refused || shown != 12 || between) return std::fprintf(stderr, "without memory for pictures between: %llu of 12 shown, %llu between\n", static_cast<unsigned long long>(shown), static_cast<unsigned long long>(between)), false;
+    g_refuse = nullptr;
+    rr7::renderer_set_interpolation(false), frames(310);
+    rr7::renderer_set_interpolation(true), frames(12);
+    if (!between) return std::fprintf(stderr, "turned on again with memory there is no picture between\n"), false;
+    rr7::renderer_set_interpolation(false), frames(2);
+    // A graphics driver that stopped twice.
+    rr7::set_present_sink({});
+    rr7::renderer_let_go(), end_device();
+    gpu.care = 2;
+    rr7::renderer_start(gpu, queue);
+    rr7::set_present_sink([&](const rr7::Frame& frame) { ++(frame.between ? between : shown); });
+    rr7::renderer_set_interpolation(true), frames(12);
+    if (between || shown != 12) return std::fprintf(stderr, "pictures are made between after the driver stopped twice\n"), false;
+    rr7::renderer_set_interpolation(false);
+    rr7::set_present_sink({});
+    std::puts("memory refused for what the game can go on without: it goes on");
+    return true;
+}
+
 // Draws the renderer can't do, one of each kind between two it can (issue 43): each is left out, the game goes on, and the
 // next is drawn as ever, with the pictures between the game's on too (which draw all of them again).
-uint64_t g_drawn;
 bool verify_left_out(rr7::RsxState& state, uint32_t bytes) {
     static const auto draw_was = vkCmdDraw;
     static const auto indexed_was = vkCmdDrawIndexed;
@@ -3193,7 +3288,8 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false, left_out = false;
-    bool timing_only = false, session = false, low_memory = false, lost = false;
+    bool timing_only = false, session = false, low_memory = false, lost = false, short_memory = false, keys_kept = false;
+    std::filesystem::path pack_folder;
     uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -3223,6 +3319,9 @@ int main(int argc, char** argv) {
         else if (a == "--session") g_lazy = g_cold = session = true;
         else if (a == "--low-memory") g_lazy = g_cold = low_memory = true;
         else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--short-memory") g_lazy = g_discrete = short_memory = true;
+        else if (a == "--keys-kept") g_lazy = keys_kept = true;
+        else if (a == "--texture-pack" && i + 1 < argc) pack_folder = argv[++i];
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -3232,7 +3331,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead|--no-memory-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost [--left-out]]] [--cold|--cold-time|--session|--low-memory] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead|--no-memory-ahead|--keys-kept]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost [--left-out]]] [--cold|--cold-time|--session|--low-memory] [--short-memory] [--texture-pack FOLDER] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -3266,7 +3365,7 @@ int main(int argc, char** argv) {
     gpu.logic_op = g_optional_features != OptionalFeatures::unavailable;
     gpu.max_anisotropy = g_optional_features == OptionalFeatures::supported ? 4.0f : 1.0f;
     gpu.properties.limits.maxSamplerLodBias = 2.0f;
-    gpu.texture_bc1 = g_cold;
+    gpu.texture_bc1 = g_cold || !pack_toggle.empty();
     if (g_scaled) {
         stub_depth_images();
         set_card(100000);
@@ -3274,6 +3373,8 @@ int main(int argc, char** argv) {
         rr7::renderer_set_render_scale(2), rr7::renderer_set_widescreen(4.0f / 3.0f);
     }
     static std::mutex queue;
+    const std::filesystem::path keys = std::filesystem::path(pipelines) / "pipelines.keys";
+    if (std::error_code none; keys_kept) std::filesystem::remove(keys, none);
     rr7::renderer_start(gpu, queue, pipelines);
     rr7::renderer_pipelines_wait();
 
@@ -3292,6 +3393,22 @@ int main(int argc, char** argv) {
     if (!verify_kept_state(s)) return 1;
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
+    if (keys_kept) {
+        // The pipelines made for the game's draws noted on the disk while it runs (a game that is ended by force, or a computer that
+        // stops, made them all over again at its next start).
+        Acts acts;
+        acts.s = &s;
+        rr7::set_present_sink([](const rr7::Frame&) {});
+        run_frame(s, acts, bytes);
+        const auto there = [&] { std::error_code none; return std::filesystem::file_size(keys, none) != static_cast<std::uintmax_t>(-1); };
+        for (const auto until = Clock::now() + std::chrono::seconds(20); !there() && Clock::now() < until; std::this_thread::sleep_for(std::chrono::milliseconds(50)))
+            static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+        rr7::set_present_sink({});
+        if (!there()) return std::fprintf(stderr, "the pipelines made aren't noted while the game runs\n"), 1;
+        return 0;
+    }
+    if (short_memory) return verify_short_memory(s, bytes, gpu, queue) ? 0 : 1;
+    if (!pack_folder.empty()) rr7::renderer_set_texture_packs(pack_folder, {});  // (the frames timed with a texture pack on)
     if (left_out && !race) return verify_left_out(s, bytes) ? 0 : 1;
     if (g_scaled) return verify_scaled(s, bytes) ? 0 : 1;
     if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats, pipelines, left_out) ? 0 : 1;
@@ -3501,7 +3618,7 @@ int main(int argc, char** argv) {
         std::printf("float textures: %u images, %u replicated views, %u remapped views, %u uploads checked\n",
                     g_float_images, g_float_views, g_float_remapped_views, g_float_uploads);
     }
-    if (g_no_pipeline_memory && (!g_pipelines_refused || counted.pipelines_ahead != 0 || counted.pipelines_drawing == 0))
+    if (g_no_pipeline_memory && (!g_pipelines_refused || !g_modules_refused || counted.pipelines_ahead != 0 || counted.pipelines_drawing == 0))
         return std::fprintf(stderr, "expected no pipeline made ahead without memory for it, and each made for its draw\n"), 1;
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;

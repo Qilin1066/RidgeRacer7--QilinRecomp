@@ -192,6 +192,8 @@ void set_depth_bias(VkCommandBuffer cmd, float constant, float slope, const Dept
 // Sets on the command buffer what of `want` differs from `have` (everything when `have` is null: a command buffer begun).
 void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic, const DepthBiasForm& bias_form);
 
+// How long no new pipeline is made before those made are noted on the disk (PipelineCache::keep_keys).
+inline constexpr std::chrono::seconds kKeysQuiet{10};
 class PipelineCache {
 public:
     // `folder`: where the pipeline cache and the keys are kept (empty: nowhere, nothing made ahead). The keys found there

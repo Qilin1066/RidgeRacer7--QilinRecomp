@@ -188,6 +188,8 @@ add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
 target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
 set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
+add_test(NAME ridgeracer7_report_pipes COMMAND ridgeracer7_report_test pipes)
+set_tests_properties(ridgeracer7_report_pipes PROPERTIES TIMEOUT 150)
 add_test(NAME ridgeracer7_report_fatal COMMAND ridgeracer7_report_test fatal)
 add_test(NAME ridgeracer7_report_times COMMAND ridgeracer7_report_test times)
 set_tests_properties(ridgeracer7_report_times PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION

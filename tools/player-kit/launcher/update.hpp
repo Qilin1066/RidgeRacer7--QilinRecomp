@@ -81,8 +81,8 @@ bool restore_cut_off_update(const std::filesystem::path& launcher);
 std::vector<std::filesystem::path> update_leftovers(const Kit& kit);
 std::string remove_update_leftovers(const Kit& kit);
 
-// Starts the installed launcher from its new installation folder, with `game` (a game's own
-// shortcut, --game) kept; or why it couldn't.
-std::expected<void, std::string> start_detached(const std::filesystem::path& exe, std::string_view game = {});
+// Starts the installed launcher from its new installation folder with `args` (restart_arguments:
+// what this one was started with); or why it couldn't.
+std::expected<void, std::string> start_detached(const std::filesystem::path& exe, std::vector<std::string> args = {});
 
 }  // namespace qilin::launcher

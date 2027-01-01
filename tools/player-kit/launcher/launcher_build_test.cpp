@@ -56,6 +56,7 @@
 #include "ios_text.hpp"
 #include "ios_transfer.hpp"
 #include "kit.hpp"
+#include "own_crash.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "profile_redaction.hpp"
@@ -378,6 +379,9 @@ void test_crash_report(Kit kit) {
         // At a sentence's end, in quotes with each separator twice, and by a program that prints in Windows' own code
         // page; a longer name that begins the same is another's.
         set_env("USERPROFILE", "C:\\Users\\Jos\xC3\xA9");
+        text = "c:\\users\\JOS\xC3\x89\\x C:\\USERS\\jos\xC3\xA9\\x C:\\Users\\JOS\xC3\x89PHINE\\x";  // (in another case: the same folder)
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "%USERPROFILE%\\x %USERPROFILE%\\x C:\\Users\\JOS\xC3\x89PHINE\\x");
         text = "at C:\\Users\\Jos\xC3\xA9. C:\\Users\\Jos\xC3\xA9.";
         qilin::ProfileRedaction().redact(text);
         CHECK(text == "at %USERPROFILE%. %USERPROFILE%.");
@@ -428,11 +432,42 @@ void test_crash_report(Kit kit) {
         text = "at /home/alice/x and /var/home/alice/x";
         qilin::ProfileRedaction().redact(text);
         CHECK(text == "at ~/x and ~/x");
+        // Memory cards and USB drives are mounted in a folder named as the account is; another's, or a drive's name, stays.
+        set_env("HOME", "/home/alice/");
+        text = "at /run/media/alice/CARD/x and \"/media/alice/USB\"; /run/media/alicent/x /mnt/alice/x /media/CARD/alice";
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "at /run/media/<account>/CARD/x and \"/media/<account>/USB\"; /run/media/alicent/x /mnt/alice/x /media/CARD/alice");
         set_env("HOME", "/home/report fixture");
     }
 #endif
     kit.work = kit.top / "report-work";
     kit.user = kit.top / "report-user";
+    {
+        // A home path on every line, cut at every place of several lines: no part of the name is left, however much
+        // shorter the text became (its cut is behind the looked-behind bytes then).
+        const qilin::ProfileRedaction privacy;
+        const fs::path log = kit.top / "excerpt.log";
+        int shown = 0;
+        for (int more = 0; more < 120; ++more) {
+            std::string text = "first line\n" + std::string(static_cast<std::size_t>(more), 'y') + "\n";
+            for (int line = 0; line < 60; ++line) text += profile_path + "/a\n";
+            put(log, text + "last line\n");
+            for (const auto& [limit, head] : {std::pair{600, 0}, std::pair{600, 200}, std::pair{1200, 400}}) {
+                const auto kept = log_excerpt(log, privacy, limit, head);
+                CHECK(kept && kept->ends_with("/a\nlast line\n") && kept->size() < static_cast<std::size_t>(limit) + 80 && (!head || kept->starts_with("first line\n")));
+                // (Each line is whole.)
+                std::string_view rest = kept ? std::string_view(*kept) : std::string_view();
+                while (!rest.empty()) {
+                    const std::string_view line = rest.substr(0, rest.find('\n'));
+                    rest.remove_prefix(line.size() + 1);
+                    shown += line != display_profile + "/a" && line != "last line" && line != "first line" && !line.starts_with("[... ") &&
+                             line.find_first_not_of('y') != std::string_view::npos;
+                }
+            }
+        }
+        CHECK(shown == 0);
+        fs::remove(log);
+    }
     kit.crash_report = true;
     CHECK(crash_captures_folder(kit).empty());
     kit.crash_captures = "captures";
@@ -449,7 +484,19 @@ void test_crash_report(Kit kit) {
     put(captures / "20261220-030405.tar", "");
     put(captures / "20261218-030405" / "unrelated.txt", "not capture data\n");
     put(kit.game_exe(), "report fixture executable\n");
-    put(kit.run_log(), "discard this\n" + std::string(1 << 20, 'x') + "retain this\n");
+    // Longer than what is kept: its start (the system, the card) and its end, with a name across each cut.
+    const auto lines = [](std::size_t bytes) {
+        std::string out;
+        while (out.size() + 10 <= bytes) out += "xxxxxxxxx\n";
+        return out;
+    };
+    put(kit.run_log(), "the card and its driver\n" + lines((128 << 10) - 40) + "at " + profile_path + "/a\n" + lines(1 << 20) + "leave this out\n" +
+                           lines((1 << 20) - (128 << 10) - 40) + "\nby " + profile_path + "/b\n" + "retain this\n");
+    // Kept from a failed run before the last start; the failed build's log is the one that is there.
+    put(kit.work / "run-failed.log", "the run that failed, in " + profile_path + "/x\n");
+    put(kit.work / "build-failed.log", "fixture build " + profile_path + "/settings.toml\n");
+    put(kit.user / "update.log", "fixture update\n");
+    put(kit.user / "launcher-crash.txt", "fixture launcher crash\n");
     put(kit.run_errors(), "fixture error \"" + profile_path + "\"\n");
     put(kit.build_log(), "fixture build " + profile_path + "/settings.toml\n");
 #if defined(_WIN32)
@@ -492,7 +539,30 @@ void test_crash_report(Kit kit) {
     // Which launcher and which system it came from, for the one reading the report.
     CHECK(metadata && metadata->contains("\nLauncher: " QILIN_LAUNCHER_VERSION "\n") && metadata->contains("\nSystem: " + system_description() + "\n"));
     const auto output = read_file(extracted / "run.log");
-    CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
+    CHECK(output && output->size() <= (1 << 20) + 200 && output->size() > (1 << 20) - 1000 && output->ends_with("retain this\n"));
+    CHECK(output && output->starts_with("the card and its driver\n") && output->contains("\n[... about ") && !output->contains("leave this out"));
+    CHECK(output && !output->contains(profile_path) && !output->contains("eport fixture"));
+    CHECK(read_file(extracted / "run-failed.log") == "the run that failed, in " + display_profile + "/x\n");
+    CHECK(read_file(extracted / "update.log") == "fixture update\n" && read_file(extracted / "launcher-crash.txt") == "fixture launcher crash\n");
+    CHECK(!fs::exists(extracted / "build-failed.log") && !fs::exists(extracted / "run-errors-failed.log"));
+    {
+        // Without the game having just stopped (a failed build, a wrong picture), and with what the program knows of the card.
+        // The updates' logs of a download of several games are in its first game's folder.
+        fs::create_directories(kit.top / "first game");
+        put(kit.top / "first game" / "update.log", "the first game's\n");
+        const auto plain = save_crash_report(kit, std::nullopt, "Graphics: a card\n", kit.top / "first game");
+        CHECK(plain && show(plain->filename()).starts_with("report-"));
+        const fs::path opened = kit.work / "extracted-plain";
+        fs::create_directory(opened);
+        CHECK(plain && unpack(*plain, opened, kit.work / "unpack-plain.log").has_value());
+        CHECK(read_file(opened / "update.log") == "the first game's\n");
+        const auto about = read_file(opened / "report.txt");
+        CHECK(about && about->contains("\nExit: none") && about->contains("\nGraphics: a card\n") && fs::exists(opened / "build.log"));
+        // Counted by themselves, and removed by themselves.
+        const Storage before = measure_storage({kit});
+        CHECK(before.reports >= fs::file_size(*report) && before.builds > 0);
+        if (plain) fs::remove(*plain);
+    }
     CHECK(read_file(extracted / "run-errors.log") == "fixture error \"" + display_profile + "\"\n");
     CHECK(read_file(extracted / "build.log") == "fixture build " + display_profile + "/settings.toml\n");
     CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture " + display_profile + "/settings.toml\n");
@@ -699,6 +769,36 @@ int test_front(const fs::path& program, const fs::path& stub, const fs::path& sc
     said = prepare(top / "good.iso", no_driver);
     CHECK(said.code != 0 && said.err.contains(kNeeds) && !said.wrong_input() && unpacked());
 #endif
+    // The launcher's own crash in a setup without a window: said at the next one, and left for the window to say.
+    put(kit.shared_user() / "launcher-crash-new.txt", "stopped there\n");
+    const Said after_crash = prepare(top / "broken.iso", {});
+    CHECK(after_crash.err.contains("The launcher stopped unexpectedly the last time."));
+    CHECK(take_own_crash(kit.shared_user()) && read_file(kit.shared_user() / "launcher-crash.txt") == "stopped there\n");
+    CHECK(!prepare(top / "broken.iso", {}).err.contains("stopped unexpectedly"));
+
+    // `--play` (Steam, a frontend) when an update has to be built first: the game starts once it is. In the launcher's
+    // window, on SDL's stand-in for a screen; where this computer has a driver for the build at all.
+    const fs::path home = scratch / "home";
+    fs::create_directories(home);
+    const Environment own_data = {{"LOCALAPPDATA", show(home)}, {"XDG_DATA_HOME", show(home)}, {"HOME", show(home)}, {"SDL_VIDEO_DRIVER", "dummy"}, {"SDL_AUDIO_DRIVER", "dummy"}};
+    const Said built = start({"--setup", show(top / "good.iso")}, own_data);
+    if (built.code == 0) {
+        const auto launched = [&] { return fs::exists(top / "work" / "launched.txt"); };
+        CHECK(!launched());
+        put(top / "kit" / "VERSION", "front-test-2\n");
+        Command c = tool(launcher, {"--play"}, top, scratch / "window.txt");
+        c.environment = own_data;
+        c.environment.emplace_back("QILIN_SAVE_DIR", show(data));  // (as the setup above had it: the disc is remembered there)
+        std::atomic<bool> enough{false};
+        auto window = std::async(std::launch::async, [&] { return run(c, &enough); });
+        for (int tenths = 0; tenths < 600 && window.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready; ++tenths) {}
+        const bool ended = window.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        enough = true;
+        (void)window.get();
+        CHECK(ended && launched());
+    } else {
+        std::printf("  (not built here, so --play after an update isn't checked: %s)\n", built.err.c_str());
+    }
     if (failures) return std::printf("%d failed\n", failures), 1;
     std::printf("launcher front test: passed\n");
     return 0;
@@ -2167,6 +2267,18 @@ int main(int argc, char** argv) {
         };
         compile(0, __LINE__);
         compile(1, __LINE__);
+        {
+            // A cache that takes nothing (its drive is full, here a file is in its place): counted, and said where the game is ready.
+            const auto usual = job.cache;
+            job.cache = job.cwd / "no-cache";
+            put(job.cache, "a file, not a folder");
+            BuildProgress counters;
+            CHECK(compile_lifted(job, log, counters, cancel).has_value() && counters.uncached == 1 && cache_note(kit, counters).contains(show(kit.cache())));
+            fs::remove(job.cache);
+            job.cache = usual;
+            BuildProgress good;
+            CHECK(compile_lifted(job, log, good, cancel).has_value() && good.uncached == 0 && cache_note(kit, good).empty());
+        }
 #if defined(_WIN32)
         // A replaced PE may have exactly the old size, mtime and version string.
         const auto overlay_compiler = job.cwd / "cache-compiler.exe";
@@ -2383,7 +2495,7 @@ int main(int argc, char** argv) {
         // A drive without room for it: said before anything is downloaded, and nothing made beside the folder.
         release.asset_size = 1125899906842624.0;  // 1 PiB
         const auto no_room = install_update(kit, release, download, cancel);
-        CHECK(!no_room && no_room.error().find("free beside") != std::string::npos && no_room.error().ends_with("Nothing was changed."));
+        CHECK(!no_room && no_room.error().find("free on " + disk_of(kit.top.parent_path()) + ", and it has ") != std::string::npos && no_room.error().ends_with("Nothing was changed."));
         bool staged = false;
         for (const auto& entry : fs::directory_iterator(kit.top.parent_path(), ec))
             staged = staged || show(entry.path().filename()).starts_with(show(kit.top.filename()) + ".qilin-update-");

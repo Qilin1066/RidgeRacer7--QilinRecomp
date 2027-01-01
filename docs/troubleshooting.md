@@ -28,9 +28,14 @@ Three things are needed, all from your own disc and console software; the [READM
 | "Smart App Control" | It refuses programs that nobody has signed, and has no exception for a single one: it can only be turned off as a whole, and that protects the whole PC, so it is for you to decide. |
 | "which can be too long for the compiler" | Move the download to a short path, such as `C:\Games`. |
 | "This folder is in" (OneDrive and the like) | Move the download somewhere that isn't synchronised. |
+| "The game needs a graphics driver with Vulkan 1.3." | The launcher looks before it builds. Install the newest driver from the maker of the graphics card (on Linux, what the message names). A card whose newest driver has no Vulkan 1.3 can't run the game. |
+| "No program can be started from the folder" (Linux) | The folder is on a drive that is set to start no programs, or that can't mark them (FAT, exFAT). Unpack the download into your home folder. |
+| "is already open for this folder" | Another window of the launcher has this folder, or the game it started still runs (its window is hidden meanwhile). Close the game first; if nothing is to be seen, end the launcher in the system's list of programs, or restart the computer. |
 | "Building the game needs Apple's command line tools" (Mac) | Install them with the button there, then **Check again**. |
 
 Anything else: **Build again from scratch** compiles everything anew.
+
+**The launcher's window doesn't open.** Windows' blue box "Windows protected your PC" comes first for a program that isn't signed: **More info**, then **Run anyway**. If no window comes at all, build without one, in a terminal in the download's folder, and read what it says: `"Play Ridge Racer 7.exe" --setup "D:\path\to\your game folder"` on Windows, `./"Play Ridge Racer 7" --setup ~/path/to/your-game-folder` on Linux.
 
 ## The update doesn't finish
 
@@ -38,6 +43,7 @@ Anything else: **Build again from scratch** compiles everything anew.
 |---|---|
 | "Unpacking and installing..." stays for more than some minutes (0.18.0's launcher does this) | The new version is in place already, only the launcher doesn't come back. End it (Task Manager on Windows, the system monitor on Linux, Force Quit on a Mac) and start it again. |
 | "The download failed", "The download size differs from the published size" | Nothing was changed, and the version you have still plays. Try again, or get the new version from the release's page and unpack it over the folder. |
+| "the secure connection failed" | Put the computer's date and time right first. Then see whether an antivirus or a proxy reads secure connections, and leave GitHub out of that. |
 | "Can't move the kit folder aside" | A program has a file of the download open: a build, the game, an antivirus scan. Close it and try again. |
 
 Your saves, settings and texture packs are in the data folder, which no update touches.
@@ -87,4 +93,4 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 ## Reporting a problem
 
-**Copy details for a report** in the settings puts the version, the graphics card and the changed settings on the clipboard; F9 packs the next pictures, the log and the settings into one file in the data folder's `captures`. If the game stopped, **Save crash report** in the launcher packs the logs into one file. Say on which course it happened, and whether it happens again there.
+**Copy details for a report** in the settings puts the version, the graphics card and the changed settings on the clipboard; F9 packs the next pictures, the log and the settings into one file in the data folder's `captures`. In the launcher, **Save crash report** (after the game stopped) or **Save a report** (a build that failed, a game that doesn't start, or at any time under **More**) packs the logs, the system and the graphics card into one file, with your home folder's name taken out; look through it before you send it, and send that rather than the logs themselves. Say on which course it happened, and whether it happens again there.

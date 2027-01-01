@@ -20,4 +20,8 @@ namespace qilin::launcher {
 // driver); else it is empty.
 std::expected<std::string, std::string> check_vulkan();
 
+// Each graphics device with its Vulkan and its driver's version, a line each, for a problem report (or what
+// keeps Vulkan from saying them): a build that failed, or a game that stopped before drawing, leaves no other word of them.
+std::string describe_graphics();
+
 }  // namespace qilin::launcher

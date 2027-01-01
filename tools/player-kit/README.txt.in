@@ -84,7 +84,9 @@ the game again first, recompiling only what changed. Leave the game folder
 where it is: the game reads its files from it while you play.
 
 The game's output is in work\run.log and work\run-errors.log, and the
-build's in work\build.log. Send them when reporting a problem.
+build's in work\build.log. To report a problem, press "Save a report" (on the
+More page, or where a build or the game failed): it packs them into one file,
+with your home folder's name taken out. Look through it before you send it.
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,

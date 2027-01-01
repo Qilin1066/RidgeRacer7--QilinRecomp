@@ -182,6 +182,11 @@ void keep_own_crashes(const fs::path& folder, std::string_view about) {
 
 void own_crashes_over() { g_on = false; }
 
+fs::path own_crash_waiting(const fs::path& folder) {
+    std::error_code ec;
+    return fs::is_regular_file(long_path(folder / kNew), ec) ? folder / kNew : fs::path();
+}
+
 bool take_own_crash(const fs::path& folder) {
     std::error_code ec;
     if (!fs::is_regular_file(long_path(folder / kNew), ec)) return false;

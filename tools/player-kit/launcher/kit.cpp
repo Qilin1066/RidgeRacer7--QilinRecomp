@@ -537,12 +537,16 @@ std::ifstream open_to_read(const fs::path& native, [[maybe_unused]] const std::a
     return f;
 }
 
-// Whether a file whose reading ended after `got` bytes goes on after them: a read the drive refuses ends a
-// stream as the file's end does. (A file that has grown, or of a system that gives no sizes, doesn't.)
-bool cut_short(const fs::path& native, std::uint64_t got) {
-    std::error_code ec;
-    const std::uintmax_t size = fs::file_size(native, ec);
-    return !ec && got < size;
+// The size of an open file, before it is read: a read the drive refuses ends a stream as the file's end does, so
+// fewer bytes than this are a file cut short. Asked of the stream itself: its name may be another file's by the end.
+// 0 where the system gives none (/proc).
+std::uint64_t size_of(std::ifstream& f) {
+    f.seekg(0, std::ios::end);
+    const auto end = f ? static_cast<std::streamoff>(f.tellg()) : std::streamoff{0};
+    f.clear();
+    f.seekg(0);
+    f.clear();
+    return end > 0 ? static_cast<std::uint64_t>(end) : 0;
 }
 }  // namespace
 
@@ -556,6 +560,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f = open_to_read(native);
     if (!f) return std::unexpected("can't open " + show(path));
+    const std::uint64_t size = size_of(f);
     std::string text;
     char buffer[8192];
     do {
@@ -564,7 +569,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
         if (count > limit - text.size()) return std::unexpected(show(path) + " exceeds the size limit");
         text.append(buffer, count);
     } while (f);
-    if (f.bad() || !f.eof() || cut_short(native, text.size())) return std::unexpected("can't read " + show(path));
+    if (f.bad() || !f.eof() || text.size() < size) return std::unexpected("can't read " + show(path));
     return text;
 }
 
@@ -728,6 +733,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f = open_to_read(native, cancel);
     if (!f) return std::unexpected("can't open " + show(path));
+    const std::uint64_t size = size_of(f);
     Sha256 h;
     std::uint64_t total = 0;
     std::vector<char> buffer(1 << 20);
@@ -739,7 +745,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
         if (read && got > 0) *read += static_cast<std::uint64_t>(got);
         total += static_cast<std::uint64_t>(std::max<std::streamsize>(got, 0));
     }
-    if (f.bad() || !f.eof() || cut_short(native, total)) return std::unexpected("can't read " + show(path));
+    if (f.bad() || !f.eof() || total < size) return std::unexpected("can't read " + show(path));
     return h.hex();
 }
 

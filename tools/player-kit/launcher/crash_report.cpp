@@ -12,6 +12,7 @@
 #include <fstream>
 
 #include "kit_text.hpp"
+#include "own_crash.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "profile_redaction.hpp"
@@ -25,29 +26,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Keep the last MiB of each launcher log. Captures allow longer excerpts.
+// A log's start names the system, the graphics card, its driver and the settings: after a long session
+// only the end was kept, which has none of them.
+constexpr std::streamoff kLogHead = 128 << 10;
+
+// Keep the last MiB of each launcher log (its first `head` bytes beside, less of the end). Captures allow longer excerpts.
 std::expected<void, std::string> stage_log(const fs::path& source, const fs::path& stage,
-                                           const ProfileRedaction& privacy, std::streamoff limit = 1 << 20) {
+                                           const ProfileRedaction& privacy, std::streamoff limit = 1 << 20, std::streamoff head = 0) {
     std::error_code ec;
     const auto status = fs::symlink_status(long_path(source), ec);
     if (ec == std::errc::no_such_file_or_directory) return {};
     if (ec) return std::unexpected("Can't check " + show(source.filename()) + ": " + ec.message());
     if (!fs::is_regular_file(status)) return {};
-    std::ifstream in(long_path(source), std::ios::binary | std::ios::ate);
-    if (!in) return std::unexpected("Can't read " + show(source.filename()));
-    const std::streamoff size = in.tellg();
-    if (size < 0) return std::unexpected("Can't read " + show(source.filename()));
-    const std::streamoff count = std::min(size, limit + static_cast<std::streamoff>(privacy.lookbehind()));
-    std::string tail(static_cast<std::size_t>(count), '\0');
-    if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
-    privacy.redact(tail);
-    if (tail.size() > static_cast<std::size_t>(limit)) {
-        std::size_t start = tail.size() - static_cast<std::size_t>(limit);
-        // (Not from the middle of a character: some readers then take the whole file for another encoding.)
-        for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;
-        tail.erase(0, start);
-    }
-    return write_file(long_path(stage / source.filename()), tail);
+    const auto text = log_excerpt(source, privacy, limit, head);
+    if (!text) return std::unexpected(text.error());
+    return write_file(long_path(stage / source.filename()), *text);
 }
 
 bool capture_timestamp(std::string_view stem) {
@@ -223,14 +216,50 @@ fs::path crash_captures_folder(const Kit& kit) {
     return kit.user / from_utf8(kit.crash_captures);
 }
 
-std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned long exit_code) {
+std::expected<std::string, std::string> log_excerpt(const fs::path& source, const ProfileRedaction& privacy, std::streamoff limit, std::streamoff head) {
+    std::ifstream in(long_path(source), std::ios::binary | std::ios::ate);
+    if (!in) return std::unexpected("Can't read " + show(source.filename()));
+    const std::streamoff size = in.tellg();
+    if (size < 0) return std::unexpected("Can't read " + show(source.filename()));
+    const auto behind = static_cast<std::streamoff>(privacy.lookbehind());
+    std::string start_of_log;
+    if (head > 0 && size > limit && size >= head + behind) {
+        start_of_log.resize(static_cast<std::size_t>(head + behind));
+        if (!in.seekg(0) || !in.read(start_of_log.data(), head + behind)) return std::unexpected("Can't read " + show(source.filename()));
+        privacy.redact(start_of_log);
+        // (Without its last bytes, where a name may have been cut in two; then to the end of a line.)
+        start_of_log.resize(std::min(start_of_log.size() - std::min(start_of_log.size(), static_cast<std::size_t>(behind)), static_cast<std::size_t>(head)));
+        if (const auto line = start_of_log.rfind('\n'); line != std::string::npos) start_of_log.resize(line + 1);
+        else start_of_log += '\n';
+        limit -= head;
+        start_of_log += "[... about " + std::to_string((size - limit - static_cast<std::streamoff>(start_of_log.size())) >> 10) + " KB left out here ...]\n";
+    }
+    const std::streamoff count = std::min(size, limit + behind);
+    std::string tail(static_cast<std::size_t>(count), '\0');
+    if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
+    privacy.redact(tail);
+    if (count < size) {
+        // The first bytes may be the end of a name cut in two, which isn't recognised. They always go, however much
+        // shorter the names taken out after them made the text; then to the start of a line.
+        std::size_t start = std::min(tail.size(), static_cast<std::size_t>(behind));
+        if (const auto line = tail.find('\n', start); line != std::string::npos && line + 1 < tail.size()) start = line + 1;
+        // (One line without an end: not from the middle of a character, as some readers then take the whole file for another encoding.)
+        else
+            for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;
+        tail.erase(0, start);
+    }
+    return start_of_log + tail;
+}
+
+std::expected<fs::path, std::string> save_crash_report(const Kit& kit, std::optional<unsigned long> exit_code, std::string_view about,
+                                                       const fs::path& updates) {
     const fs::path captures = crash_captures_folder(kit);
     std::error_code ec;
     const fs::path reports = fs::absolute(kit.work / "crash-reports", ec);
     if (ec) return std::unexpected("Can't find the report folder: " + ec.message());
     fs::create_directories(long_path(reports), ec);
     if (ec) return std::unexpected("Can't create the report folder: " + ec.message());
-    // crash-<YYYYMMDD-HHMMSS> in local time, as the game names its captures (a
+    // crash-<YYYYMMDD-HHMMSS> (report-... where the game hasn't just stopped) in local time, as the game names its captures (a
     // name the player can read and sort), and -2, -3... for another in the same second.
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -269,9 +298,23 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
                                  // one distribution's drivers show is found by it.
                                  "\nSystem: " + system_description() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
-                                 "\nExit: " + describe_exit(exit_code) + "\n";
-    for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {
-        if (const auto copied = stage_log(log, contents, privacy); !copied)
+                                 "\nExit: " + (exit_code ? describe_exit(*exit_code) : std::string("none: saved without the game having just stopped")) + "\n";
+    metadata += about;
+    std::vector<fs::path> logs{kit.run_log(), kit.run_errors(), kit.build_log()};
+    // The logs kept of the last run and the last build that failed: a start since then has written over the others.
+    for (const auto& [name, newest] : {std::pair{"run-failed.log", kit.run_log()}, std::pair{"run-errors-failed.log", kit.run_errors()},
+                                       std::pair{"build-failed.log", kit.build_log()}}) {
+        const fs::path kept = kit.work / name;
+        const auto digest = sha256_file(kept);
+        if (digest && digest == sha256_file(newest)) continue;  // (the same one)
+        logs.push_back(kept);
+    }
+    // And the launcher's own: its updates, what it couldn't tidy, its crash.
+    const fs::path& updated = updates.empty() ? kit.user : updates;
+    for (const fs::path& own : {updated / "update.log", updated / "update-cleanup.log", kit.shared_user() / "tidy.log", kit.shared_user() / kOwnCrashReport})
+        logs.push_back(own);
+    for (const auto& log : logs) {
+        if (const auto copied = stage_log(log, contents, privacy, 1 << 20, kLogHead); !copied)
             metadata += "Log unavailable: " + copied.error() + "\n";
     }
     if (!captures.empty()) {
@@ -284,7 +327,7 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     const fs::path temporary = stage / "report.tar.gz";
     if (const auto packed = pack_staged(temporary, contents); !packed) return std::unexpected("Can't pack the report: " + packed.error());
     for (int n = 1; n <= 100; ++n) {
-        const auto name = "crash-" + std::string(when) + (n > 1 ? "-" + std::to_string(n) : std::string());
+        const auto name = (exit_code ? "crash-" : "report-") + std::string(when) + (n > 1 ? "-" + std::to_string(n) : std::string());
         const fs::path archive = reports / (name + ".tar.gz");
         const auto published = publish_new_file(long_path(temporary), long_path(archive));
         if (!published) return std::unexpected("Can't save the report: " + published.error());

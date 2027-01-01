@@ -98,7 +98,10 @@ files from it while you play.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in
-Finder: Go, Go to Folder). Send them when reporting a problem.
+Finder: Go, Go to Folder). To report a problem, press "Save a report" (on
+the More page, or where a build or the game failed): it packs them into one
+file, with your home folder's name taken out. Look through it before you send
+it.
 
 About "Open Anyway": the app is signed only by itself ("ad hoc"), not by
 an Apple developer account, so Gatekeeper can't name who made it. Check

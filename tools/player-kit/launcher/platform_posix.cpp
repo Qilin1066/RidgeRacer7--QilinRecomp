@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -591,6 +592,8 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
                                 "connection refused", "network is unreachable", "temporary failure in name resolution"})
         if (lower_said.find(offline) != std::string::npos)
             return std::unexpected(std::string("can't reach the server (is this computer online?)"));
+    // curl's 35 and 60, wget's 5: a handshake or a certificate refused.
+    if (by_wget ? code == 5 : code == 35 || code == 60) return std::unexpected(std::string(kSecureFailure));
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
 
@@ -876,15 +879,12 @@ std::string system_description() {
     return out + " " + host_architecture();
 #else
     std::string out = named ? std::string(u.sysname) + " " + u.release + " " + u.machine : std::string("Linux");
-    // The distribution, as it names itself.
-    std::ifstream release("/etc/os-release");
-    for (std::string line; std::getline(release, line);) {
-        if (!line.starts_with("PRETTY_NAME=")) continue;
-        std::string name(trim(std::string_view(line).substr(12)));
-        if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front()) name = name.substr(1, name.size() - 2);
-        if (!name.empty()) out += " (" + name + ")";
-        break;
-    }
+    // The distribution, as it names itself (in a Flatpak or Steam's container both: the computer's, and the container's).
+    const auto text_of = [](const char* file) {
+        std::ifstream release(file);
+        return std::string(std::istreambuf_iterator<char>(release), {});
+    };
+    if (const std::string name = distribution_name(text_of("/etc/os-release"), text_of("/run/host/os-release")); !name.empty()) out += " (" + name + ")";
     return out;
 #endif
 }

@@ -2,6 +2,7 @@
 // Windows (as the linker's /STACK and --stack set the main thread's), pthread attributes elsewhere.
 #include "guest_thread.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -80,9 +81,30 @@ void* entry(void* arg) {
     return {};
 }
 
+std::atomic<int> g_refused{0};  // (refuse_guest_threads)
+
 }  // namespace
 
+void refuse_guest_threads(int starts) { g_refused = starts; }
+
 GuestThread::GuestThread(std::function<void()> fn) {
+    // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
+    int error = 0;
+    if (!start(std::move(fn), 21, error)) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(error));
+}
+
+GuestThread GuestThread::if_given(std::function<void()> fn, int tries) {
+    GuestThread thread;
+    int error = 0;
+    (void)thread.start(std::move(fn), tries, error);
+    return thread;
+}
+
+bool GuestThread::start(std::function<void()> fn, int most, int& error) {
+    if (g_refused.load(std::memory_order_relaxed) > 0 && g_refused.fetch_sub(1) > 0) {
+        error = EAGAIN;
+        return false;
+    }
     // Microsoft's runtime keeps the terminate handler per thread, so the new thread takes its maker's: an exception
     // nothing catches is then reported from a guest thread as from the first one.
     auto arg = std::make_unique<std::function<void()>>([handler = std::get_terminate(), fn = std::move(fn)] {
@@ -90,13 +112,15 @@ GuestThread::GuestThread(std::function<void()> fn) {
         fn();
     });
 #if defined(_WIN32)
-    // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
     uintptr_t h = 0;
-    for (int tries = 0; tries <= 20 && !h; ++tries) {
+    for (int tries = 0; tries < most && !h; ++tries) {
         if (tries) Sleep(100);
         h = _beginthreadex(nullptr, static_cast<unsigned>(kGuestStackBytes), entry, arg.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     }
-    if (!h) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(errno));
+    if (!h) {
+        error = errno;
+        return false;
+    }
     handle_ = reinterpret_cast<void*>(h);
 #else
     pthread_attr_t attr;
@@ -109,18 +133,21 @@ GuestThread::GuestThread(std::function<void()> fn) {
     const char* const priority = std::getenv("RR7_PRIORITY");
     if (!e && !(priority && std::strcmp(priority, "normal") == 0)) pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-    // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
     if (!e)
-        for (int tries = 0; tries <= 20; ++tries) {
+        for (int tries = 0; tries < most; ++tries) {
             if (tries) usleep(100'000);
             e = pthread_create(&handle_, &attr, entry, arg.get());
             if (e != EAGAIN && e != ENOMEM) break;
         }
     pthread_attr_destroy(&attr);
-    if (e) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(e));
+    if (e) {
+        error = e;
+        return false;
+    }
 #endif
     arg.release();  // the thread owns it now
     joinable_ = true;
+    return true;
 }
 
 GuestThread::GuestThread(GuestThread&& other) noexcept : handle_(std::exchange(other.handle_, {})), joinable_(std::exchange(other.joinable_, false)) {}

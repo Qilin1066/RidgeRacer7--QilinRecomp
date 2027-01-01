@@ -122,7 +122,10 @@ int main() {
         }
         check(!memory.populate(at, 0), "populate of nothing");
     }
-    check(rr7::program_memory() > mib, "the system says what memory the program has");
+    {
+        const std::vector<uint8_t> written(mib * 16, 1);  // (a program as small as this one may have less than a megabyte on a Mac)
+        check(written[mib * 9] == 1 && rr7::program_memory() > mib * 15, "the system says what memory the program has");
+    }
     check(call(352, {out}) == 0, "memory info");
     const uint32_t total = rr7::load32(out);
     check(total && rr7::load32(out + 4) == total, "initial budget");

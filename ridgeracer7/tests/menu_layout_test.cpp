@@ -48,6 +48,17 @@ int Display::player_of(uint32_t) const { return 2; }
 void Display::reset_player_order() {}
 std::string Display::test_wheel_force(uint32_t, bool) { return {}; }
 void Display::stop_wheel_force_test() {}
+uint32_t Display::last_pad() const { return 0; }
+bool Display::pads_used_within(uint64_t) const { return false; }
+std::vector<SDL_Gamepad*> Display::menu_pads() const { return {}; }
+std::vector<std::string> Display::unusable_pads() const { return {"Wireless Controller is connected, but its buttons aren't known here: a gamecontrollerdb.txt with a line for it, in the game's data folder, makes it work."}; }
+void Display::left_stick(float& x, float& y) const { x = y = 0; }
+void Display::right_stick(float& x, float& y) const { x = y = 0; }
+bool Display::has_joystick() const { return true; }
+PedalStep pedals_at = PedalStep::off;
+void Display::learn_pedals(bool on) { pedals_at = on ? PedalStep::let_go : PedalStep::off; }
+PedalStep Display::pedal_step() const { return pedals_at; }
+std::string Display::learnt_pedals() const { return "the pedals"; }
 bool Display::focused() const { return true; }
 bool Display::cursor_hidden() const { return false; }
 bool Display::fsr_available() const { return true; }
@@ -66,6 +77,11 @@ namespace rr7 {
 void request_pause(bool, PauseFor) {}
 bool held_at(HoldPoint) { return true; }
 void wait_for_flip(std::chrono::nanoseconds) {}
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+namespace phone {
+bool sparing() { return false; }
+}  // namespace phone
+#endif
 int sounds_played = 0;
 void play_test_sound() { ++sounds_played; }
 void renderer_set_anisotropy(uint32_t) {}
@@ -89,6 +105,22 @@ bool delete_screen(DeleteScreen& shown) {
     shown = deletion;
     return true;
 }
+PickScreen pick;  // the game's list to pick from, and its question: shown while their id isn't 0
+SystemDialog question;
+std::vector<std::string> pick_answers;
+std::vector<int32_t> dialog_answers;
+void pick_screen_drawn(bool) {}
+bool pick_screen(PickScreen& shown) {
+    if (pick.id && shown.id != pick.id) shown = pick;
+    return pick.id != 0;
+}
+void answer_pick_screen(uint64_t, const std::string& name) { pick_answers.push_back(name), pick.id = 0; }
+void system_dialog_drawn(bool) {}
+bool system_dialog(SystemDialog& shown) {
+    if (question.id) shown = question;
+    return question.id != 0;
+}
+void answer_dialog(uint64_t, int32_t button) { dialog_answers.push_back(button), question.id = 0; }
 void answer_delete_screen(uint64_t id, const std::string& save) {
     if (id == deletion.id) deletion_answers.push_back(save);
 }
@@ -228,6 +260,10 @@ struct MenuLayoutTest {
         asked("a save to delete");
         menu.deletion_ = {2, {}, "The save BLUS30001REPLAY01 couldn't be deleted (another program may have it open): it is as it was."};
         page("Delete saves, none", {}, &Menu::draw_deletion);
+        menu.pick_ = {1, true, {{"A", "A new save", true}, {"BLUS30001REPLAY01", "Replay Data, a long course's name in it, 2:31.123 (BLUS30001REPLAY01), saved 2026-12-22 18:04:05", false}}, 1};
+        page("Pick a save", {}, &Menu::draw_pick);
+        menu.dialog_ = {1, "There isn't enough free space on the hard disk. 2048 KB more are needed to save the game's data. Go on without saving?", true};
+        page("The console asks", {}, &Menu::draw_dialog);
         ::ImGui::DestroyContext();
     }
 
@@ -460,6 +496,7 @@ struct MenuLayoutTest {
         expect(shown_key_name("\xD0\xAF").empty() && shown_key_name("\xC3\x89") == "\xC3\x89" && shown_key_name(nullptr).empty(), "a key whose name the font can't show has its place's");
         expect(time_zone_words(-300) == "UTC-5:00" && time_zone_words(345) == "UTC+5:45" && time_zone_words(-15) == "UTC-0:15", "the time zone as the world writes it");
         expect(named_device("TV", {"Desk"}) == "TV (not connected)" && named_device("Desk", {"Desk"}) == "Desk", "a device that isn't there is said to be away");
+        expect(plain_path("\\\\?\\C:\\a\\b") == "C:\\a\\b" && plain_path("\\\\?\\UNC\\nas\\a") == "\\\\nas\\a" && plain_path("/home/a") == "/home/a", "a path as the player knows it");
         // The explanations' grey against the menu (94% of it) over a white picture: 4.5 to 1 is what small words need.
         ImGuiStyle style;
         menu_colours(style);
@@ -474,6 +511,96 @@ struct MenuLayoutTest {
         (void)qilin::widgets::Combo("Short", &value, kLong, 1);
         expect(::ImGui::GetItemRectSize().x >= ::ImGui::CalcTextSize(kLong[0]).x + ::ImGui::GetFrameHeight(), "a list shows its whole value");
         ::ImGui::End(), ::ImGui::Render();
+        ::ImGui::DestroyContext();
+        ++drawn;
+    }
+
+    // What the game asks by a list or a question of the console's, by a controller.
+    void screens() {
+        Settings s = default_settings();
+        s.menu_language = 1;
+        qilin::host::Display display({});
+        std::mutex queue;
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Ridge Racer 7", queue);
+        qilin::text::choose_language(1);
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        void (Menu::*draw)() = &Menu::draw_pick;
+        const auto frames = [&](int count) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                (menu.*draw)();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true), frames(2);
+            io.AddKeyEvent(key, false), frames(2);
+        };
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the game's screens: %s\n", what), ++failures;
+        };
+        const auto come_up = [&] {
+            menu.close_asked_ = false, menu.look_for_screens();
+            expect(menu.opening_, "the screen opens");
+            menu.opening_ = false, menu.open_ = menu.focus_next_ = true;  // (as tick() does once the game's frames stop)
+            ::ImGui::SetWindowFocus(nullptr), frames(5);
+        };
+        menu.ok_ = true;
+        const std::vector<PickableSave> saves{{"ONE", "One", false}, {"TWO", "Two", false}, {"NEW", "A new save", true}};
+        pick = {1, false, saves, 1}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers == std::vector<std::string>{"TWO"} && menu.close_asked_, "the first press loads the one the game's cursor is on");
+        menu.close();
+        expect(pick_answers.size() == 1, "answered once");
+        pick = {2, true, saves, 1}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 1 && ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 1, "writing over a save asks first");
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 1 && ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 0, "No first");
+        tap(ImGuiKey_GamepadFaceDown), tap(ImGuiKey_GamepadDpadRight), tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 2 && pick_answers.back() == "TWO", "and then writes over it");
+        menu.close();
+        pick = {3, true, saves, 2}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 3 && pick_answers.back() == "NEW", "a new one is written without a question");
+        menu.close();
+        pick = {4, false, saves, 0}, come_up();
+        tap(ImGuiKey_GamepadFaceRight);
+        expect(menu.close_asked_ && pick_answers.size() == 3, "B goes back");
+        menu.close();
+        expect(pick_answers.size() == 4 && pick_answers.back().empty(), "which the game is told");
+        draw = &Menu::draw_dialog;
+        question = {1, "Go on?", true}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(dialog_answers == std::vector<int32_t>{1} && menu.close_asked_, "the first press says Yes");
+        menu.close();
+        question = {2, "Go on?", true}, come_up();
+        tap(ImGuiKey_GamepadDpadRight), tap(ImGuiKey_GamepadFaceDown);
+        expect(dialog_answers.size() == 2 && dialog_answers.back() == 2, "the second answer says No");
+        menu.close();
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
+        question = {3, "Saved.", false}, come_up();
+        expect(!menu.close_asked_, "B held since before it came up answers nothing");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(2), tap(ImGuiKey_GamepadFaceRight);
+        menu.close();
+        expect(dialog_answers.size() == 3 && dialog_answers.back() == 3, "B backs out");
+        // The pedals, as the steps come.
+        draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
+        qilin::host::pedals_at = qilin::host::PedalStep::gas, frames(1);
+        expect(!menu.pedal_note_ && s.wheel_pedals.empty(), "nothing is set half-way");
+        qilin::host::pedals_at = qilin::host::PedalStep::done, frames(1);
+        expect(s.wheel_pedals == "the pedals" && qilin::host::pedals_at == qilin::host::PedalStep::off, "the pedals shown are kept");
+        menu.close();
         ::ImGui::DestroyContext();
         ++drawn;
     }
@@ -596,6 +723,7 @@ int main() {
     test.first_press();
     test.deleting();
     test.ways_back();
+    test.screens();
     (void)qilin::host::wait_for_files();  // (the settings the Display page saved, as the game's own end waits for them)
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;

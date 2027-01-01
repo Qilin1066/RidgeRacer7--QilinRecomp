@@ -214,7 +214,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // stays English).
     const std::set<std::string_view> unseen = {
         "SELECT", "START", "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
-        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms", "UTC%c%d:%02d",
+        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms", "UTC%c%d:%02d", "\\\\?\\UNC\\",
         "off", "native", "quality", "balanced", "performance", "auto", "edges", "middle", "stretched", "original", "custom", "cross", "circle",
         "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ", " Hz\nSettings not at their defaults:\n", "graphics device: ", "render resolution: ", "x active, ", "x configured\n", "aspect ratio: %.3f:1 active, %s configured\n",
         "x (as set; it takes effect at a start)\n", "frames captured: ", " (the settings menu was open: the paused picture)\n",
@@ -241,6 +241,15 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         }
     }
     check(shown > 130, "the menu's texts are found");
+    // And what the saves and the disc's files say by themselves.
+    for (const char* name : {"savedata.cpp", "fs.cpp"})
+        for (const Literal& each : literals(source(folder / name)))
+            if (each.before.ends_with("add_player_note(") && !covered(each.text) && !in_a_phrase(with_places(each.text)))
+                fail(std::string("no phrase for ") + name + " line " + std::to_string(each.line) + ": " + each.text);
+    // And what is said of the controllers.
+    for (const Literal& each : literals(source(folder / "pad_words_said.hpp")))
+        if (!each.before.ends_with("#include ") && has_words(each.text) && !covered(each.text) && !in_a_phrase(with_places(each.text)))
+            fail("no phrase for pad_words_said.hpp line " + std::to_string(each.line) + ": " + each.text);
     // The notices the main loop says through the menu.
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
@@ -261,7 +270,8 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         // (What stands in brackets is put together from its words.)
         while (longest.starts_with(' ') || longest.starts_with('(')) longest.remove_prefix(1);
         while (longest.ends_with(' ') || longest.ends_with(')') || longest.ends_with(';')) longest.remove_suffix(1);
-        bool said = all.find(longest) != std::string::npos;
+        // (A copy's label, whose words save_files.cpp puts in the middle: ", " + how + " ".)
+        bool said = all.find(longest) != std::string::npos || english == "{0}, deleted {1}" || english == "{0}, replaced {1}";
         for (std::size_t from = 0; !said && from + 14 <= longest.size(); ++from) said = all.find(longest.substr(from, 14)) != std::string::npos;
         if (!said) fail(std::string("in menu_phrases.inc but no longer in the code: ") + phrase.english);
     }
@@ -289,7 +299,7 @@ void test_messages() {
     is("This graphics device cannot use the requested render resolution. Using 2x.",
        "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
     is("A controller was disconnected: the game is paused. Connect it again, then close this menu.",
-       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen.");
+       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Verbinde ihn wieder und schließe dann dieses Menü.");
     is("Left Shift moved here from X.", "Umschalt links wurde von \"X\" hierher verschoben.");
     is("R moved here from X. X has nothing to press it now.", "R wurde von \"X\" hierher verschoben. X hat jetzt keine Taste mehr.");
 }

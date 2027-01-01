@@ -224,7 +224,7 @@ int main() {
               console.user_name == "Reiko",
           "the console's settings in the SDK's numbers (Japanese 0, circle 0)");
     const ConsoleSettings us = console_of(d);
-    check(us.language == 1 && us.enter_button == 1 && us.time_zone == 0, "by default, a US console: English (US) 1, cross 1");
+    check(us.language == 1 && us.enter_button == 1 && us.time_zone == kComputerTimeZone, "by default, a US console: English (US) 1, cross 1, in the computer's time zone");
     set_console_settings(console);
     check(console_settings().nickname == "Racing PS3", "the console's settings, given to the system");
     {

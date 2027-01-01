@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -31,6 +32,7 @@
 #include "qilin/host/menu_shortcut.hpp"
 #include "banner.hpp"
 #include "machine.hpp"
+#include "save_screens.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
 #include "menu_touch.hpp"
@@ -81,6 +83,7 @@ public:
     void pause_for(const std::string& why);
     // The game's Delete Data: the menu opens at the screen for it (savedata.cpp's delete_screen), and closes as the player goes
     // back. Each pass of the main loop.
+    void look_for_screens();
     void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
     void notify(const std::string& text, uint64_t ms = 20000);
@@ -135,6 +138,11 @@ private:
     // Fingers: the controller drawn on the screen (touch_controls.hpp), and the menu itself (menu_touch.hpp).
     bool finger(const SDL_Event& e);
     bool controller_connected() const;
+    bool controller_in_use() const;
+    void menu_controllers();
+    std::optional<std::vector<SDL_Gamepad*>> menu_pads_;  // as the backend was last told
+    void pedals();
+    const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now
     bool update_touch();        // once a picture: whether any of it shows
     void menu_finger_input();   // the menu's finger to ImGui, before its frame
@@ -183,6 +191,18 @@ private:
     DeleteScreen deletion_;
     uint64_t deletion_answered_ = 0;  // its id, once the player has answered it
     bool deleting_ = false, deletion_back_ = false;
+    // The list to pick a save from, and the system's own question, each in place of the pages too, until it is answered.
+    PickScreen pick_;
+    SystemDialog dialog_;
+    uint64_t pick_answered_ = 0, dialog_answered_ = 0;
+    bool picking_ = false, asking_ = false, screens_drawn_ = false;
+    std::string pick_name_, pick_label_;
+    void look_for_pick();
+    void look_for_dialog();
+    void draw_pick();
+    void draw_dialog();
+    void begin_screen(const char* name);
+    bool backed_out();       // B, newly pressed, with no question up
     std::string delete_save_;         // the one asked about
     bool delete_games_own_ = false;
     double delete_asked_at_ = 0;      // when, on ImGui's clock
@@ -235,7 +255,6 @@ private:
 #endif
     bool touch_last_ = false;       // the player's last input was a finger's
     bool pad_last_ = false;         // ... or a controller's, and which one's
-    uint32_t last_pad_ = 0;
     bool pad_menu_ = false;         // the menu was opened by one: it says which buttons work it
     // The game's own rate, for F3 beside the pictures made between its own: over the last second or so.
     uint64_t rate_from_ms_ = 0, rate_from_flips_ = 0;

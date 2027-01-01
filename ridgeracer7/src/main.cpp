@@ -1764,7 +1764,7 @@ int main(int argc, char** argv) {
                 rr7::answer_delete_screen(answered = asked.id, deletes ? asked.saves.front().name : std::string());
             }
         } else {
-            menu.look_for_deletion();
+            menu.look_for_screens();
         }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
         static const uint64_t capture_at = number_asked("RR7_CAPTURE", 0);

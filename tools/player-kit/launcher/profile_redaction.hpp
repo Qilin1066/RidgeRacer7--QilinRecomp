@@ -75,27 +75,55 @@ public:
 #endif
     }
 
-    bool active() const { return !profiles_.empty(); }
+    // Another folder whose place is the player's own affair (a game's data folder: "D:/Their Name/Games"), shown as
+    // `marker`. What lies in it is said by this name before the home folder is looked for.
+    void also(std::filesystem::path folder, const std::string& marker) {
+#ifdef _WIN32
+        // (Without Windows' long-path prefix, which a path in the text may have or not.)
+        std::wstring plain = folder.wstring();
+        if (plain.starts_with(L"\\\\?\\UNC\\")) plain.replace(0, 8, L"\\\\");
+        else if (plain.starts_with(L"\\\\?\\")) plain.erase(0, 4);
+        folder = plain;
+#endif
+        if (!folder.is_absolute()) return;
+        const std::vector<std::string> home = std::exchange(profiles_, {});
+        folder = folder.lexically_normal();
+        add(folder);
+#ifdef _WIN32
+        if (const std::wstring share = folder.wstring(); share.starts_with(L"\\\\")) add(std::filesystem::path(L"\\\\?\\UNC\\" + share.substr(2)));
+#endif
+        std::error_code ec;
+        if (const auto real = std::filesystem::canonical(folder, ec); !ec) add(real);
+        for (std::string& each : std::exchange(profiles_, home)) others_.push_back({std::move(each), marker});
+    }
+
+    bool active() const { return !profiles_.empty() || !others_.empty(); }
 
     // Include enough bytes before a truncated log tail to catch a path that
     // starts just before the cutoff, including a Windows long-path prefix.
     std::size_t lookbehind() const {
         std::size_t longest = 0;
         for (const std::string& profile : profiles_) longest = std::max(longest, profile.size() + 4);
+        for (const Other& other : others_) longest = std::max(longest, other.folder.size() + 4);
         return longest;
     }
 
     void redact(std::string& text) const {
-        for (const std::string& profile : profiles_) redact(text, profile);
+        for (const Other& other : others_) redact(text, other.folder, other.marker);
+        for (const std::string& profile : profiles_) redact(text, profile, kHome);
     }
 
 private:
-    static void redact(std::string& text, const std::string& profile) {
 #ifdef _WIN32
-        constexpr std::string_view marker = "%USERPROFILE%";
+    static constexpr std::string_view kHome = "%USERPROFILE%";
 #else
-        constexpr std::string_view marker = "~";
+    static constexpr std::string_view kHome = "~";
 #endif
+    struct Other {
+        std::string folder, marker;
+    };
+
+    static void redact(std::string& text, const std::string& profile, std::string_view marker) {
         std::string redacted;
         std::size_t copied = 0;
         for (std::size_t at = 0; at + profile.size() <= text.size();) {
@@ -164,6 +192,7 @@ private:
     }
 
     std::vector<std::string> profiles_;
+    std::vector<Other> others_;
 };
 
 }  // namespace qilin

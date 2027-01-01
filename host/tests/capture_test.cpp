@@ -494,6 +494,33 @@ int main() {
             std::error_code gone;
             std::filesystem::remove_all(folder, gone);
         }
+        {
+            // The data folder, which may be on another drive under the player's name, isn't named in the packed logs and texts.
+            const std::filesystem::path folder = dir / ("Some Name-" + tag);
+            std::filesystem::create_directory(folder);
+            const std::string named = folder.generic_string();
+            std::ofstream(folder / "game.crash.log", std::ios::binary) << "data in " << named << "/saves\n" << named << "x/other\n";
+            std::filesystem::path long_form = folder;
+#if defined(_WIN32)
+            long_form = L"\\\\?\\" + std::filesystem::path(folder).make_preferred().wstring();
+#endif
+            {
+                TarWriter tar(folder / "capture-1.tar");
+                tar.hide(long_form);
+                check(tar.add_text_file("c/game.crash.log", folder / "game.crash.log"), "the crash log is packed");
+                tar.add_text("c/info.txt", "Screenshot: " + folder.string() + "/shot.png\n");
+                check(tar.close(), "a capture with the data folder hidden");
+            }
+            std::ifstream in(folder / "capture-1.tar", std::ios::binary);
+            const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            in.close();
+            check(bytes.find("data in <data folder>/saves") != std::string::npos && bytes.find("Screenshot: <data folder>/shot.png") != std::string::npos &&
+                      bytes.find(named + "/") == std::string::npos,
+                  "the data folder isn't named in a capture");
+            check(bytes.find("Some Name-" + tag + "x/other") != std::string::npos, "a longer name is another folder's");
+            std::error_code gone;
+            std::filesystem::remove_all(folder, gone);
+        }
         CaptureFrames refused;
         check(refused.add(std::vector<uint8_t>(15), 2, 2) == CaptureFrames::Kept::none &&
                   refused.add(std::vector<uint8_t>(16), 0, 4) == CaptureFrames::Kept::none && refused.empty(),

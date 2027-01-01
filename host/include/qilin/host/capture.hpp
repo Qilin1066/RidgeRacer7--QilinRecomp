@@ -57,8 +57,8 @@ bool write_new_capture(const std::filesystem::path& file, const std::function<bo
 // Write and close a sibling temporary before replacing the destination file.
 bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
 
-// A text for others to read, without the name of the player's folder (ProfileRedaction).
-std::string without_profile(std::string text);
+// A text for others to read, without the names of the player's folder and of the game's data folder (ProfileRedaction).
+std::string without_folders(std::string text, const std::filesystem::path& data_folder);
 
 // Publish the archive on successful close without replacing an existing file.
 class TarWriter {
@@ -70,6 +70,8 @@ public:
 
     // Paths use / and must fit ustar's 100-byte name and optional 155-byte prefix.
     void add(const std::string& name, const void* data, size_t size);
+    // From now on a text's "<data folder>" is this one.
+    void hide(const std::filesystem::path& data_folder) { hidden_ = data_folder; }
     // Redact profile paths before writing diagnostic text.
     void add_text(const std::string& name, std::string text);
     bool add_text_file(const std::string& name, const std::filesystem::path& file);
@@ -84,6 +86,7 @@ private:
     bool pad(uint64_t size);
     std::filesystem::path file_;
     std::filesystem::path temporary_;
+    std::filesystem::path hidden_;
     std::FILE* out_ = nullptr;
     bool ok_ = false;
 };

@@ -306,19 +306,21 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
-std::string without_profile(std::string text) {
-    const qilin::ProfileRedaction privacy;
+std::string without_folders(std::string text, const std::filesystem::path& data_folder) {
+    qilin::ProfileRedaction privacy;
+    privacy.also(data_folder, "<data folder>");
     privacy.redact(text);
     return text;
 }
 
 void TarWriter::add_text(const std::string& name, std::string text) {
-    text = without_profile(std::move(text));
+    text = without_folders(std::move(text), hidden_);
     add(name, text.data(), text.size());
 }
 
 bool TarWriter::add_text_file(const std::string& name, const std::filesystem::path& file) {
-    const qilin::ProfileRedaction privacy;
+    qilin::ProfileRedaction privacy;
+    privacy.also(hidden_, "<data folder>");
     if (!privacy.active()) return add_file(name, file);
     if (!out_ || !ok_ || !valid_path(file)) return false;
     std::error_code ec;

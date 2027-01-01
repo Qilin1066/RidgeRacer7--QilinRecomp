@@ -52,6 +52,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
 - **Your eyes and ears** — brightness, contrast, gamma, saturation and an aid for colour blindness; mute on a key of your choice, mono, balance and a night mode
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
+- **Two players on a split screen** — Multi Battle (in Arcade) and Pair Time Attack (in Global Time Attack), with two controllers, or the keyboard, a steering wheel or a phone's touch controls and one
 - **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has; with force feedback, the game's own, where its driver offers it
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
@@ -74,7 +75,7 @@ Runs from start-up through its logos, title film and menus to its races, with th
 | Renderer (RSX on Vulkan 1.3) | 🔨 menus and races drawn; some drawing still wrong (`docs/runtime.md`) |
 | System libraries | 🔨 enough to reach a race; anything missing stops the game by name |
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
-| Controller | ✅ gamepad or keyboard, triggers with pressure |
+| Controller | ✅ gamepad or keyboard, triggers with pressure; a second controller for two players |
 | Thread scheduling | ✅ two core tokens handed out by the threads' priorities, waiters woken in the order their objects ask (`ridgeracer7/src/kernel_sched.hpp`) |
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, 60 native frames per second with optional interpolation up to 240 Hz, depending on the display and GPU, texture packs, scaling, anisotropic filtering, the game's motion blur on or off, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
 | CI | ✅ seven configurations, warnings as errors; the game itself needs your copy, so isn't built there |
@@ -183,6 +184,8 @@ Any gamepad works as the DualShock 3 (several at once all play it, together). On
 F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its render resolution, its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times, and F9 captures the next frames, the log and the settings into `captures/` for a bug report. The settings are kept in `ridgeracer7.ini`.
 
 In the game, the F1 menu's Controls page shows every control, and the first start shows a hint, both for the controller configuration in your save (the game's Options, Controller). A new save uses configuration A: accelerate with Cross (key Z), brake with Square (key A); configurations D and E accelerate with R2 and brake with L2.
+
+**Two players:** connect two controllers, press a button on player one's first and then on player two's, and choose Multi Battle in Arcade or Pair Time Attack in Global Time Attack. With one controller, set "Second player" on the Controls page to "The first controller (player one on the keyboard)": the controller is then player two's, and player one has the keyboard, or the touch controls on a phone. A steering wheel is always player one's. Everywhere else in the game every controller drives player one's car. "Reset automatic player order" lets you choose again who is who.
 
 Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`, or else `QILIN_SAVE_DIR` (the launcher's).
 

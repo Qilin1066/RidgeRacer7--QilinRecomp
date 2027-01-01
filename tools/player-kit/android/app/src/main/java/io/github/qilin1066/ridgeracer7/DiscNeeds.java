@@ -34,6 +34,9 @@ final class DiscNeeds {
         for (String file : FILES)
             if (file.regionMatches(true, 0, path, 0, path.length()) && (file.length() == path.length() || file.charAt(path.length()) == '/'))
                 return file.substring(place.length(), path.length());
+            else if (file.startsWith(DISC) && path.length() == file.length() + FIRST_PART.length() && file.regionMatches(true, 0, path, 0, file.length())
+                && path.substring(file.length()).matches("\\.666[0-9][0-9]"))
+                return file.substring(place.length()) + path.substring(file.length());  // (a split file's part)
         return listed;
     }
 

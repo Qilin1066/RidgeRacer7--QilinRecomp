@@ -86,12 +86,37 @@ final class SaveBackupTest {
         SaveBackup.restore(home, new ByteArrayInputStream(zip("BLJS10001GAME/GAME", "w mine", "BLJS10001GAME/PARAM.SFO", "sfo")));
         check(Files.readString(saves.resolve("BLJS10001GAME/GAME")).equals("w mine") && Files.readString(data).equals("pc"), "a save's folder alone: that save, and the others stay");
         check(!Files.exists(history.resolve("RACE/restore")), "an older copy asked for before doesn't take the restored save's place");
+        // The same backup again and again: kept once, and not at all where it is what stands there.
+        DiscImport.remove(history);
+        for (String text : new String[] {"a", "b", "a", "b", "b"}) SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", text)));
+        check(waiting(history.resolve("RACE"), "DATA").stream().sorted().collect(java.util.stream.Collectors.toList()).equals(java.util.List.of("a", "b", "pc")), "each save it replaced once");
+        DiscImport.remove(history);
+        Files.createDirectories(history.resolve("RACE/1"));
+        Files.writeString(history.resolve("RACE/1/DATA"), "b");
+        SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", "a")));
+        check(waiting(history.resolve("RACE"), "DATA").isEmpty(), "nor one that is the newest copy");
+        // Version 0.19 left the saves it had set aside: a request made since then isn't an older one.
+        Files.createDirectories(history.resolve("RACE/restore"));
+        Files.createDirectories(home.toPath().resolve("savedata.before-restore/RACE"));
+        Files.writeString(home.toPath().resolve("savedata.before-restore/RACE/DATA"), "from 0.19");
+        SaveBackup.recover(home);
+        check(Files.exists(history.resolve("RACE/restore")) && waiting(history.resolve("RACE"), "DATA").equals(java.util.List.of("from 0.19")), "what was asked of Save recovery stays after an update");
+        // On the storage itself before they take the place of the saves there.
+        java.util.List<String> forced = new java.util.ArrayList<>();
+        Durable.forced = file -> forced.add(file.getParent().getFileName() + "/" + file.getFileName());
+        boolean[] before = {false};
+        SaveBackup.step = what -> { if (what.equals("unpacked")) before[0] = forced.contains("RACE/DATA"); };
+        SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", "pc")));
+        Durable.forced = file -> {};
+        SaveBackup.step = what -> {};
+        check(before[0], "the restored saves are on the storage before anything is moved");
         // The phone goes off after each step: the saves are the old ones or the new, whole, and the old ones are never lost.
-        String[] steps = {"unpacked", "set aside", "in place", "kept RACE"};
+        String[] steps = {"unpacked", "begun", "set aside", "in place", "kept RACE"};
         for (String at : steps) {
             DiscImport.remove(home.toPath().getParent().getParent().getParent());
             Files.createDirectories(data.getParent());
             Files.writeString(data, "before");
+            Files.createDirectories(history.resolve("RACE/restore"));
             final File there = home;
             SaveBackup.step = what -> {
                 if (!what.equals(at)) return;
@@ -104,10 +129,11 @@ final class SaveBackupTest {
             File off = Path.of(args[0], "off/dev_hdd0/home/00000001").toFile();
             SaveBackup.recover(off);
             String now = Files.readString(off.toPath().resolve("savedata/RACE/DATA"));
-            boolean old = at.equals("unpacked") || at.equals("set aside");
+            boolean old = at.equals("unpacked") || at.equals("begun") || at.equals("set aside");
+            check(Files.exists(Path.of(args[0], "off/save-history/RACE/restore")) == old, "what was asked before goes with the saves it was asked for, off at " + at);
             check(now.equals(old ? "before" : "after"), "the phone off at \"" + at + "\": " + now);
             check(old || waiting(Path.of(args[0], "off/save-history/RACE"), "DATA").equals(java.util.List.of("before")), "the saves before are kept, off at " + at);
-            check(!Files.exists(off.toPath().resolve("savedata.restoring")) && !Files.exists(off.toPath().resolve("savedata.before-restore")), "nothing left over, off at " + at);
+            check(!Files.exists(off.toPath().resolve("savedata.restoring")) && !Files.exists(off.toPath().resolve("savedata.before-restore")) && !Files.exists(off.toPath().resolve("savedata.restore-begun")), "nothing left over, off at " + at);
         }
         System.out.println("SaveBackupTest: ok");
     }

@@ -128,8 +128,11 @@ final class LauncherRulesTest {
         check(DiscImport.complete(disc), "a whole copy");
         Files.move(disc.resolve("PS3_GAME/USRDIR/RR7.DAT"), disc.resolve("PS3_GAME/USRDIR/RR7.DAT.66600"));
         check(DiscImport.complete(disc), "one with the archive in parts");
+        check(DiscNeeds.name("PS3_GAME/USRDIR/", "rr7.dat.66600").equals("RR7.DAT.66600") && DiscNeeds.name("PS3_GAME/USRDIR/", "Rr7.Dat.66601").equals("RR7.DAT.66601")
+            && DiscNeeds.name("PS3_GAME/USRDIR/", "rr7.dat.66600x").equals("rr7.dat.66600x") && DiscNeeds.name("PS3_GAME/USRDIR/", "other.66600").equals("other.66600"),
+            "parts in other letters are copied under the names looked for, or a good copy is thrown away");
         Files.write(disc.resolve("PS3_GAME/USRDIR/intro.pam"), new byte[0]);
-        check(!DiscImport.complete(disc), "one with an empty film isn't");
+        check(!DiscImport.complete(disc) && DiscImport.missing(disc).equals("PS3_GAME/USRDIR/intro.pam"), "one with an empty film isn't, and it is named");
         Files.writeString(disc.resolve("PS3_GAME/USRDIR/intro.pam"), "x");
         Files.delete(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"));
         check(!DiscImport.complete(disc) && DiscImport.anything(disc), "a removal's rest is seen");

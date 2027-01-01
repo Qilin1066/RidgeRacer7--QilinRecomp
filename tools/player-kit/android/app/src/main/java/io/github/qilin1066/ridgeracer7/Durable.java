@@ -26,6 +26,9 @@ final class Durable {
     // How long a step waits before it is started again, for Android to have its memory back (shorter in the tests).
     private static final long PAUSE = Long.getLong("qilin.pause", 5000);
 
+    // Each file forced (the tests: what is on the storage before something takes its place).
+    static java.util.function.Consumer<Path> forced = file -> {};
+
     private Durable() {}
 
     private static List<Path> files(Path place) throws IOException {
@@ -41,6 +44,7 @@ final class Durable {
         for (Path file : files(place))
             try (FileChannel written = FileChannel.open(file, StandardOpenOption.READ)) {
                 written.force(true);
+                forced.accept(file);
             }
     }
 

@@ -61,10 +61,13 @@ final class DiscImport {
         return Files.exists(path, LinkOption.NOFOLLOW_LINKS);
     }
 
-    static boolean complete(Path disc) {
+    static boolean complete(Path disc) { return missing(disc) == null; }
+
+    // The first of the game's files that isn't there, or is empty; null if all are.
+    static String missing(Path disc) {
         for (String file : DiscNeeds.FILES)
-            if (!nonemptyFile(disc.resolve(file)) && !nonemptyFile(disc.resolve(file + DiscNeeds.FIRST_PART))) return false;
-        return true;
+            if (!nonemptyFile(disc.resolve(file)) && !nonemptyFile(disc.resolve(file + DiscNeeds.FIRST_PART))) return file;
+        return null;
     }
 
     private static boolean nonemptyFile(Path path) {

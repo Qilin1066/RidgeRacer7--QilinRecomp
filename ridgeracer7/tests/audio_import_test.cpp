@@ -17,6 +17,7 @@
 #include "kernel.hpp"
 #include "pause.hpp"
 #include "qilin/host/audio.hpp"
+#include "sound_calls.hpp"
 
 namespace {
 using namespace std::chrono_literals;
@@ -96,7 +97,9 @@ void store64(uint32_t at, uint64_t value) {
     store32(at + 4, static_cast<uint32_t>(value));
 }
 bool pause_requested() { return paused.load() || quick_pause == QuickPause::requested; }
-bool hold_while_paused(HoldPoint) {
+std::atomic<bool> woken{false}, seen_closed{false}, seen_open{false};
+void wake_held(HoldPoint) { woken = true; }
+bool held_for(HoldPoint, std::chrono::milliseconds most) {
     if (quick_pause == QuickPause::requested) {
         // The release arrived after the fade but before the mixer could park.
         check(wait_for([] { return watched_output->queue_depth() == size_t{0}; }), "host audio drains after the fade");
@@ -105,9 +108,12 @@ bool hold_while_paused(HoldPoint) {
         return false;
     }
     parked = true;
-    while (paused) std::this_thread::yield();  // (std::atomic::wait isn't there before macOS 11)
+    const auto until = std::chrono::steady_clock::now() + most;
+    if (watched_output) (watched_output->playing() ? seen_open : seen_closed) = true;
+    while (paused && !woken.exchange(false) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+    if (paused) return true;
     parked = false;
-    return true;
+    return false;
 }
 uint32_t event_queue_by_key(uint64_t number) { return number == key ? live_queue.load() : 0; }
 uint64_t send_event(uint32_t queue, const Event&) {
@@ -137,6 +143,38 @@ int main(int argc, char** argv) {
         quick_pause = QuickPause::requested;
         check(wait_for([] { return quick_pause == QuickPause::checked; }) && queued_on_resume > rr7::audio::kBlockSamples,
               "a quickly released pause primes the host queue on the first resumed block");
+        std::_Exit(0);
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "long-pause") {
+        paused = false;
+        rr7::set_audio_rest_after(100);
+        rr7::set_audio_output([] {
+            auto out = std::make_unique<qilin::host::AudioOut>(48000);
+            check(out->playing(), "the dummy output starts");
+            watched_output = out.get();
+            return out;
+        });
+        live_queue = 5;
+        check(call("cellAudioInit") == 0 && call("cellAudioSetNotifyEventQueue", key) == 0, "start the audio mixer");
+        check(wait_for([] { return deliveries.load() >= 4; }), "the mixer runs before the pause");
+        paused = true;
+        check(wait_for([] { return rr7::seen_closed.load(); }), "the device is closed after a while of pause");
+        rr7::seen_open = false;
+        rr7::play_test_sound();
+        check(wait_for([] { return rr7::seen_open.load(); }), "the test sound opens it, while the game stays paused");
+        check(wait_for([] { return deliveries.load() > 0; }) && parked, "the game is still held");
+        rr7::seen_closed = false;
+        check(wait_for([] { return rr7::seen_closed.load(); }), "and it is closed again after it");
+        const uint32_t before = deliveries;
+        paused = false;
+        check(wait_for([&] { return deliveries.load() > before + 20; }), "the game goes on after the pause");
+        quick_pause = QuickPause::first_block;  // (looked at on the mixer's thread, which the output belongs to)
+        check(wait_for([] { return quick_pause == QuickPause::checked; }), "blocks are put");
+        check(wait_for([] {
+                  if (queued_on_resume > 0) return true;
+                  quick_pause = QuickPause::second_block;
+                  return false;
+              }), "and the device plays them again");
         std::_Exit(0);
     }
     if (argc > 1 && std::string_view(argv[1]) == "failed-output") {

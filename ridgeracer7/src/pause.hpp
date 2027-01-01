@@ -43,6 +43,11 @@ inline bool frames_held() { return held_at(HoldPoint::flip); }
 // asked for, or else waits until it's over. True if it waited.
 bool hold_while_paused(HoldPoint where);
 
+// The same, but for `most` at the longest, or until wake_held: true if the pause still goes on then (and the thread, held
+// until it is back here, has something else to see to).
+bool held_for(HoldPoint where, std::chrono::milliseconds most);
+void wake_held(HoldPoint where);
+
 // From the window's thread, with nothing to do: until the game hands over another flip's picture (its thread comes to
 // HoldPoint::flip), or `most` is over. At once if one came since the last call.
 void wait_for_flip(std::chrono::nanoseconds most);

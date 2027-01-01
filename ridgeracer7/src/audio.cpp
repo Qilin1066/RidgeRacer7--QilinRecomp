@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <system_error>
 #include <vector>
@@ -58,6 +59,8 @@
 #include "qilin/host/audio_cushion.hpp"
 #include "qilin/host/audio_pacer.hpp"
 #include "qilin/rt/report.hpp"
+#include "sound_calls.hpp"
+#include "test_sound.hpp"
 
 namespace rr7 {
 
@@ -104,6 +107,13 @@ std::atomic<uint32_t> g_volume{100};
 // Mono, night mode and the balance (set_audio_shape) in one word: bit 9 mono, bit 8 night, the balance + 100 below.
 std::atomic<uint32_t> g_shape{100};
 qilin::host::AudioShape shape_of(uint32_t word) { return {(word & 0x200) != 0, (word & 0x100) != 0, static_cast<int>(word & 0xff) - 100}; }
+// Another device asked for (set_audio_device), and how many times one was; and the test sound (play_test_sound).
+std::mutex g_device_mutex;
+std::optional<std::string> g_device;
+std::atomic<uint32_t> g_devices_asked{0}, g_tests_asked{0};
+// The device is closed after so long a pause: open, though silent, it keeps the computer from sleeping and a wireless
+// headset's or a phone's sound awake.
+std::atomic<uint32_t> g_rest_after_ms{30'000};
 bool g_output_set = false;
 std::once_flag g_started;
 const bool g_verbose = std::getenv("RR7_AUDIO_VERBOSE") != nullptr;
@@ -215,8 +225,23 @@ void mixer() {
     const auto log_notes = [&] {
         if (!out) return;
         for (const std::string& note : out->take_notes()) qilin::rt::log("%s", note.c_str());
+        if (const std::string line = out->take_device_line(); !line.empty()) qilin::rt::log("%s", line.c_str());
     };
     log_notes();
+    // The settings, taken up when they have changed.
+    uint32_t devices_asked = 0, tests_asked = g_tests_asked.load(std::memory_order_relaxed);
+    audio::TestSound test;
+    const auto take_settings = [&] {
+        if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
+            volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
+        if (const uint32_t asked = g_shape.load(std::memory_order_relaxed); out && asked != shape) shape = asked, out->set_shape(shape_of(shape));
+        if (const uint32_t asked = g_devices_asked.load(std::memory_order_acquire); asked != devices_asked) {
+            devices_asked = asked;
+            const std::lock_guard lock(g_device_mutex);
+            if (out && g_device) out->set_device(*g_device);
+        }
+        if (const uint32_t asked = g_tests_asked.load(std::memory_order_relaxed); asked != tests_asked) tests_asked = asked, test.start();
+    };
     qilin::host::AudioPacer::Config config;
     config.period_ns = int64_t{1'000'000'000} * kBlockSamples / kRate;  // (5,333,333 ns: 62 parts in a billion short, which the trim takes up)
     config.block_frames = kBlockSamples;
@@ -233,6 +258,38 @@ void mixer() {
     static constexpr std::array<int16_t, kBlockSamples * 2> silence{};
     Counts second;
     int64_t next_report = now_ns() + 1'000'000'000;
+    std::array<int16_t, 2> last{};  // the last frame of the game's played
+    // The card's request, once it has made some (its buffer's size was only a guess): the target follows it (not
+    // the few frames a resampler's margin may add or take).
+    const auto follow_card = [&](size_t now_pull) {
+        pull = now_pull;
+        config.target_frames = target_for(pull);
+        pacer.set_target_frames(config.target_frames);
+        qilin::rt::log("sound: the card takes %zu frames at a time; %.0f frames (%.1f ms) are kept queued for it", pull, config.target_frames,
+                       config.target_frames * 1000.0 / kRate);
+    };
+    // The test sound while the game is paused: nothing else plays, and the card's queue alone sets the pace.
+    const auto play_held_test = [&] {
+        const int64_t give_up = now_ns() + 3'000'000'000;  // (on a device that won't open)
+        for (bool first = true; test.playing() && pause_requested();) {
+            take_settings();
+            const auto queued = out->queue_depth();
+            if (!queued || out->changing()) {
+                if (now_ns() > give_up) return test.stop();
+                out->put(nullptr, 0);
+                first = true;
+            }
+            if (!queued || out->changing() || static_cast<double>(*queued) >= config.target_frames) {
+                qilin::host::sleep_precisely_until(Clock::now() + std::chrono::milliseconds(3));
+                continue;
+            }
+            samples.fill(0);
+            test.add(samples.data(), kBlockSamples);
+            out->put(samples.data(), kBlockSamples, first ? static_cast<size_t>(config.target_frames) : 0);
+            first = false;
+        }
+        out->fade_out();
+    };
     bool fade_in = false, prime = true;  // (the card's queue is primed with silence at the start, after a pause or a stall)
     pacer.reset(now_ns());
     for (;;) {
@@ -241,7 +298,25 @@ void mixer() {
         // a fade to silence first, and the schedule starts again afterwards, the first block faded in.
         if (pause_requested()) {
             if (out) out->fade_out();
-            hold_while_paused(HoldPoint::sound);
+            test.stop();
+            const auto rest_after = [] { return std::chrono::milliseconds(g_rest_after_ms.load(std::memory_order_relaxed)); };
+            auto rest_at = Clock::now() + rest_after();
+            bool resting = false;
+            for (;;) {
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(rest_at - Clock::now());
+                if (!held_for(HoldPoint::sound, resting ? std::chrono::hours(1) : std::max(left, std::chrono::milliseconds(0)))) break;
+                take_settings();
+                if (out && test.playing()) {
+                    play_held_test();
+                    log_notes();
+                    rest_at = Clock::now() + rest_after(), resting = false;
+                } else if (out && !resting && Clock::now() >= rest_at) {
+                    out->rest();
+                    resting = true;
+                }
+            }
+            test.stop();
+            last = {};
             // The fade still ran if the pause was released before this thread could park.
             const int64_t resumed = now_ns();
             pacer.reset(resumed);
@@ -263,21 +338,30 @@ void mixer() {
             qilin::host::sleep_precisely_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(step.until))));
             continue;
         }
-        if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
-            volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
-        if (const uint32_t asked = g_shape.load(std::memory_order_relaxed); out && asked != shape) shape = asked, out->set_shape(shape_of(shape));
+        take_settings();
         if (const uint32_t asked = g_extra_ms.load(std::memory_order_relaxed); out && asked != extra_ms) {
             extra_ms = asked;
             config.target_frames = target_for(pull);
             pacer.set_target_frames(config.target_frames);
         }
         second.missed += taken.missed;
+        // (After a pause, a stall or a block that never came, the first is faded in.)
         const int16_t* pcm = silence.data();
         if (taken.mixed) {
             second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
             pcm = samples.data();
+            last = {samples[2 * kBlockSamples - 2], samples[2 * kBlockSamples - 1]};
+        } else if (last != std::array<int16_t, 2>{}) {
+            audio::fade_from(last[0], last[1], samples.data(), kBlockSamples);
+            pcm = samples.data();
+            last = {};
         }
-        fade_in = false;
+        fade_in = !taken.mixed;
+        if (test.playing()) {
+            if (pcm == silence.data()) samples.fill(0);
+            test.add(samples.data(), kBlockSamples);
+            pcm = samples.data();
+        }
         std::optional<double> queued;
         if (out) {
             out->put(pcm, kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
@@ -286,6 +370,20 @@ void mixer() {
         }
         const int64_t now = now_ns();
         prime = pacer.taken(now, step.forced, queued);
+        fade_in = fade_in || prime;
+        // A card that takes more at a time than the one before it (the system went over to a headset): what it needs is
+        // queued at once. Looked at with the rest once a second, it ran dry at each request until then.
+        if (const size_t now_pull = out ? out->pull_frames() : 0; now_pull > pull + 32) {
+            follow_card(now_pull);
+            if (queued && *queued < static_cast<double>(now_pull + kBlockSamples)) {
+                if (last != std::array<int16_t, 2>{}) {  // (silence comes next: down to it first)
+                    audio::fade_from(last[0], last[1], samples.data(), kBlockSamples);
+                    out->put(samples.data(), kBlockSamples);
+                    last = {};
+                }
+                prime = fade_in = true;
+            }
+        }
         if (now < next_report) continue;
 
         // Once a second: what went wrong, if anything.
@@ -311,15 +409,8 @@ void mixer() {
                 config.target_frames = target_for(pull);
                 pacer.set_target_frames(config.target_frames);
             }
-            // The card's request, once it has made some (its buffer's size was only a guess): the target follows it (not
-            // the few frames a resampler's margin may add or take).
-            if (const size_t now_pull = out->pull_frames(); now_pull > pull + 32 || now_pull + 32 < pull) {
-                pull = now_pull;
-                config.target_frames = target_for(pull);
-                pacer.set_target_frames(config.target_frames);
-                qilin::rt::log("sound: the card takes %zu frames at a time; %.0f frames (%.1f ms) are kept queued for it", pull, config.target_frames,
-                               config.target_frames * 1000.0 / kRate);
-            }
+            // (A card that takes less at a time: less is kept queued.)
+            if (const size_t now_pull = out->pull_frames(); now_pull + 32 < pull) follow_card(now_pull);
         }
         if (g_verbose || troubled(second)) log_counts("", second);
         if (g_verbose && p.queue_readings)
@@ -547,6 +638,23 @@ void set_audio_volume(unsigned percent, bool muted) {
 
 void set_audio_shape(bool mono, bool night, int balance) {
     g_shape.store(static_cast<uint32_t>(std::clamp(balance, -100, 100) + 100) | (night ? 0x100u : 0u) | (mono ? 0x200u : 0u), std::memory_order_relaxed);
+}
+
+void set_audio_device(const std::string& name) {
+    {
+        const std::lock_guard lock(g_device_mutex);
+        if (g_device == name) return;
+        g_device = name;
+        g_devices_asked.fetch_add(1, std::memory_order_release);
+    }
+    wake_held(HoldPoint::sound);
+}
+
+void set_audio_rest_after(unsigned ms) { g_rest_after_ms.store(ms, std::memory_order_relaxed); }
+
+void play_test_sound() {
+    g_tests_asked.fetch_add(1, std::memory_order_relaxed);
+    wake_held(HoldPoint::sound);
 }
 
 void set_audio_extra_latency(unsigned ms) { g_extra_ms.store(std::min(ms, 100u), std::memory_order_relaxed); }

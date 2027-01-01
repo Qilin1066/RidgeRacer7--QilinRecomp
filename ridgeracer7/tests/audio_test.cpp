@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "audio_blocks.hpp"
+#include "test_sound.hpp"
 #include "qilin/host/audio_pacer.hpp"
 
 namespace {
@@ -427,6 +428,36 @@ void blocks() {
         for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(static_cast<float>(pair[j]) * 32767.0f);
     }
     check(same, "PCM rounding agrees on ties and adjacent values");
+
+    // A block that never came between two loud ones: no step between neighbouring samples larger than the ramp's, where
+    // zeroes made one of full height at each end.
+    {
+        std::array<int16_t, 3 * 512> around{};
+        mix.fill(0.9);
+        audio::to_s16(mix.data(), around.data(), 256);
+        audio::fade_from(around[510], around[511], around.data() + 512, 256);
+        audio::to_s16(mix.data(), around.data() + 1024, 256, 1);
+        int step = 0;
+        for (size_t i = 2; i < around.size(); ++i) step = std::max(step, std::abs(around[i] - around[i - 2]));
+        check(step <= 32767 / 256 + 2 && around[1022] == 0 && around[1023] == 0, "a missed block has no click at either end");
+    }
+    // The menu's test sound: left, right, both, without a step, and over by itself.
+    {
+        audio::TestSound test;
+        check(!test.playing(), "silent until asked for");
+        test.start();
+        std::vector<int16_t> lr(2 * (audio::TestSound::kLength + 512));
+        for (size_t at = 0; at < lr.size() / 2; at += 256) test.add(lr.data() + 2 * at, 256);
+        const auto loudest = [&](uint32_t note, uint32_t side) {
+            int most = 0;
+            for (uint32_t i = 0; i < audio::TestSound::kNote; ++i)
+                most = std::max(most, std::abs(int{lr[2 * (note * (audio::TestSound::kNote + audio::TestSound::kGap) + i) + side]}));
+            return most;
+        };
+        check(!test.playing() && loudest(0, 0) > 8000 && loudest(0, 1) == 0 && loudest(1, 0) == 0 && loudest(1, 1) > 8000 && loudest(2, 0) > 8000 &&
+                  loudest(2, 1) > 8000,
+              "left, right, then both");
+    }
 
     const double tail[]{0, 0.5, -0.5, 1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
     std::array<int16_t, 7> odd{};

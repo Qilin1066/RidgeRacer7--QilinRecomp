@@ -46,7 +46,7 @@ Your saves, settings and texture packs are in the data folder, which no update t
 
 | Message | What to do |
 |---|---|
-| "no Vulkan loader was found", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
+| "no working graphics driver with Vulkan", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
 | "This account may not use the graphics card" (Linux) | Add your account to the groups `render` and `video` (`sudo usermod -aG render,video $USER`), then log in again. |
 | "This game was built from ..., but ... is ...'s program" | The folder now holds another disc's `EBOOT.elf`. Choose the folder again and build. |
 | "can't be opened", "can't be read" with a file's name | The game folder's drive isn't connected, the file is held by another program, or the copy is damaged. |

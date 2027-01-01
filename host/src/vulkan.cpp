@@ -370,6 +370,21 @@ static void let_go_of_instance(VkInstance instance) {
     if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
 }
 
+std::string no_driver(const std::string& why) {
+    return "This computer has no working graphics driver with Vulkan" + (why.empty() ? std::string() : " (" + why + ")") +
+           ", which the game draws with. "
+#if defined(_WIN32)
+           "Install the newest driver for your graphics card from its maker (NVIDIA, AMD, Intel or Qualcomm), restart the computer and start the game again."
+#elif defined(__APPLE__)
+           "MoltenVK, which comes with the game, is missing or damaged: download the game's files again."
+#elif defined(__ANDROID__)
+           "An update of the phone's system may bring one."
+#else
+           "Install your distribution's Vulkan driver (Mesa's Vulkan drivers for AMD and Intel, NVIDIA's own for its cards) and start the game again."
+#endif
+        ;
+}
+
 void Gpu::forget_refusals() { g_not_starting.clear(); }
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
@@ -378,7 +393,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     volkInitializeCustom(moltenvk_loader());  // linked in: nothing to look for
 #else
     if (volkInitialize() != VK_SUCCESS)
-        die("no Vulkan loader was found: install your GPU's Vulkan 1.3 driver (on macOS, MoltenVK)");
+        die("%s", no_driver("no Vulkan loader was found").c_str());
 #endif
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
         die("the Vulkan loader is older than 1.3: update your GPU driver");
@@ -445,7 +460,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = static_cast<uint32_t>(ext.size());
     ici.ppEnabledExtensionNames = ext.data();
-    check(vkCreateInstance(&ici, nullptr, &g.instance), "vkCreateInstance");
+    const VkResult instance = vkCreateInstance(&ici, nullptr, &g.instance);
+    if (instance == VK_ERROR_INCOMPATIBLE_DRIVER) die("%s", no_driver("").c_str());  // (the loader found none that starts)
+    check(instance, "vkCreateInstance");
     volkLoadInstance(g.instance);
 
     if (make_surface) {
@@ -461,6 +478,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     }), "vkEnumeratePhysicalDevices");
     std::string rejected;
     int best_score = -1;
+    VkDeviceSize best_memory = 0;
     // (Two cards of one model are told apart, "(2)" after the second's name: the second couldn't be chosen.)
     std::vector<std::string> names;
     for (VkPhysicalDevice pd : devices) {
@@ -525,17 +543,20 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                           // was chosen, at a few frames a second.)
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0
                                                                         : 1;
-        if (score > best_score) {
-            best_score = score;
+        VkPhysicalDeviceMemoryProperties memory;
+        vkGetPhysicalDeviceMemoryProperties(pd, &memory);
+        if (const VkDeviceSize own = detail::own_memory(memory); detail::better_device(score, own, best_score, best_memory)) {
+            best_score = score, best_memory = own;
             g.physical = pd;
             g.family = static_cast<uint32_t>(family);
             g.properties = p;
             g.name = device_name;
         }
     }
+    if (devices.empty()) die("%s", no_driver("").c_str());
     if (!g.physical)
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
-            rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
+            rejected.c_str());
     {
         // The driver as its maker numbers it ("NVIDIA 566.36"), the Vulkan it gives, and the loader's.
         VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};

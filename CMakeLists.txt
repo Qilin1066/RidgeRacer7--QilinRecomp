@@ -573,9 +573,13 @@ if(QILIN_HOST)
     # (exit 77) where there's no Vulkan 1.3 device; CI's Linux jobs have Mesa's and
     # set QILIN_REQUIRE_GRAPHICS, which makes a skip a failure.
     add_executable(qilin_vktest host/tests/vktest.cpp)
-    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    # A computer without a graphics driver (the loader is pointed at none): the player is told what to install.
+    add_test(NAME qilin_vktest_no_driver COMMAND qilin_vktest --no-driver)
+    set_tests_properties(qilin_vktest_no_driver PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "VK_DRIVER_FILES=no-such-driver.json;VK_ICD_FILENAMES=no-such-driver.json")
     if(WIN32 OR (UNIX AND NOT APPLE AND NOT ANDROID))
         # A window's surface lost, its device lost, and its screen gone to another device: made again each time. The window is
         # never shown. (Skipped where there is none to be had, or no device that draws to one.)

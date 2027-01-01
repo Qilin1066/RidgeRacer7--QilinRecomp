@@ -57,6 +57,8 @@ public:
     Attempt(const Attempt&) = delete;
     Attempt& operator=(const Attempt&) = delete;
 };
+// What a player is told who has no graphics driver to draw with, and what to do; `why`: what was missing, if known.
+std::string no_driver(const std::string& why);
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.

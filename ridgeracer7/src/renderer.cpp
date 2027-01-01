@@ -7027,6 +7027,7 @@ static void draw_now(const Draw& d) {
     VkRect2D scissor{};
     std::array<float, 8> vertex_push{};
     float shift_x = 0.0f, shift_y = 0.0f;  // (the HUD's, in the viewport's pixels)
+    EdgeFit fit;                           // (a whole picture's, to the screen's edges)
     const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * r.area_xk)); };
     if (!same_window) {
         if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
@@ -7075,6 +7076,8 @@ static void draw_now(const Draw& d) {
             // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
             // menu on it together in the middle.)
             if (!r.replaying && g_hud.now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud.now.push_back(place);
+            if (!d.indexed) fit = whole_picture_fit(place, d.count, d.color.width, d.color.height);
+            if (target.wide) fit.scale_x = 1.0f, fit.move_x = 0.0f;  // (in the middle there, if not stretched)
             int side = 0, end = 0;
             if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) g_hud.side(place, side, end);
             if (side != 0) {
@@ -7174,6 +7177,10 @@ static void draw_now(const Draw& d) {
     }
     if (!same_window) {
         VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
+        if (fit.any()) {
+            viewport.x += fit.move_x * viewport.width, viewport.y += fit.move_y * viewport.height;
+            viewport.width *= fit.scale_x, viewport.height *= fit.scale_y;
+        }
         if (scene) {
             // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
             const Fsr3State& f = r.fsr3;

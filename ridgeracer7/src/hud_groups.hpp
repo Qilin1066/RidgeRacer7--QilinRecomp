@@ -18,6 +18,30 @@ struct HudRect {
 };
 inline constexpr float kHudMiddle = 0.2f;  // (a group reaching into the middle fifth is the middle's: a message, a menu)
 inline constexpr float kHudNear = 0.02f;   // (draws this near each other, or nearer, are one group)
+// The game lays its 2D out on 1280 by 720, half a pixel to the right and up: three quarters of one of its 1920 by 1080. Its films,
+// the menus' backdrops and the fades so end short of the picture's left and bottom edges, by a line of black that a television hid
+// behind its frame and a monitor shows. Where a rectangle of four corners is meant to span the picture, from side to side and from top
+// to bottom, none of its edges more than a pixel short of it: what its viewport is made larger by and moved by, in the viewport's sizes, to end there.
+struct EdgeFit {
+    float scale_x = 1, scale_y = 1, move_x = 0, move_y = 0;
+    bool any() const { return scale_x != 1 || scale_y != 1 || move_x != 0 || move_y != 0; }
+};
+inline EdgeFit whole_picture_fit(const HudRect& place, uint32_t vertices, uint32_t width, uint32_t height) {
+    EdgeFit fit;
+    if (vertices != 4 || !width || !height) return fit;
+    const auto near_edges = [](float low, float high, uint32_t size) {
+        const float pixel = 2.0f / static_cast<float>(size);
+        return low + 1 <= pixel && 1 - high <= pixel;
+    };
+    if (!near_edges(place.x0, place.x1, width) || !near_edges(place.y0, place.y1, height)) return fit;
+    const auto along = [](float low, float high, float& scale, float& move) {
+        if (low <= -1 && high >= 1) return;
+        const float from = std::min(low, -1.0f), to = std::max(high, 1.0f);  // (what reaches past the picture stays there)
+        scale = (to - from) / (high - low), move = (1 + from - scale * (1 + low)) / 2;
+    };
+    along(place.x0, place.x1, fit.scale_x, fit.move_x), along(place.y0, place.y1, fit.scale_y, fit.move_y);
+    return fit;
+}
 // Whether a draw covers all of one player's half of a split screen: a viewport over the upper or lower half of the surface, from
 // side to side, and in it a quad, or the one large triangle (-1,-1) (3,-1) (-1,3) the game's passes over a scene are. `box` is
 // what its vertices span in the viewport's own -1 to 1. In a wider picture it is stretched as a pass over the whole picture is,

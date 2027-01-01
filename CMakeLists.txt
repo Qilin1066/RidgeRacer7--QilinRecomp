@@ -766,6 +766,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/rtc.cpp
     ridgeracer7/src/savedata.cpp
     ridgeracer7/src/save_files.cpp
+    ridgeracer7/src/save_zip.cpp
     ridgeracer7/src/settings.cpp
     ridgeracer7/src/film.cpp
     ridgeracer7/src/atrac.cpp
@@ -1013,7 +1014,8 @@ if(NOT QILIN_IOS AND NOT ANDROID)
     add_test(NAME ridgeracer7_menu_text_test COMMAND ridgeracer7_menu_text_test ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src ${CMAKE_CURRENT_SOURCE_DIR}/host ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
     set_tests_properties(ridgeracer7_menu_text_test PROPERTIES TIMEOUT 60)
     foreach(test ridgeracer7_menu_layout_test ridgeracer7_menu_layout_phone_test)
-        add_executable(${test} ridgeracer7/tests/menu_layout_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/save_files.cpp)
+        add_executable(${test} ridgeracer7/tests/menu_layout_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/save_files.cpp
+            ridgeracer7/src/save_zip.cpp)
         target_include_directories(${test} PRIVATE recomp/src runtime/include ridgeracer7/src)
         target_link_libraries(${test} PRIVATE qilin_host qilin_rt qilin_imgui SDL3::SDL3-static qilin_warnings Threads::Threads)
         add_test(NAME ${test} COMMAND ${test})
@@ -1025,7 +1027,8 @@ if(NOT QILIN_IOS AND NOT ANDROID)
     endif()
 endif()
 # A save's files changed whole, with its history (save_files.hpp). No game.
-add_executable(ridgeracer7_save_files_test ridgeracer7/tests/save_files_test.cpp ridgeracer7/src/save_files.cpp host/src/cache_file.cpp)
+add_executable(ridgeracer7_save_files_test ridgeracer7/tests/save_files_test.cpp ridgeracer7/src/save_files.cpp
+    ridgeracer7/src/save_zip.cpp host/src/cache_file.cpp host/src/png_read.cpp)
 target_include_directories(ridgeracer7_save_files_test PRIVATE runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)

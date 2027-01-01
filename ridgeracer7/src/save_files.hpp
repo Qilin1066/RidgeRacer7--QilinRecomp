@@ -91,6 +91,8 @@ std::vector<SaveCopy> save_copies(const std::filesystem::path& histories);
 // Asks for `copy` at the next start, before the game: it is copied aside now (<name>/restore), since the copies move
 // down one at each save the game makes until then. False with `why` if it can't be.
 bool ask_save_restore(const std::filesystem::path& histories, const SaveCopy& copy, std::string* why = nullptr);
+// The same for a save that isn't one of the copies (save_zip.hpp): its files, which the caller has checked.
+bool ask_save_files(const std::filesystem::path& histories, const std::string& save, const std::map<std::string, std::string>& files, std::string* why = nullptr);
 std::vector<std::string> save_restores_asked(const std::filesystem::path& histories);  // the saves' names
 bool cancel_save_restore(const std::filesystem::path& histories, const std::string& save);
 // At the start, before the game runs: each copy asked for takes its save's place in `saves` (dev_hdd0's savedata

@@ -1171,7 +1171,7 @@ void Menu::save_recovery() {
                        "starts; the save as it is then is kept as a copy first.");
     if (ImGui::TreeNode("Previous saves")) {
         if (!save_copies_read_ || ImGui::Button("Refresh previous saves"))
-            save_copies_ = save_copies(histories), restores_asked_ = save_restores_asked(histories), save_copies_read_ = true;
+            save_copies_ = save_copies(histories), save_zips_ = save_zips(folder_), zip_asked_.reset(), restores_asked_ = save_restores_asked(histories), save_copies_read_ = true;
         if (save_copies_.empty()) ImGui::TextDisabled("No previous saves yet.");
         for (size_t i = 0; i < save_copies_.size(); ++i) {
             ImGui::PushID(int(i));
@@ -1187,6 +1187,33 @@ void Menu::save_recovery() {
             }
             ImGui::PopID();
         }
+#if !defined(__ANDROID__)  // (there the app's start page takes the zip itself: the data folder is out of reach)
+        ImGui::TextWrapped("Saves from a phone or another computer: put the .zip of the phone's \"Back up saves\", or of a savedata folder, in the data folder. What it holds is listed here.");
+#endif
+        for (size_t i = 0; i < save_zips_.saves.size(); ++i) {
+            const ZipSave& save = save_zips_.saves[i];
+            ImGui::PushID(int(2000 + i));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextWrapped("%s", save.label.c_str());
+            if (zip_asked_ != i) {
+                if (ImGui::Button("Use this save...")) zip_asked_ = i, restore_note_.clear();
+            } else {
+                if (save.now.empty()) ImGui::TextWrapped("There is no such save here yet: nothing is replaced.");
+                else ImGui::TextWrapped("It takes the place of your save of %s. That one is kept as a copy first.", save.now.c_str());
+                const bool restore = ImGui::Button("Restore at the next start");
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel it")) zip_asked_.reset();
+                if (restore) {
+                    std::string why;
+                    restore_note_ = ask_zip_save(histories, save, &why) ? "Asked: quit the game and start it again. What you save until then is kept as a copy too."
+                                                                        : "It couldn't be asked: " + why + ".";
+                    restores_asked_ = save_restores_asked(histories);
+                    zip_asked_.reset();
+                }
+            }
+            ImGui::PopID();
+        }
+        for (const std::string& refused : save_zips_.refused) ImGui::TextWrapped("%s", refused.c_str());
         for (size_t i = 0; i < restores_asked_.size(); ++i) {
             ImGui::PushID(int(1000 + i));
             ImGui::AlignTextToFramePadding();

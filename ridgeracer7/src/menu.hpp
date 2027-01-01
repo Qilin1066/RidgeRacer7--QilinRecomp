@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -32,6 +33,7 @@
 #include "banner.hpp"
 #include "machine.hpp"
 #include "save_files.hpp"
+#include "save_zip.hpp"
 #include "settings.hpp"
 #include "menu_touch.hpp"
 #include "touch_controls.hpp"
@@ -168,6 +170,8 @@ private:
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
     qilin::MenuShortcut menu_shortcut_;  // Back and Start together
     std::vector<SaveCopy> save_copies_;
+    SaveZips save_zips_;  // (saves brought in a zip: save_zip.hpp)
+    std::optional<size_t> zip_asked_;  // the one the player is asked about
     std::vector<std::string> restores_asked_;
     bool save_copies_read_ = false;
     std::string restore_note_, data_note_;

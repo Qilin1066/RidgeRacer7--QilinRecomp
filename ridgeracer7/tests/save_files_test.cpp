@@ -8,12 +8,16 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <string_view>
+#include <vector>
 #include <optional>
 #include <random>
 #include <string>
 #include <thread>
 
 #include "save_files.hpp"
+#include "save_zip.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -35,6 +39,133 @@ void check(bool ok, const char* what) {
 }
 std::string text(const std::optional<std::string>& bytes) { return bytes ? *bytes : std::string("(none)"); }
 const uint8_t* u8(const char* s) { return reinterpret_cast<const uint8_t*>(s); }
+
+// A zip as the phone's "Back up saves" writes one (packed, each file's sizes after it): savedata/BLJS10001GAME/ with GAME,
+// ICON0.PNG and PARAM.SFO.
+constexpr std::string_view kPhoneZip =
+    "504b030414000800080083909e5d0000000000000000000000001b00000073617665646174612f424c4a53313030303147414d452f47414d452b6728"
+    "c8c8cf4b55c8492c18d41800504b0708e95ccab10f000000a8000000504b030414000800080083909e5d000000000000000000000000200000007361"
+    "7665646174612f424c4a53313030303147414d452f49434f4e302e504e472bc84c2e292d4a0500504b0708894fdb160900000007000000504b030414"
+    "000800080083909e5d0000000000000000000000002000000073617665646174612f424c4a53313030303147414d452f504152414d2e53464f630808"
+    "762bc8c8cf4b0500504b0708f39d7efa0b00000009000000504b0102140014000800080083909e5de95ccab10f000000a80000001b00000000000000"
+    "0000000080010000000073617665646174612f424c4a53313030303147414d452f47414d45504b0102140014000800080083909e5d894fdb16090000"
+    "000700000020000000000000000000000080015800000073617665646174612f424c4a53313030303147414d452f49434f4e302e504e47504b010214"
+    "0014000800080083909e5df39d7efa0b000000090000002000000000000000000000008001af00000073617665646174612f424c4a53313030303147"
+    "414d452f504152414d2e53464f504b05060000000003000300e5000000080100000000";
+std::string from_hex(std::string_view hex) {
+    const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    std::string bytes;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) bytes += static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1]));
+    return bytes;
+}
+// `zip` with a name in it (in its list too) written over by another as long.
+std::string renamed(std::string zip, std::string_view from, std::string_view to) {
+    for (size_t at = zip.find(from); at != zip.npos; at = zip.find(from, at + to.size())) zip.replace(at, from.size(), to);
+    return zip;
+}
+
+// A save brought in a zip (save_zip.hpp): damaged anywhere it is refused, and wherever the program ends on the way the save
+// here is the old one or the new one, whole, with the old one kept.
+void test_zip(const stdfs::path& data) {
+    const stdfs::path saves = data / "dev_hdd0" / "home" / "00000001" / "savedata", save = saves / "BLJS10001GAME", histories = data / "save-history",
+                      its = histories / "BLJS10001GAME";
+    using Files = std::map<std::string, std::string>;
+    const std::string zip = from_hex(kPhoneZip);
+    std::string why;
+    const auto read = rr7::read_save_zip(zip, &why);
+    check(read && read->size() == 1 && read->front().name == "BLJS10001GAME" && read->front().dated == "2026-12-30 18:04:06" && read->front().files.size() == 3, "the phone's zip is read");
+    if (!read || read->empty()) {
+        std::fprintf(stderr, "save_files_test: %s\n", why.c_str());
+        return;
+    }
+    const Files phone = read->front().files;
+    check(phone.at("GAME").starts_with(std::string_view("w\0phone lap lap ", 16)) && phone.at("GAME").size() == 168, "and unpacked");
+    bool refused = true, same = true;
+    for (size_t n = 0; n < zip.size(); ++n) refused = refused && !rr7::read_save_zip(zip.substr(0, n));
+    for (size_t n = 0; n < zip.size(); ++n)
+        for (const int bit : {0, 3, 7}) {
+            std::string other = zip;
+            other[n] = static_cast<char>(other[n] ^ 1 << bit);
+            // (Either refused, or a byte nothing goes by, such as a date's: the same files then.)
+            if (const auto got = rr7::read_save_zip(other)) same = same && got->size() == 1 && got->front().files == phone;
+        }
+    check(refused, "cut short anywhere, it is refused");
+    check(same, "with a byte wrong anywhere, no other file comes out of it");
+    const auto refuses = [&](std::string_view from, std::string_view to, const char* what) {
+        why.clear();
+        return !rr7::read_save_zip(renamed(zip, from, to), &why) && why.find(what) != std::string::npos;
+    };
+    check(refuses("savedata/BLJS10001GAME/GAME", "savedata/../BLJS10001GAME/G", "outside"), "a path that leaves the folder");
+    check(refuses("savedata/BLJS10001", "savedata/BLUS99999", "no save of this game"), "another game's save");
+    check(refuses("savedata/", "somedata/", "no save of this game"), "no savedata folder");
+    check(refuses("GAME/GAME", "GAME/GAMX", "incomplete"), "a save without its game file");
+    check(refuses("PARAM.SFO", "PARAM.SFX", "incomplete"), "a save without its description");
+    check(refuses("ICON0.PNG", "ICON0:PNG", "no save of this game has"), "a name that is none of a save's");
+
+    // (This one has a file the phone's hasn't.)
+    const Files old{{"GAME", std::string("w\0computer", 10)}, {"OLDER", "older"}, {"PARAM.SFO", std::string("\0PSFcomputer", 12)}};
+    const auto write = [](const stdfs::path& folder, const Files& files) {
+        stdfs::create_directories(folder);
+        for (const auto& [name, bytes] : files) std::ofstream(folder / name, std::ios::binary) << bytes;
+    };
+    const auto holds = [](const stdfs::path& folder) {
+        Files files;
+        std::error_code error;
+        for (const auto& each : stdfs::directory_iterator(folder, error)) files[each.path().filename().string()] = rr7::read_whole_file(each.path()).value_or("?");
+        return files;
+    };
+    const auto kept = [&](const Files& files) {
+        return holds(its / "1") == files || holds(its / "2") == files;
+    };
+    const auto anew = [&] {
+        stdfs::remove_all(data);
+        write(save, old);
+        std::ofstream(data / "phone.zip", std::ios::binary) << zip;
+    };
+    // None here yet.
+    anew();
+    stdfs::remove_all(save);
+    auto found = rr7::save_zips(data);
+    check(found.saves.size() == 1 && found.saves[0].now.empty() && found.refused.empty(), "listed, with nothing to replace");
+    check(!found.saves.empty() && rr7::ask_zip_save(histories, found.saves[0], &why) && !stdfs::exists(save), "asked: nothing is written before the next start");
+    check(rr7::apply_save_restores(saves, histories).size() == 1 && holds(save) == phone, "and put in place at it");
+    // One here: asked, then put in place, the old one kept; and the damaged ones beside it touch nothing.
+    anew();
+    std::ofstream(data / "cut.ZIP", std::ios::binary) << zip.substr(0, zip.size() / 2);
+    found = rr7::save_zips(data);
+    check(found.saves.size() == 1 && found.saves[0].label == "BLJS10001GAME, in phone.zip, dated 2026-12-30 18:04:06" && found.saves[0].now.starts_with("20"), "both ages are told");
+    check(found.refused.size() == 1 && found.refused[0] == "cut.ZIP can't be used: it is damaged, or wasn't copied whole.", "and why one can't be used");
+    rr7::ZipSave cut = found.saves.empty() ? rr7::ZipSave{} : found.saves[0];
+    cut.zip = data / "cut.ZIP";
+    check(!rr7::ask_zip_save(histories, cut, &why) && rr7::save_restores_asked(histories).empty() && holds(save) == old, "a zip damaged since it was listed asks nothing");
+    check(!found.saves.empty() && rr7::ask_zip_save(histories, found.saves[0], &why) && holds(save) == old, "asked: the save stays until the next start");
+    check(rr7::apply_save_restores(saves, histories).size() == 1 && holds(save) == phone && holds(its / "1") == old, "the zip's save is in place, the old one the newest copy");
+    check(rr7::apply_save_restores(saves, histories).empty() && holds(save) == phone, "once");
+    // The program ended as the files were set out, after each of them: the next start leaves the save as it is.
+    for (size_t n = 0; n <= phone.size(); ++n) {
+        anew();
+        write(its / ".restore-new", Files(phone.begin(), std::next(phone.begin(), static_cast<std::ptrdiff_t>(n))));
+        check(rr7::apply_save_restores(saves, histories).empty() && holds(save) == old, "ended as it was asked: the old save");
+        found = rr7::save_zips(data);
+        check(!found.saves.empty() && rr7::ask_zip_save(histories, found.saves[0]) && rr7::apply_save_restores(saves, histories).size() == 1 && holds(save) == phone, "and it can be asked again");
+    }
+    // The program ended as it was put in place, after each step: the old save kept, each file written or removed, PARAM.SFO last.
+    const std::vector<std::string> steps{"GAME", "ICON0.PNG", "OLDER", "PARAM.SFO"};
+    for (size_t n = 0; n <= steps.size() + 1; ++n) {
+        anew();
+        write(its / ".restoring", phone);
+        if (n) write(its / "1", old);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            stdfs::remove(save / steps[i]);
+            if (phone.contains(steps[i])) write(save, {{steps[i], phone.at(steps[i])}});
+        }
+        (void)rr7::apply_save_restores(saves, histories);
+        const Files now = holds(save);
+        check(now == (n < 2 ? old : phone), "ended on the way: the old save or the new one, whole");
+        check(n == 0 || kept(old), "and the old one is kept");
+        check(rr7::apply_save_restores(saves, histories).empty() && holds(save) == now, "and nothing is left to do");
+    }
+}
 
 }  // namespace
 
@@ -382,6 +513,8 @@ int main() {
                   !stdfs::exists(damaged / "3"),
               "the damaged save is kept once");
     }
+
+    test_zip(root / "zipped");
 
     std::error_code ignored;
     stdfs::remove_all(root, ignored);

@@ -470,15 +470,28 @@ std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
 }
 
 bool ask_save_restore(const stdfs::path& histories, const SaveCopy& copy, std::string* why) {
-    const stdfs::path save = histories / qilin::native_path(copy.save), asked = save / kAsked, stage = save / ".restore-new";
     std::error_code error;
-    stdfs::remove_all(stage, error);
     const auto files = files_of(copy.folder, error);
     if (error || files.empty()) return refuse(why, "the copy can't be read", error);
-    if (!stdfs::create_directory(stage, error)) return refuse(why, "can't create " + qilin::utf8_path(stage), error);
+    std::map<std::string, std::string> contents;
     for (const auto& file : files) {
-        const auto bytes = read_whole_file(file);
-        if (bytes && qilin::host::cache_file::write(stage / file.filename(), *bytes)) continue;
+        auto bytes = read_whole_file(file);
+        if (!bytes) return refuse(why, "can't read " + qilin::utf8_path(file));
+        contents.emplace(qilin::utf8_path(file.filename()), std::move(*bytes));
+    }
+    return ask_save_files(histories, copy.save, contents, why);
+}
+
+bool ask_save_files(const stdfs::path& histories, const std::string& name, const std::map<std::string, std::string>& files, std::string* why) {
+    if (files.empty()) return refuse(why, "the copy can't be read");
+    const stdfs::path save = histories / qilin::native_path(name), asked = save / kAsked, stage = save / ".restore-new";
+    std::error_code error;
+    stdfs::create_directories(save, error);  // (none yet where the game hasn't saved twice)
+    if (error) return refuse(why, "can't create " + qilin::utf8_path(save), error);
+    stdfs::remove_all(stage, error);
+    if (!stdfs::create_directory(stage, error)) return refuse(why, "can't create " + qilin::utf8_path(stage), error);
+    for (const auto& [file, bytes] : files) {
+        if (qilin::host::cache_file::write(stage / qilin::native_path(file), bytes)) continue;
         stdfs::remove_all(stage, error);
         return refuse(why, "the copy can't be made (a full disk?)");
     }

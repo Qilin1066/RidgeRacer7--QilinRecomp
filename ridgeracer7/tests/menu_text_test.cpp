@@ -288,6 +288,8 @@ void test_messages() {
        "ridgeracer7.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
     is("This graphics device cannot use the requested render resolution. Using 2x.",
        "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
+    is("phone.zip can't be used: it is damaged, or wasn't copied whole.", "phone.zip ist nicht verwendbar: beschädigt oder nicht ganz kopiert.");
+    is("BLJS10001GAME, in phone.zip, dated 2026-12-30 18:04:06", "BLJS10001GAME, in phone.zip, vom 2026-12-30 18:04:06");
     is("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).",
        "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen (Esc).");
 }

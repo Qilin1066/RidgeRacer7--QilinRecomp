@@ -122,6 +122,10 @@ struct MenuLayoutTest {
         style.ScaleAllSizes(1.25f * screen.dpi);
         menu.open_ = menu.save_copies_read_ = true;
         menu.save_copies_ = {{"BLUS30001-SYSTEM", 1, "BLUS30001-SYSTEM, replaced 2026-12-24 18:03:22", {}}, {"BLUS30001-SYSTEM", 2, "BLUS30001-SYSTEM, replaced 2026-12-23 21:15:02", {}}};
+        menu.save_zips_ = {{{"BLJS10001GAME", "BLJS10001GAME, in ridgeracer7-saves.zip, dated 2026-12-30 18:04:06", "2026-12-24 18:03:22", {}},
+                             {"BLJS10001GAME", "BLJS10001GAME, in savedata.zip, dated 2026-12-31 09:10:12", "2026-12-24 18:03:22", {}}},
+                            {"old.zip can't be used: it is damaged, or wasn't copied whole."}};
+        menu.zip_asked_ = 0;
         menu.restores_asked_ = {"BLUS30001-SYSTEM"};
         menu.note_ = "Pad LB moved here from L3 (left stick, pressed).";
         menu.restore_note_ = "Asked: quit the game and start it again. What you save until then is kept as a copy too.";
@@ -361,6 +365,10 @@ struct MenuLayoutTest {
         style.ScaleAllSizes(1.25f * 1.0f);
         menu.open_ = menu.save_copies_read_ = true;
         menu.save_copies_ = {{"BLUS30001-SYSTEM", 1, "BLUS30001-SYSTEM, replaced 2026-12-24 18:03:22", {}}, {"BLUS30001-SYSTEM", 2, "BLUS30001-SYSTEM, replaced 2026-12-23 21:15:02", {}}};
+        menu.save_zips_ = {{{"BLJS10001GAME", "BLJS10001GAME, in ridgeracer7-saves.zip, dated 2026-12-30 18:04:06", "2026-12-24 18:03:22", {}},
+                             {"BLJS10001GAME", "BLJS10001GAME, in savedata.zip, dated 2026-12-31 09:10:12", "2026-12-24 18:03:22", {}}},
+                            {"old.zip can't be used: it is damaged, or wasn't copied whole."}};
+        menu.zip_asked_ = 0;
         menu.restores_asked_ = {"BLUS30001-SYSTEM"};
         menu.note_ = "Pad LB moved here from L3 (left stick, pressed).";
         menu.restore_note_ = "Asked: quit the game and start it again. What you save until then is kept as a copy too.";

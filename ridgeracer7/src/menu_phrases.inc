@@ -205,6 +205,7 @@
 {"{0}, saved {1}", {"{0}, gespeichert {1}", "{0}, enregistrée le {1}", "{0}, guardada el {1}", "{0}, salvato il {1}"}},
 {"Ridge Racer 7 - delete saves", {"Ridge Racer 7 - Spielstände löschen", "Ridge Racer 7 - supprimer des sauvegardes", "Ridge Racer 7 - borrar partidas", "Ridge Racer 7 - eliminare i salvataggi"}},
 {"Choose the save to delete.", {"Den Spielstand wählen, der gelöscht werden soll.", "Choisissez la sauvegarde à supprimer.", "Elige la partida que quieres borrar.", "Scegli il salvataggio da eliminare."}},
+{"Deleting...", {"Wird gelöscht ...", "Suppression...", "Borrando...", "Eliminazione..."}},
 {"There are no saves to delete.", {"Es gibt keine Spielstände zum Löschen.", "Il n'y a aucune sauvegarde à supprimer.", "No hay partidas que borrar.", "Non ci sono salvataggi da eliminare."}},
 {"Back to the game", {"Zurück zum Spiel", "Retour au jeu", "Volver al juego", "Torna al gioco"}},
 {"Delete this save?", {"Diesen Spielstand löschen?", "Supprimer cette sauvegarde ?", "¿Borrar esta partida?", "Eliminare questo salvataggio?"}},

@@ -924,15 +924,19 @@ DeleteAsked& delete_asked() {
 }
 
 // cellSaveDataDelete(container): the console's own screen for deleting the game's saves, here the menu's (menu.cpp), shown
-// until the player goes back. The game (000195ec) keeps what it returns and looks only at whether that is an error (below
-// zero), which it then reports: nothing to delete is none, as the screen has said so.
+// until the player goes back. Whatever became of the saves, the game is told that the player backed out (1), which is how a
+// console's screen is left: its Save menu (USA 01.02: 00032e04, 0003e454) goes on for that answer alone. At 0 (deleted) and at
+// any error it stays dark and waits for good. The screen has said what was deleted, what couldn't be and that there is nothing.
 void cellSaveDataDelete(Cpu& c) {
     if (game().hdd.empty()) fatal("the game deletes its saves, and this run has no hard disk folder");
     const std::unique_lock lock(g_save_gate, std::try_to_lock);
-    if (!lock) { c.r[3] = kErrorBusy; return; }
+    c.r[3] = kReturnCancel;
+    if (!lock) {
+        qilin::rt::log("save data: the screen for deleting saves isn't shown: another of the save utility's calls is under way");
+        return;
+    }
     const ScopedBlocking blocking;  // (the player's time, and the disk's)
     DeleteAsked& asked = delete_asked();
-    bool deleted = false, failed = false;
     for (std::string note;;) {
         std::vector<DeletableSave> saves = deletable_saves();
         std::string name;
@@ -950,6 +954,7 @@ void cellSaveDataDelete(Cpu& c) {
         const stdfs::path folder = savedata_folder() / name;
         std::string why;
         bool gone = false;
+        const auto from = std::chrono::steady_clock::now();
         {
             const std::lock_guard writing(save_commit_lock());
             qilin::host::write_posted();
@@ -959,16 +964,14 @@ void cellSaveDataDelete(Cpu& c) {
         if (gone) {
             // (Another save of its name has nothing to do with one that couldn't be read.)
             qilin::saves::unread_saves().read(folder), unread_files().erase(folder);
-            deleted = true, failed = false;
-            qilin::rt::log("save data %s: deleted by the player; its copy is in save-history", name.c_str());
+            qilin::rt::log("save data %s: deleted by the player in %.0f ms; its copy is in save-history", name.c_str(),
+                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
             note = "The save " + name + " was deleted. Save recovery in the settings can bring it back.";
         } else {
-            failed = true;
             qilin::rt::log("save data %s: the player deletes it, and it can't be (%s)", name.c_str(), why.c_str());
             note = "The save " + name + " couldn't be deleted (" + why + "): it is as it was.";
         }
     }
-    c.r[3] = deleted ? kOk : failed ? kErrorAccess : kReturnCancel;
 }
 
 constexpr NativeImport kImports[] = {

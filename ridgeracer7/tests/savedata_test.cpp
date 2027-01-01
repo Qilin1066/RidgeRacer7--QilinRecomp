@@ -531,7 +531,8 @@ int main() {
         written_name = "DATA.BIN";
     }
 
-    // The screen for deleting saves, answered from another thread as the window's does.
+    // The screen for deleting saves, answered from another thread as the window's does. The game is always told that the player
+    // backed out (1): at any other answer its Save menu waits for good.
     {
         const auto histories = saves().parent_path().parent_path().parent_path().parent_path() / "save-history";
         std::vector<rr7::DeleteScreen> shown;
@@ -566,7 +567,7 @@ int main() {
         for (const auto& each : shown[0].saves) check(each.games_own == (each.name == "BLJS10001GAME") && each.label.find(each.name) != std::string::npos && each.label.find(", saved 2") != std::string::npos, "each by name and date, the game's own known");
         check(load() == 0 && read_back == "second", "nothing was deleted");
         check(deleting({"SOMETHING-ELSE"}) == 1, "a save that isn't on the list isn't deleted");
-        check(deleting({"BLUS30001GONE", "BLUS30001BROKEN", ""}) == 0 && shown[1].note.starts_with("The save BLUS30001GONE was deleted.") && !lists(shown[1], "BLUS30001GONE") && !lists(shown[2], "BLUS30001BROKEN"), "two deleted, and the list shows it");
+        check(deleting({"BLUS30001GONE", "BLUS30001BROKEN", ""}) == 1 && shown[1].note.starts_with("The save BLUS30001GONE was deleted.") && !lists(shown[1], "BLUS30001GONE") && !lists(shown[2], "BLUS30001BROKEN"), "two deleted, and the list shows it");
         check(!stdfs::exists(saves() / "BLUS30001GONE") && file(histories / "BLUS30001GONE" / "1" / "DATA.BIN") == "second", "gone from the saves, kept in the history");
         check(load() == 0x8002b40bu, "the game finds no such save");
         payload = "anew";
@@ -576,11 +577,11 @@ int main() {
 #if defined(_WIN32)
         {
             const HANDLE held = CreateFileW((saves() / "BLUS30001GONE" / "PARAM.SFO").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            check(deleting({"BLUS30001GONE", ""}) == 0x8002b402u && shown[1].note.find("couldn't be deleted") != std::string::npos && lists(shown[1], "BLUS30001GONE"), "one another program holds: an error, and it is still there");
+            check(deleting({"BLUS30001GONE", ""}) == 1 && shown[1].note.find("couldn't be deleted") != std::string::npos && lists(shown[1], "BLUS30001GONE"), "one another program holds: said, and it is still there");
             CloseHandle(held);
         }
 #endif
-        check(deleting({"BLUS30001GONE", ""}) == 0, "let go, it is deleted");
+        check(deleting({"BLUS30001GONE", ""}) == 1 && !stdfs::exists(saves() / "BLUS30001GONE"), "let go, it is deleted");
         // None at all: the screen says so, and the game goes on as from a cancelled one.
         const auto away = saves().parent_path() / "away";
         stdfs::rename(saves(), away);

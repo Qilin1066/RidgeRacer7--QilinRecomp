@@ -847,7 +847,7 @@ void Menu::draw_deletion() {
     const ImGuiKey back = s_.enter_button == "circle" ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;
     const bool answered = deletion_answered_ == deletion_.id;  // (the game's thread is at it: the next list follows)
     if (!deletion_.note.empty()) ImGui::TextWrapped("%s", deletion_.note.c_str());
-    ImGui::TextWrapped("%s", deletion_.saves.empty() ? "There are no saves to delete." : "Choose the save to delete.");
+    ImGui::TextWrapped("%s", answered ? "Deleting..." : deletion_.saves.empty() ? "There are no saves to delete." : "Choose the save to delete.");
     ImGui::BeginDisabled(answered);
     for (size_t i = 0; i < deletion_.saves.size(); ++i) {
         const DeletableSave& save = deletion_.saves[i];

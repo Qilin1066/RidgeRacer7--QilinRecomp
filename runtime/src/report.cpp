@@ -50,7 +50,12 @@ constexpr const char* kProcessor = "ARM64";
 #endif
 
 std::FILE* g_log = nullptr;
-std::recursive_mutex g_mutex;
+// (Never destroyed, like the queue below: the log's thread goes on as the program's statics are let go of, and macOS's
+// standard library ends a program that locks a mutex let go of.)
+std::recursive_mutex& log_mutex() {
+    static std::recursive_mutex* mutex = new std::recursive_mutex;
+    return *mutex;
+}
 char g_build[192] = "";
 char g_log_name[1024] = "";
 #if defined(QILIN_IOS)
@@ -99,7 +104,7 @@ Queue& queue() {
     static Queue* q = new Queue;  // (never destroyed: the writer runs until the process ends)
     return *q;
 }
-// The waiting lines written, g_mutex held (fatal's and crash_line's, before their own).
+// The waiting lines written, the log's mutex held (fatal's and crash_line's, before their own).
 void write_waiting_locked() {
     Queue& q = queue();
     std::deque<std::string> lines;
@@ -125,9 +130,9 @@ void writer() {
         }
         const auto started = std::chrono::steady_clock::now();
         {
-            // (The lines are taken only with g_mutex held: taken before it, a fatal that got g_mutex in between found the
+            // (The lines are taken only with the log's mutex held: taken before it, a fatal that got it in between found the
             // queue empty and ended the process, and the lines said just before the stop were in no log.)
-            const std::lock_guard lock(g_mutex);
+            const std::lock_guard lock(log_mutex());
             {
                 const std::lock_guard taking(q.mutex);
                 batch.swap(q.lines);
@@ -175,7 +180,7 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
         std::atexit(flush_at_exit);
     });
     if (direct) {
-        const std::lock_guard lock(g_mutex);
+        const std::lock_guard lock(log_mutex());
         for (std::FILE* out : {stderr, g_log})
             if (out) std::fputs(line.c_str(), out), std::fflush(out);
         return;
@@ -189,7 +194,7 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
 
 std::unique_lock<std::recursive_mutex> try_log_lock(int tries) {
     // A logger blocked in stdio can hold both this lock and a stream's own lock.
-    std::unique_lock lock(g_mutex, std::try_to_lock);
+    std::unique_lock lock(log_mutex(), std::try_to_lock);
     for (int i = 0; i < tries && !lock.owns_lock(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         (void)lock.try_lock();
@@ -222,7 +227,7 @@ void set_fatal_hook(void (*show)(const char* message)) { g_fatal_hook = show; }
 
 void set_build(const char* title, const char* version) {
     {
-        const std::lock_guard lock(g_mutex);
+        const std::lock_guard lock(log_mutex());
         std::snprintf(g_build, sizeof g_build, "%s QilinRecomp %s (%s %s)", title, version, kSystem, kProcessor);
     }
     log("%s", g_build);
@@ -232,7 +237,7 @@ const char* build_line() { return g_build; }
 
 void set_log_file(std::FILE* file, const char* name) {
     flush_log();  // (the lines said before it go to the console alone, as before)
-    const std::lock_guard lock(g_mutex);
+    const std::lock_guard lock(log_mutex());
     g_log = file;
     std::snprintf(g_log_name, sizeof g_log_name, "%s", file && name ? name : "");
     put_build(g_log);
@@ -262,7 +267,7 @@ void crash_line(const char* format, ...) {
     static thread_local bool first_line = true;
     const bool wait = first_line;
     first_line = false;
-    const auto lock = wait ? try_log_lock(20) : std::unique_lock(g_mutex, std::try_to_lock);
+    const auto lock = wait ? try_log_lock(20) : std::unique_lock(log_mutex(), std::try_to_lock);
     std::va_list arguments;
     va_start(arguments, format);
     if (lock.owns_lock()) {

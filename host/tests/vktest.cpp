@@ -191,7 +191,7 @@ int no_driver_test() {
         return std::puts("vktest: this computer's driver is found all the same: skipped"), 77;
     } catch (const qilin::host::NoDevice& none) {
         std::printf("vktest: without a driver: %s\n", none.why.c_str());
-        const bool plain = none.why.find("no working graphics driver") != std::string::npos && none.why.find("VK_ERROR") == std::string::npos;
+        const bool plain = (none.why.find("no working graphics driver") != std::string::npos || none.why.find("may not use the graphics card") != std::string::npos) && none.why.find("VK_ERROR") == std::string::npos;
         return plain ? 0 : 1;
     }
 }

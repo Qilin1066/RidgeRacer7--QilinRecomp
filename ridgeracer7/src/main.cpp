@@ -1495,17 +1495,18 @@ int main(int argc, char** argv) {
             if (const bool is = rr7::phone::sparing(); is != sparing) {
                 sparing = is;
                 qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
-#if !defined(QILIN_IOS) && !defined(__ANDROID__)
-                static bool told = false;
-                if (is && settings.interpolate && !std::exchange(told, true))
-                    menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in.", 8000);
-#endif
             }
         }
         // Headless replay runs can exercise the same cadence without a high-refresh monitor.
         static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
         const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
-        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? rr7::InterpolationCadence::for_display(display_hz) : 120.0;
+        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? rr7::InterpolationCadence::for_display(display_hz, settings.vsync && !settings.variable_refresh) : 120.0;
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        // (Only to a player who loses pictures by it: a 60 Hz display has none in between.)
+        static bool told = false;
+        if (sparing && settings.interpolate && interpolation_hz > 60.5 && !std::exchange(told, true))
+            menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in.", 8000);
+#endif
         // Minimised, or wholly behind other windows, the game goes on but draws nothing between its own pictures.
         const bool unseen = !quiet && display.out_of_sight();
         // Fewer where drawing them all makes the game itself late (a second of play at a time: none while it is paused).
@@ -1529,10 +1530,11 @@ int main(int argc, char** argv) {
             eased_flips = made, eased_films = films, eased_at = now;
         }
         rr7::renderer_set_interpolation(eased_hz > 0 && !unseen, eased_hz);
-        // What F3 and F9 say of the frame times is of the picture as it is shown now: it held twenty seconds of the one before.
-        static auto timed = std::tuple<bool, bool, bool, unsigned, double, std::string, bool, bool, double>{};
-        if (auto now = std::tuple<bool, bool, bool, unsigned, double, std::string, bool, bool, double>{
-                settings.vsync, settings.variable_refresh, settings.low_latency, settings.render_resolution, eased_hz, settings.fsr3, settings.smaa, settings.fsr, display_hz};
+        // What F3 and F9 say of the frame times is of the picture as it is set now: it held twenty seconds of the one before.
+        // (Not as the rate is eased: the late frames that did it are what is looked for.)
+        static auto timed = std::tuple<bool, bool, bool, unsigned, bool, std::string, bool, bool, double>{};
+        if (auto now = std::tuple<bool, bool, bool, unsigned, bool, std::string, bool, bool, double>{
+                settings.vsync, settings.variable_refresh, settings.low_latency, settings.render_resolution, settings.interpolate, settings.fsr3, settings.smaa, settings.fsr, display_hz};
             now != timed) {
             timed = std::move(now);
             display.forget_frame_times();

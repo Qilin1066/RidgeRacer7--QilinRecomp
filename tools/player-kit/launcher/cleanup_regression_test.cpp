@@ -761,6 +761,11 @@ int main(int argc, char** argv) {
             const auto input = build_input_identity(read), program = sha256_file(game.game_exe());
             check(input && program && write_file(game.work / "built-with.txt", "kit\n" + *input + "\n" + *program + "\n").has_value(), "the build's record");
             check(up_to_date(game, "kit", read) && !up_to_date(game, "kit", read, &closing), "closing waits for the reading");
+            {
+                // How far it is, for the window: a start reads the whole disc again where its drive gives files no stamp.
+                ReadingProgress reading;
+                check(up_to_date(game, "kit", read, nullptr, &reading) && reading.total == 3 && reading.done == 3, "how far the disc's reading is isn't said");
+            }
             // The disc's folder moved is the same disc; one of the same names with other contents isn't.
             fs::rename(read, root / "read elsewhere");
             check(up_to_date(game, "kit", root / "read elsewhere"), "a disc's folder that was moved asks for a new build");

@@ -29,6 +29,8 @@ namespace qilin {
 // (C:\Users\ALICES~1, as TEMP and the tools started from it have it) and,
 // where the home folder is reached by a link, the folder itself (/home/x is
 // /var/home/x on Bazzite, SteamOS's relatives and Fedora's image systems).
+// And on Linux the account's folder that memory cards and USB drives are
+// mounted in (/run/media/<account>/<drive>, /media/<account>/<drive>).
 class ProfileRedaction {
 public:
     ProfileRedaction() {
@@ -72,6 +74,8 @@ public:
         if (const auto real = std::filesystem::canonical(path, ec); !ec) add(real);
         // (And back: a home named by its real place, a path by the link's.)
         if (const std::string text = path.string(); text.starts_with("/var/home/")) add(std::filesystem::path(text.substr(4)));
+        if (const std::string account = (path.has_filename() ? path : path.parent_path()).filename().string(); !account.empty() && account != "/")
+            for (const char* drives : {"/run/media/", "/media/"}) mounts_.push_back(drives + account);
 #endif
     }
 
@@ -82,20 +86,22 @@ public:
     std::size_t lookbehind() const {
         std::size_t longest = 0;
         for (const std::string& profile : profiles_) longest = std::max(longest, profile.size() + 4);
+        for (const std::string& mount : mounts_) longest = std::max(longest, mount.size() + 4);
         return longest;
     }
 
     void redact(std::string& text) const {
-        for (const std::string& profile : profiles_) redact(text, profile);
-    }
-
-private:
-    static void redact(std::string& text, const std::string& profile) {
 #ifdef _WIN32
         constexpr std::string_view marker = "%USERPROFILE%";
 #else
         constexpr std::string_view marker = "~";
 #endif
+        for (const std::string& profile : profiles_) redact(text, profile, marker);
+        for (const std::string& mount : mounts_) redact(text, mount, mount.substr(0, mount.rfind('/') + 1) + "<account>");
+    }
+
+private:
+    static void redact(std::string& text, const std::string& profile, std::string_view marker) {
         std::string redacted;
         std::size_t copied = 0;
         for (std::size_t at = 0; at + profile.size() <= text.size();) {
@@ -164,6 +170,7 @@ private:
     }
 
     std::vector<std::string> profiles_;
+    std::vector<std::string> mounts_;  // "/run/media/<account>", "/media/<account>"
 };
 
 }  // namespace qilin

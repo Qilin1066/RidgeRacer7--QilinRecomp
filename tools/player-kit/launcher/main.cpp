@@ -320,6 +320,41 @@ Prepared prepare_saying(const Kit& kit, const fs::path& chosen, const std::optio
     return work.get();
 }
 
+// choose_files_folder with `say` told how far it is, in the same way: gigabytes, a minute or many.
+template <typename Say>
+std::expected<std::string, std::string> move_files_saying(std::vector<Kit>& kits, const fs::path& folder, std::chrono::milliseconds every,
+                                                          const std::atomic<bool>* cancel, Say say) {
+    FilesProgress progress;
+    auto work = std::async(std::launch::async, [&] {
+        const StayAwake awake;
+        return choose_files_folder(kits, folder, &progress, cancel);
+    });
+    std::string last;
+    while (work.wait_for(every) != std::future_status::ready)
+        if (progress.total > 0)
+            if (const std::string now = "Moving " + show_bytes(progress.done) + " of " + show_bytes(progress.total); now != last) say(last = now);
+    return work.get();
+}
+
+// A launcher without a window that stops by itself leaves the same report as one with (own_crash.hpp), and says at
+// its next start that there is one: RecompLauncher or a terminal showed nothing but that it had ended.
+struct CrashesKept {
+    explicit CrashesKept(const Kit& kit) {
+        const fs::path folder = kit.shared_user();
+        if (take_own_crash(folder))
+            std::fprintf(stderr, "The launcher stopped unexpectedly the last time. What happened is written in %s: send it with a problem report.\n",
+                         show(folder / kOwnCrashReport).c_str());
+        keep_own_crashes(folder, crash_about(kit));
+    }
+    CrashesKept(const CrashesKept&) = delete;
+    CrashesKept& operator=(const CrashesKept&) = delete;
+    ~CrashesKept() { own_crashes_over(); }
+    static std::string crash_about(const Kit& kit) {
+        return "The launcher of " + kit.title + " QilinRecomp " + kit.version + " (launcher " + std::string(launcher_version()) + "), " +
+               release_asset_suffix() + ", stopped:";
+    }
+};
+
 // A message on one line of RecompLauncher's protocol: identify's message may hold line breaks,
 // and a second line would reach the frontend as a line of the protocol it doesn't know.
 std::string one_protocol_line(std::string text) {
@@ -529,13 +564,19 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
     }
 
     if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const CrashesKept crashes(kits.front());
     // The player's folder for the unpacked disc and the compiled files. The row left
     // empty changes nothing: what was chosen before, there or in the window, stays.
     if (prepare && !files_option.empty()) {
         std::puts("progress 0 Checking the folder for the big files");
         std::fflush(stdout);
-        const StayAwake awake;
-        const auto moved = choose_files_folder(kits, plain_path(from_utf8(files_option)));
+        std::atomic<bool> cancel{false};
+        const StopOnSignal stop_on_signal(cancel);
+        const auto moved = move_files_saying(kits, plain_path(from_utf8(files_option)), std::chrono::seconds(1), &cancel, [](const std::string& now) {
+            std::printf("progress 0 %s\n", now.c_str());
+            std::fflush(stdout);
+        });
+        if (!moved && cancel) return fail(moved.error());  // (not a wrong folder)
         if (!moved) {
             std::printf("wrong-input files %s\n", one_protocol_line(moved.error()).c_str());
             return 1;
@@ -666,6 +707,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
                 keep_failed_build(kit);
                 return fail(report);
             }
+            if (const std::string note = cache_note(kit, progress); !note.empty()) std::fprintf(stderr, "%s\n", note.c_str());
         }
 
         if (const auto saved = write_file(kit.disc_file(), input_path); !saved) return fail(saved.error());
@@ -695,9 +737,14 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
         if ((*kits)[i].game == wanted) preferred = static_cast<int>(i);
     if (!wanted.empty() && preferred < 0) return fail("This download has no game named " + wanted + ".");
     if (!claim_folder(kits->front())) return fail("This folder's launcher is already open.");
+    const CrashesKept crashes(kits->front());
+    std::atomic<bool> cancel{false};
+    const StopOnSignal stop_on_signal(cancel);
     if (files) {
-        const StayAwake awake;
-        const auto moved = choose_files_folder(*kits, from_utf8(*files));
+        const auto moved = move_files_saying(*kits, from_utf8(*files), std::chrono::seconds(5), &cancel, [](const std::string& now) {
+            std::printf("%s\n", now.c_str());
+            std::fflush(stdout);
+        });
         if (!moved) return fail(moved.error());
         std::printf("%s\n", moved->c_str());
         std::fflush(stdout);
@@ -720,8 +767,6 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
     const bool asked = std::ranges::all_of(*kits, [](const Kit& kit) { return must_build(kit, build_identity(kit)); });
     if (asked)
         if (const std::string stops = stops_a_build(*kits, slow); !stops.empty()) return fail(stops);
-    std::atomic<bool> cancel{false};
-    const StopOnSignal stop_on_signal(cancel);
     const Prepared prepared = prepare_saying(kits->front(), disc, std::nullopt, false, std::chrono::seconds(5), &cancel, [](const std::string& now) {
         std::printf("%s\n", now.c_str());
         std::fflush(stdout);
@@ -765,6 +810,7 @@ int setup_main(const std::string& chosen, const std::string& wanted, const std::
         return fail(report);
     }
     std::printf("%s is built, in %s: %s\n", kit.title.c_str(), duration_text(progress.seconds).c_str(), show(kit.game_exe()).c_str());
+    if (const std::string note = cache_note(kit, progress); !note.empty()) std::printf("%s\n", note.c_str());
     return 0;
 }
 
@@ -898,7 +944,7 @@ public:
                     }
                     if (f.disc) {
                         f.check = check_input(kit, *f.disc);
-                        if (f.check.ok) f.ready = up_to_date(kit, *identity, *f.disc, &closing_);
+                        if (f.check.ok) f.ready = up_to_date(kit, *identity, *f.disc, &closing_, &reading_);
                     }
                 }
             }
@@ -922,9 +968,7 @@ public:
                         g.screen = Screen::NeedDisc;
                         g.notice_good = false;
                         if (std::error_code gone; !fs::exists(long_path(*f.disc), gone)) {
-                            g.lost = *f.disc;
-                            g.notice = "Your " + g.kit.input_noun + " isn't at " + show(*f.disc) +
-                                       " any more. If it is on a drive that isn't connected, connect it and press Look again; else choose it again.";
+                            lose_disc(g, *f.disc);
                         } else {
                             g.notice = show(*f.disc) + ": " + f.check.message;
                         }
@@ -941,6 +985,7 @@ public:
                                    : f.unfinished                   ? "The last build didn't finish. It goes on from there."
                                                                     : "";
                         g.notice_good = true;
+                        if (play_now_ && (!several() || find_game(wanted_game_) == static_cast<int>(i))) play_built_ = static_cast<int>(i);
                         request_build(i, true);
                     }
                 }
@@ -1081,8 +1126,23 @@ public:
         char* text = SDL_GetClipboardText();
         const std::string path = path_from_text(text ? text : "", home_folder());
         SDL_free(text);
+        if (path.empty() || path.size() > 1024 || path.find_first_of("/\\") == std::string::npos) return;  // (not a path)
         std::error_code ec;
-        if (!path.empty() && from_utf8(path).is_absolute() && fs::exists(long_path(from_utf8(path)), ec)) offer_disc(from_utf8(path));
+        if (from_utf8(path).is_absolute() && fs::exists(long_path(from_utf8(path)), ec)) return offer_disc(from_utf8(path));
+        {
+            const std::lock_guard lock(mutex_);
+            if (!can_take_disc()) return;
+        }
+        // (Nothing happened at all before: a path that isn't there, or only the end of one.)
+        const std::string said = "There is nothing at " + path + ". Copy the whole path, from the drive or the first slash on.";
+        if (several()) {
+            list_notice_ = said;
+            list_notice_good_ = false;
+        } else {
+            games_.front().notice = said;
+            games_.front().notice_good = false;
+        }
+        page_ = Page::Main;
     }
     bool want_quit() const { return quit_; }
     void crashed_before(const fs::path& report) {
@@ -1183,6 +1243,8 @@ private:
     bool disc_waits_ = false;    // a list: a disc was given while a build runs, and waits for it
 
     BuildProgress build_;
+    ReadingProgress reading_;  // while the screen is Starting: the disc's files read
+    int play_built_ = -1;      // started with --play, and this game had to be built first: played once it is
     std::optional<Process> game_;
     std::chrono::steady_clock::time_point game_started_{};  // when game_ was started
     int quick_restarts_ = 0;  // restarts asked for, in a row, each soon after the start before it
@@ -1413,7 +1475,10 @@ private:
     }
 
     // A failure's text for a report or a search, without the account's folder name.
-    void copy_button(const Game& g) { copy_button(g.kit.title + " QilinRecomp " + g.kit.version + "\n" + g.failure + (g.errors.empty() ? "" : "\n" + g.errors)); }
+    void copy_button(const Game& g) {
+        static const std::string system = system_description();  // (drawn every frame: asked once)
+        copy_button(copied_message(g.kit.title + " QilinRecomp " + g.kit.version, launcher_version(), system, g.failure, g.errors));
+    }
     void copy_button(std::string text) {
         same_line_if_fits("Copy the message");
         if (!ImGui::Button("Copy the message")) return;
@@ -1460,6 +1525,8 @@ private:
         storage_.reset();
         forget_saves();
         for (Game& g : games_) {
+            g.crash_report.clear();  // (another one can be saved)
+            g.crash_message.clear();
             const auto it = settings_.run_options.find(g.kit.game);
             show_options(g, it == settings_.run_options.end() ? std::string() : it->second);
         }
@@ -1764,6 +1831,9 @@ private:
             return;
 #endif
         g.screen = Screen::Building;
+        g.exit_code.reset();
+        g.crash_report.clear();
+        g.crash_message.clear();
         cancel_ = false;
         build_started_ = awake_ms();
         // The last build's progress cleared now, not when the build starts checking: its "Done" at
@@ -1801,13 +1871,18 @@ private:
             const bool previous = !built && !cancel_ && built_from(kit, disc);
             post([this, index, built, previous, missing, last_lines, slow = *vulkan, took = last_build_time(kit)] {
                 building_ = -1;
+                const bool meant = play_built_ == static_cast<int>(index);
+                if (meant) play_built_ = -1;
                 Game& done = games_[index];
                 done.build_took = took;
                 if (built) {
                     done.screen = Screen::Ready;
                     done.notice = "The game is built: it took " + duration_text(build_.seconds) + ".";
                     if (!slow.empty()) done.notice += " " + slow;
-                    done.notice_good = slow.empty();
+                    const std::string kept = cache_note(done.kit, build_);
+                    if (!kept.empty()) done.notice += " " + kept;
+                    done.notice_good = slow.empty() && kept.empty();
+                    if (meant) play(index);  // (Steam or a frontend asked for the game: an update had to be built first)
                 } else {
                     done.screen = Screen::BuildFailed;
                     done.paused = cancel_;
@@ -1919,11 +1994,22 @@ private:
         });
     }
 
+    // The remembered disc isn't there: asked for, with a button to look for it again.
+    static void lose_disc(Game& g, fs::path disc) {
+        g.screen = Screen::NeedDisc;
+        g.notice = "Your " + g.kit.input_noun + " isn't at " + show(disc) +
+                   " any more. If it is on a drive that isn't connected, connect it and press Look again; else choose it again.";
+        g.notice_good = false;
+        g.disc.reset();
+        g.lost = std::move(disc);
+    }
+
     // `once`: an option for this start only (run_once).
     void play(std::size_t index, const std::string& once = {}) {
         Game& g = games_[index];
         if (!g.disc) return;
         auto_start_at_ = 0;
+        play_built_ = -1;
         g.exit_code.reset();
         g.crash_report.clear();
         g.crash_message.clear();
@@ -1932,6 +2018,11 @@ private:
             g.notice = kGameTaken;
             g.notice_good = false;
             request_build(index, true);
+            return;
+        }
+        // Its drive was taken out while this window was open: the game would only start and stop again.
+        if (std::error_code gone; !fs::exists(long_path(*g.disc), gone)) {
+            lose_disc(g, *g.disc);
             return;
         }
         auto command = game_command(g.kit, *g.disc);
@@ -2036,29 +2127,29 @@ private:
         g.exit_code = code;
     }
 
-    // crash_report: the logs and the newest capture, packed for the player to send.
+    // crash_report: the logs and the newest capture, packed for the player to send: after the game stopped, and
+    // as well when a build failed, the game didn't start, or only looks wrong.
     void make_crash_report(std::size_t index) {
         Game& g = games_[index];
-        if (!g.exit_code) return;
-        g.crash_message = "Saving the crash report...";
-        run_task([this, index, kit = g.kit, code = *g.exit_code] {
-            auto saved = save_crash_report(kit, code);
+        g.crash_message = "Saving the report...";
+        run_task([this, index, kit = g.kit, code = g.exit_code] {
+            auto saved = save_crash_report(kit, code, describe_graphics());
             post([this, index, report = std::move(saved)] {
                 Game& done = games_[index];
                 if (report) {
                     done.crash_report = *report;
                     done.crash_message = "Saved " + show(report->filename()) + " in " + show(report->parent_path()) + ".";
                 } else {
-                    done.crash_message = "The crash report couldn't be saved: " + report.error() + ".";
+                    done.crash_message = "The report couldn't be saved: " + report.error() + ".";
                 }
             });
         });
     }
 
     void draw_crash_report(Game& g, std::size_t index) {
-        if (!g.kit.crash_report || !g.exit_code) return;
+        if (!g.kit.crash_report) return;
         if (g.crash_report.empty()) {
-            if (ImGui::Button("Save crash report")) make_crash_report(index);
+            if (ImGui::Button(g.exit_code ? "Save crash report" : "Save a report")) make_crash_report(index);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Saves the game's logs and its newest capture on this computer, to send with a problem report.");
         } else if (ImGui::Button("Open the report's folder")) {
             show_file(g.crash_report.parent_path());
@@ -2151,7 +2242,7 @@ private:
                 }
                 // The new launcher sees the new version and builds the games set up again (a game's
                 // own shortcut, --game, still goes straight into that game).
-                if (const auto restarted = start_detached(*installed, wanted_game_); restarted) {
+                if (const auto restarted = start_detached(*installed, restart_arguments(wanted_game_, play_now_, extra_)); restarted) {
                     quit_ = true;
                 } else {
                     update_ = UpdateState::Known;
@@ -2410,6 +2501,10 @@ void App::draw_more() {
             wrapped("Unpacked disc images no game here uses any more: " + show_bytes(storage_->unused_discs) + ".");
             if (ImGui::Button("Remove the unused discs")) free_space(remove_unused_discs, "Removed.");
         }
+        if (storage_->reports) {
+            wrapped("Saved problem reports: " + show_bytes(storage_->reports) + ".");
+            if (ImGui::Button("Remove the reports")) free_space(remove_reports, "Removed.");
+        }
         if (storage_->update_leftovers) {
             wrapped("Left beside this download by updates that didn't finish: " + show_bytes(storage_->update_leftovers) +
                     ". The version before is in there: it isn't needed once this one starts the game.");
@@ -2436,6 +2531,13 @@ void App::draw_more() {
     }
     same_line_if_fits("Open its folder");
     if (ImGui::Button("Open its folder")) show_file(first.top);
+    for (std::size_t i = 0; i < games_.size(); ++i) {
+        if (!games_[i].kit.crash_report) continue;
+        ImGui::PushID(static_cast<int>(i));
+        if (several()) ImGui::TextUnformatted(games_[i].kit.title.c_str());
+        draw_crash_report(games_[i], i);
+        ImGui::PopID();
+    }
     if (!several() && games_.front().screen != Screen::Starting) {
         if (!confirm_uninstall_) {
             if (ImGui::Button("Remove the game")) confirm_uninstall_ = focus_keep_ = true;
@@ -2962,7 +3064,14 @@ void App::draw_one(bool focus_primary) {
     const Kit& kit = g.kit;
     if (!g.disc_warning.empty() && g.screen != Screen::Starting) coloured(kWarning, g.disc_warning);
     switch (g.screen) {
-        case Screen::Starting: wrapped("Checking the download and your " + kit.input_noun + "..."); break;
+        case Screen::Starting: {
+            // (Gigabytes at each start where the drive doesn't say which files changed: some network drives.)
+            const std::uint64_t all = reading_.total, read = std::min<std::uint64_t>(reading_.done, all);
+            if (read > 0) ImGui::ProgressBar(static_cast<float>(static_cast<double>(read) / static_cast<double>(all)), ImVec2(-1, 0),
+                                             ("Checking " + kit.the_input() + ": " + show_bytes(read) + " of " + show_bytes(all)).c_str());
+            else wrapped("Checking the download and your " + kit.input_noun + "...");
+            break;
+        }
         case Screen::NeedDisc:
             if (!g.notice.empty()) {
                 coloured(g.notice_good ? kGood : kWarning, g.notice);
@@ -3004,6 +3113,7 @@ void App::draw_one(bool focus_primary) {
                     if (ImGui::Button("Build again from scratch")) request_build(0, false);
                 }
                 copy_button(g);
+                draw_crash_report(g, 0);
             }
             // A failed rebuild (after an update, the disk full) leaves the last game in place
             // (build_game swaps only on success): it can still be played, from the disc it was
@@ -3064,7 +3174,8 @@ void App::draw_one(bool focus_primary) {
             coloured(kWarning, g.failure);
             if (!g.notice.empty() && !g.notice_good) coloured(kWarning, g.notice);  // a disc dropped here and refused
             if (!g.errors.empty()) {
-                ImGui::TextColored(g_quiet, "The end of run-errors.log (send it with run.log when reporting a problem):");
+                quiet(kit.crash_report ? "The end of run-errors.log (the report holds it, with the other logs):"
+                                       : "The end of run-errors.log (send it with run.log when reporting a problem):");
                 const float room = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 5;
                 draw_failed_log(g, room > 80 ? room : 80);
             }
@@ -3235,6 +3346,9 @@ void App::draw_row(std::size_t index) {
                 ImGui::BeginDisabled(!g.disc || queued);
                 if (ImGui::Button("Build again from scratch")) request_build(index, false);
                 ImGui::EndDisabled();
+                ImGui::BeginDisabled(!idle);
+                draw_crash_report(g, index);
+                ImGui::EndDisabled();
             }
             same_line_if_fits(another_label(kit).c_str());
             if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
@@ -3281,7 +3395,8 @@ void App::draw_row(std::size_t index) {
         case Screen::GameFailed:
             coloured(kWarning, g.failure);
             if (!g.errors.empty()) {
-                ImGui::TextColored(g_quiet, "The end of run-errors.log (send it with run.log when reporting a problem):");
+                quiet(kit.crash_report ? "The end of run-errors.log (the report holds it, with the other logs):"
+                                       : "The end of run-errors.log (send it with run.log when reporting a problem):");
                 draw_failed_log(g, ImGui::GetTextLineHeightWithSpacing() * 6);
             }
             ImGui::BeginDisabled(!idle);
@@ -3313,6 +3428,12 @@ void App::draw_row(std::size_t index) {
         if (ImGui::Button("Keep it")) confirm_remove_ = -1;
     }
     ImGui::PopID();
+}
+
+// What a display has for windows (without the taskbar or the panels), in the window's own units; 0 where it isn't said.
+WindowSize room_on(SDL_DisplayID display) {
+    SDL_Rect usable{};
+    return SDL_GetDisplayUsableBounds(display, &usable) ? WindowSize{usable.w, usable.h} : WindowSize{};
 }
 
 }  // namespace
@@ -3386,11 +3507,13 @@ int main(int argc, char** argv) {
     {
         const int chosen = loaded ? load_settings(loaded->front()).text_percent : 0;
         const int percent = std::max(100, chosen ? chosen : system_text_percent());
-        SDL_Rect usable{};
-        if (percent > 100 && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
-            width = std::max(width, std::min(width * percent / 100, usable.w * 9 / 10));
-            height = std::max(height, std::min(height * percent / 100, usable.h * 85 / 100));
+        const WindowSize usable = room_on(SDL_GetPrimaryDisplay());
+        if (percent > 100 && usable.width > 0) {
+            width = std::max(width, std::min(width * percent / 100, usable.width * 9 / 10));
+            height = std::max(height, std::min(height * percent / 100, usable.height * 85 / 100));
         }
+        const WindowSize fits = fit_window({width, height}, usable);
+        width = fits.width, height = fits.height;
     }
 #if !defined(_WIN32)
     // Retina, and Wayland's scales: the window's size in points, drawn at its
@@ -3430,7 +3553,11 @@ int main(int argc, char** argv) {
     }
 #endif
     SDL_SetRenderVSync(renderer, 1);
-    SDL_SetWindowMinimumSize(window, static_cast<int>(560 * scale), static_cast<int>(400 * scale));
+    const auto hold_smallest = [&] {
+        const WindowSize least = fit_window({static_cast<int>(560 * scale), static_cast<int>(400 * scale)}, room_on(SDL_GetDisplayForWindow(window)));
+        SDL_SetWindowMinimumSize(window, least.width, least.height);
+    };
+    hold_smallest();
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -3479,8 +3606,7 @@ int main(int argc, char** argv) {
         const Kit& kit = loaded->front();
         const fs::path folder = kit.shared_user();
         if (take_own_crash(folder)) app.crashed_before(folder / kOwnCrashReport);
-        keep_own_crashes(folder, "The launcher of " + kit.title + " QilinRecomp " + kit.version + " (launcher " + std::string(launcher_version()) + "), " +
-                                     release_asset_suffix() + ", stopped:");
+        keep_own_crashes(folder, CrashesKept::crash_about(kit));
     }
     app.start(std::move(loaded), claimed);
 #if defined(__linux__)
@@ -3544,7 +3670,7 @@ int main(int argc, char** argv) {
                 if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                     if (const float now = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(window)); now > 0.5f && now != scale) {
                         scale = now;
-                        SDL_SetWindowMinimumSize(window, static_cast<int>(560 * scale), static_cast<int>(400 * scale));
+                        hold_smallest();
                     }
                 }
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {  // (back from the system's settings, perhaps)

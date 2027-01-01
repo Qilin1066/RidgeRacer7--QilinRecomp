@@ -66,6 +66,7 @@ struct Storage {
     std::uintmax_t cache = 0;         // the compiled files kept for quick rebuilds
     std::uintmax_t unused_discs = 0;  // unpacked disc images no game is set up from
     std::uintmax_t builds = 0;        // the built games, with their C++ and logs
+    std::uintmax_t reports = 0;       // saved problem reports (crash_report.hpp), each with a capture
     std::uintmax_t used_discs = 0;    // unpacked disc images the games play from
     std::uintmax_t download = 0;      // the download itself (what kit/files.txt names)
     std::uintmax_t update_leftovers = 0;  // folders of updates that didn't finish (update_leftovers, update.hpp)
@@ -79,6 +80,7 @@ bool same_or_inside(const std::filesystem::path& path, const std::filesystem::pa
 // Each says what couldn't be removed ("" if all went).
 std::string clear_cache(const std::vector<Kit>& kits);
 std::string remove_unused_discs(const std::vector<Kit>& kits);
+std::string remove_reports(const std::vector<Kit>& kits);
 
 // Takes one game's build off the computer: work/ (its folder there), the object
 // cache, the remembered disc, unpacked discs nothing uses any more, and the

@@ -451,6 +451,30 @@ void test_kit() {
         atomic.image_based = false;
         CHECK(driver_advice(atomic, DriverFault::NoLoader).find("sudo dnf install vulkan-loader mesa-vulkan-drivers") != std::string::npos);
     }
+    {
+        // In a container: the computer's distribution first; a Flatpak's driver is its own, not a package of the computer's.
+        const std::string sdk = "NAME=x\nPRETTY_NAME=\"Freedesktop SDK 24.08\"\n", host = "PRETTY_NAME=\"Bazzite 41\"\n";
+        CHECK(distribution_name(sdk, host) == "Bazzite 41, in Freedesktop SDK 24.08" && distribution_name(sdk, "") == "Freedesktop SDK 24.08" &&
+              distribution_name("", host) == "Bazzite 41" && distribution_name(host, host) == "Bazzite 41" && distribution_name("", "").empty());
+        GraphicsFacts facts{"fedora", false, true, false, false, true, true};
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("flatpak update") != std::string::npos);
+        facts.flatpak = false;
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("flatpak") == std::string::npos);
+    }
+    CHECK(vulkan_result_name(-9) == "VK_ERROR_INCOMPATIBLE_DRIVER" && vulkan_result_name(-3) == "VK_ERROR_INITIALIZATION_FAILED" && vulkan_result_name(-1000) == "VkResult -1000");
+    CHECK(graphics_line("Card", (1u << 22) | (3u << 12) | 280u, "NVIDIA 566.36", false) == "Graphics: Card, Vulkan 1.3.280, driver NVIDIA 566.36\n" &&
+          graphics_line("llvmpipe", 1u << 22, "", true) == "Graphics: llvmpipe, Vulkan 1.0.0, driver unknown (drawn by the processor)\n");
+    CHECK(copied_message("Game QilinRecomp 1.2.3", "48", "Windows 10.0.26100 x64", "It stopped.", "error: x") ==
+              "Game QilinRecomp 1.2.3\nLauncher 48, Windows 10.0.26100 x64\nIt stopped.\nerror: x" &&
+          copied_message("G", "48", "S", "It stopped.", "") == "G\nLauncher 48, S\nIt stopped.");
+    // 1280x800 at 150 % (a handheld), 780x500 and 560x400 at that scale: inside what the taskbar leaves. An ordinary screen keeps its size.
+    CHECK((fit_window({1170, 750}, {1280, 728}) == WindowSize{1170, 655} && fit_window({840, 600}, {1280, 728}) == WindowSize{840, 600} &&
+           fit_window({1560, 1000}, {1280, 752}) == WindowSize{1216, 676} && fit_window({780, 500}, {1920, 1032}) == WindowSize{780, 500} &&
+           fit_window({780, 500}, {}) == WindowSize{780, 500}));
+    // After an update: what this launcher was started with (Steam's --play, a shortcut's game, the game's own options).
+    CHECK((restart_arguments("", false, {}).empty() &&
+           restart_arguments("one", true, {"--a", "b c"}) == std::vector<std::string>({"--game", "one", "--play", "--", "--a", "b c"})));
+    CHECK(usable_memory(8, 3) == 3 && usable_memory(8, 30) == 8 && usable_memory(8, 0) == 8);
     CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
           zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
@@ -1022,6 +1046,23 @@ void test_words() {
     const std::string content = source(recompiler / "content.cpp") + source(recompiler / "title.cpp");
     const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
     code += content;
+
+    // The troubleshooting page's table of a build that fails: its messages are looked for there, so they must be the launcher's.
+    {
+        std::string page = source(std::filesystem::path(QILIN_LAUNCHER_SOURCE) / "../../../docs/troubleshooting.md");
+        const std::size_t from = page.find("\n## The game doesn't build"), to = from == std::string::npos ? from : page.find("\n## ", from + 4);
+        page = from == std::string::npos ? std::string() : page.substr(from, to - from);
+        for (std::size_t at = 0; (at = page.find("\n| \"", at)) != std::string::npos; ++at) {
+            const std::string cell = page.substr(at + 3, page.find(" | ", at + 3) - at - 3);
+            for (std::size_t open = cell.find('"'); open != std::string::npos;) {
+                const std::size_t close = cell.find('"', open + 1);
+                if (close == std::string::npos) break;
+                const std::string said = cell.substr(open + 1, close - open - 1);
+                if (code.find(said) == std::string::npos) std::printf("the troubleshooting page has a message the launcher hasn't: %s\n", said.c_str()), ++failures;
+                open = cell.find('"', close + 1);
+            }
+        }
+    }
 
     std::set<std::string> seen;
     bool from_recompiler = false, from_content = false;

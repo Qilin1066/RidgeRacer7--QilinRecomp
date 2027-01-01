@@ -1582,10 +1582,10 @@ int main(int argc, char** argv) {
             // (The game says nothing of it in a race: that player's car only rolls to a stop.)
             if (players.second_lost) {
                 qilin::rt::log("(controllers) player two's was disconnected");
-                menu.notify("Player two's controller was disconnected. Connect it again to go on.", 8000);
+                menu.notify("Player two's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.", 12000);
             } else if (players.first_lost) {
                 qilin::rt::log("(controllers) player one's was disconnected");
-                menu.notify("Player one's controller was disconnected. Connect it again to go on.", 8000);
+                menu.notify("Player one's controller was disconnected. Connect it again to go on. If they had paused the game, hold Start to end the pause.", 12000);
             }
             const rr7::PlayersPads asked_for = rr7::players_pads(pressed, pressed_second, split);
             pressed = asked_for.first, pressed_second = asked_for.second;
@@ -1599,7 +1599,8 @@ int main(int argc, char** argv) {
             rr7::PadState second = pressed_second;
             if (second_pad && split && !menu.is_open())
                 second = let_go_second.look(rr7::players_pads(rr7::compose(controls, pads_input(display.player_pads(2))), pressed_second, false).first, SDL_GetTicks());
-            if (split) rr7::stand_in(current, second, first_away, !second_there);
+            static rr7::StandIn stand_in;
+            if (split) stand_in.look(current, second, first_away, !second_there, SDL_GetTicks());
             rr7::set_second_pad(players.second_port ? &second : nullptr);
             if (as_wheel) {
                 wheel.digital1 = current.digital1, wheel.digital2 = current.digital2;  // (let_go's and RR7_PRESS's)

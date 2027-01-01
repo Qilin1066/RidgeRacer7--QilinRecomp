@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <utility>
 
 #include "machine.hpp"
 #include "qilin/host/player_places.hpp"
@@ -47,7 +48,7 @@ public:
     Now look(bool two, qilin::host::SecondPlayer who, bool there, bool first_away) {
         Now now;
         // (Once two play they do until the game leaves for its menus: with player two's controller gone, player one's goes on as
-        // it is held, and the game is still shown a second one, at rest, for stand_in.)
+        // it is held, and the game is still shown a second one, at rest, for StandIn.)
         now.split = two && who != qilin::host::SecondPlayer::none && (there || split_);
         now.second_port = there || now.split;
         now.changed = now.split != split_ || (now.split && who != who_);
@@ -63,13 +64,27 @@ private:
     qilin::host::SecondPlayer who_ = qilin::host::SecondPlayer::none;
 };
 
-// The game's pause ends only by the player who opened it. With their controller gone, a battery empty, nobody could: while two
-// play and one's is away, the other's Start is theirs too.
-inline void stand_in(PadState& first, PadState& second, bool first_away, bool second_away) {
-    const uint16_t one = first.digital1 & kStart, two = second.digital1 & kStart;
-    if (second_away) second.digital1 = static_cast<uint16_t>(second.digital1 | one);
-    if (first_away) first.digital1 = static_cast<uint16_t>(first.digital1 | two);
-}
+// The game's pause is the player's who opened it: nobody else ends it or moves in it. With their controller gone, a battery
+// empty, it would stay for ever: while two play and one's is away, the other's Start, held for a second, is theirs too. (Not at
+// once: pressed by both, the pause that opens is player two's, and player one couldn't leave the race by it.)
+class StandIn {
+public:
+    static constexpr uint64_t kHoldMs = 1000;
+    void look(PadState& first, PadState& second, bool first_away, bool second_away, uint64_t now_ms) {
+        const bool one = held(0, first, now_ms), two = held(1, second, now_ms);
+        if (second_away && one) second.digital1 = static_cast<uint16_t>(second.digital1 | kStart);
+        if (first_away && two) first.digital1 = static_cast<uint16_t>(first.digital1 | kStart);
+    }
+
+private:
+    bool held(int player, const PadState& pad, uint64_t now_ms) {
+        if (!(pad.digital1 & kStart)) return down_[player] = false;
+        if (!std::exchange(down_[player], true)) since_[player] = now_ms;
+        return now_ms - since_[player] >= kHoldMs;
+    }
+    bool down_[2] = {};
+    uint64_t since_[2] = {};
+};
 
 // What the two of them press, as the game is given it. `split`: each has their own; else both are player one's, and the
 // second controller, there or not, does nothing.

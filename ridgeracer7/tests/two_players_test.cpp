@@ -61,14 +61,23 @@ int main() {
         check(!now.split && !now.second_port && now.changed && !now.second_lost, "back in the menus every controller is player one's");
     }
     {
+        rr7::StandIn both;
         rr7::PadState first, other;
-        first.digital1 = rr7::kStart | 0x10, first.digital2 = 0x40;
-        rr7::stand_in(first, other, false, false);
-        check(other == rr7::PadState{}, "with both there each has their own Start");
-        rr7::stand_in(first, other, false, true);
-        check(other.digital1 == rr7::kStart && other.digital2 == 0, "player two's away: player one's Start, and no more, is theirs too");
-        first = {}, other = {}, other.digital1 = rr7::kStart;
-        rr7::stand_in(first, other, true, false);
+        const auto look = [&](uint16_t one, uint16_t two, bool first_away, bool second_away, uint64_t ms) {
+            first = {}, other = {}, first.digital1 = one, other.digital1 = two;
+            both.look(first, other, first_away, second_away, ms);
+        };
+        look(rr7::kStart, 0, false, false, 100), look(rr7::kStart, 0, false, false, 5000);
+        check(other == rr7::PadState{}, "with both there each has their own Start, however long it is held");
+        look(0, 0, false, true, 5100), look(rr7::kStart | 0x10, 0, false, true, 5200);
+        check(other == rr7::PadState{} && first.digital1 == (rr7::kStart | 0x10), "player two's away: player one's Start is their own, for a pause of theirs");
+        look(rr7::kStart | 0x10, 0, false, true, 6199);
+        check(other.digital1 == 0, "... until it is held");
+        look(rr7::kStart | 0x10, 0, false, true, 6200);
+        check(other.digital1 == rr7::kStart, "for a second: then it is player two's too, and nothing else is");
+        look(0, 0, false, true, 6300), look(rr7::kStart, 0, false, true, 6400);
+        check(other.digital1 == 0, "let go, the next press starts anew");
+        look(0, rr7::kStart, true, false, 7000), look(0, rr7::kStart, true, false, 8000);
         check(first.digital1 == rr7::kStart, "and the other way round");
     }
 

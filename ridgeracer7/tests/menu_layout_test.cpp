@@ -77,7 +77,7 @@ namespace rr7 {
 void request_pause(bool, PauseFor) {}
 bool held_at(HoldPoint) { return true; }
 void wait_for_flip(std::chrono::nanoseconds) {}
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__)  // (phone.hpp has it inline elsewhere)
 namespace phone {
 bool sparing() { return false; }
 }  // namespace phone

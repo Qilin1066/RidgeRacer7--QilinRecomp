@@ -26,6 +26,7 @@
 
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
+#include "interpolation_cadence.hpp"
 #include "pad_words.hpp"
 #include "sound_calls.hpp"
 #include "pause.hpp"
@@ -1326,7 +1327,7 @@ const char* Menu::held_back() {
     const double fps = 1000.0 * double(recent.size()) / double(sum), hz = display_.refresh_hz();
     // (As main.cpp asks for them: none between on a hot phone, else as many as the display shows.)
     const bool sparing = phone::sparing();
-    const double full = sparing ? 60.0 : s_.interpolate ? std::clamp(hz > 0 ? hz : 120.0, 60.0, 240.0) : 60.0;
+    const double full = sparing ? 60.0 : s_.interpolate ? hz > 0 ? std::max(60.0, InterpolationCadence::for_display(hz, s_.vsync && !s_.variable_refresh)) : 120.0 : 60.0;
     if (fps >= full * 0.97) held_back_ = "full speed";
     else if (s_.vsync && hz > 0 && hz < full * 0.97 && fps >= hz * 0.97) held_back_ = "held by the display";
     else held_back_ = share > 0.25 ? "held by the graphics card" : "held by the processor";

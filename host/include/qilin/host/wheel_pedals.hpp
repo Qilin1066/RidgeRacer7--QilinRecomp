@@ -20,18 +20,38 @@ namespace qilin::host {
 class PedalAxes {
 public:
     PedalAxes() = default;
-    explicit PedalAxes(const std::vector<int16_t>& start) {
-        for (const int16_t v : start) axes_.push_back({v, v, false});
+    // Where each axis is as it is opened. `known`: whether SDL has a first value of its driver's (rests() gives it later).
+    explicit PedalAxes(const std::vector<int16_t>& start, const std::vector<bool>& known = {}) {
+        for (size_t i = 0; i < start.size(); ++i) axes_.push_back({start[i], start[i], start[i], i >= known.size() || known[i], false, false});
     }
-    // Every report of an axis, in order. Until a wheel sends its first, its driver gives a value of its own: the middle, or
-    // (Linux) the bottom of the axis, which for pedals that rest at the top is all the way down. So an axis whose first
-    // report is at an end far from there has rested at that end all along: no foot goes that way in one report.
+    bool knows(size_t axis) const { return axis >= axes_.size() || axes_[axis].known; }
+    // SDL's first value of an axis that had none as it was opened.
+    void rests(size_t axis, int value) {
+        if (axis >= axes_.size() || axes_[axis].known) return;
+        Axis& a = axes_[axis];
+        a.rest = value, a.known = true;
+        if (!a.reported) a.now = value;
+    }
+    // Every report of an axis, in order.
     void moved(int axis, int value) {
         if (axis < 0 || static_cast<size_t>(axis) >= axes_.size()) return;
         Axis& a = axes_[static_cast<size_t>(axis)];
         if (value == a.now) return;
-        if (!a.reported && std::abs(value) > 29000 && std::abs(value - a.rest) > 24000) a.rest = value;
+        a.jumped = axis > 0 && a.known && !a.reported && std::abs(value) > 29000 && std::abs(value - a.rest) > 24000;
+        if (a.jumped) a.first = value;
         a.reported = true, a.now = value;
+    }
+    // After each poll's reports. A wheel that hasn't sent any yet has values of its driver's own: the middle, or (Linux) the
+    // bottom of each axis, which for pedals that rest at the top is all the way down. Its first report then puts all its
+    // pedals at their ends at once, just after it was opened, and that is where they rest. One axis alone is never taken so:
+    // that is a foot, however fast.
+    void polled(uint64_t now) {
+        if (!since_) since_ = now + 1;
+        const bool first_report = now < since_ + 1000 && std::count_if(axes_.begin(), axes_.end(), [](const Axis& a) { return a.jumped; }) > 1;
+        for (Axis& a : axes_) {
+            if (first_report && a.jumped) a.rest = a.first;
+            a.jumped = false;
+        }
     }
     size_t size() const { return axes_.size(); }
     int value(size_t axis) const { return axis < axes_.size() ? axes_[axis].now : 0; }
@@ -40,8 +60,8 @@ public:
 
 private:
     struct Axis {
-        int rest = 0, now = 0;
-        bool reported = false;
+        int rest = 0, now = 0, first = 0;
+        bool known = true, reported = false, jumped = false;
     };
     // The axes after the wheel's own that rest at an end, in order: the first is the accelerator, the second the brake. None:
     // both share the axis after the wheel's, which rests in the middle.
@@ -56,6 +76,7 @@ private:
         return std::clamp(static_cast<float>(which == 0 ? -axes_[1].now : axes_[1].now) / 32767.0f, 0.0f, 1.0f);
     }
     std::vector<Axis> axes_;
+    uint64_t since_ = 0;  // the first poll after it was opened
 };
 
 // A pedal the player set: the kind of device it is on (SDL's GUID of it, as text), its axis, and where it was let go and all

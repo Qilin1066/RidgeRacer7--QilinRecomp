@@ -542,15 +542,18 @@ public final class LauncherActivity extends Activity {
             }
         }, "saves").start();
     }
-    private static void checkBackup(Context context, Path made, Uri uri) throws IOException {
-        boolean whole;
-        try (InputStream back = context.getContentResolver().openInputStream(uri)) {
-            whole = back == null || WholeCopy.same(made, back);
-        } catch (IOException | RuntimeException e) {
-            android.util.Log.w("QilinLauncher", "The backup can't be read back", e);  // (an app that only takes files: nothing is known)
-            return;
+    private static void checkBackup(Context context, Path made, Uri uri) throws IOException, InterruptedException {
+        // (Some apps are still putting it away as they take the last byte: looked at again before it is called cut short.)
+        for (int looks = 0; ; ++looks) {
+            try (InputStream back = context.getContentResolver().openInputStream(uri)) {
+                if (back == null || WholeCopy.same(made, back)) return;
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("QilinLauncher", "The backup can't be read back", e);  // (an app that only takes files: nothing is known)
+                return;
+            }
+            if (looks == 2) throw new IOException(WholeCopy.CUT);
+            Thread.sleep(1500);
         }
-        if (!whole) throw new IOException(WholeCopy.CUT);
     }
     private static OutputStream openOutput(Context context, Uri uri) throws IOException {
         // "wt" empties a file chosen over an old one; a provider that refuses that mode is given "w".
@@ -568,7 +571,6 @@ public final class LauncherActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == BACK_UP || request == RESTORE) { moveSaves(data.getData(), request == RESTORE); return; }
         if (request < IMPORT || request > EXPORT_PREVIOUS_GAME_LOG) return;
-        if (request == IMPORT && workStatus == null) keepLeave(this, data.getData());
         transfer(request, data.getData());
     }
     // The disc copied from the folder `uri`, or a log written to it.
@@ -592,6 +594,7 @@ public final class LauncherActivity extends Activity {
                         GameName.check(context.getContentResolver(), uri, folder, signal);
                         String needs = DocumentTree.needs(context.getContentResolver(), uri, folder);
                         if (needs != null) throw new IOException(needs);
+                        keepLeave(context, uri);  // (not for a wrong folder, which would take the place of an unfinished copy's)
                         long size = DocumentTree.size(context.getContentResolver(), uri, folder);
                         // (What an earlier copy left is part of it, or goes.)
                         File beside = disc.getParent().toFile();

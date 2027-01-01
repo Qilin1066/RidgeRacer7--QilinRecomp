@@ -1,5 +1,6 @@
 // The controllers' rules without SDL (pad_rules.hpp), and what the player is told of them (the game's pad_words_said.hpp).
 #include "qilin/host/pad_rules.hpp"
+#include "qilin/host/player_places.hpp"
 
 #include <cstdio>
 
@@ -18,40 +19,44 @@ int main() {
         OpenRetries r;
         check(!r.due(0) && r.failed(5, 100) && !r.due(1099) && r.due(1100) == 5 && r.waits(5), "one that couldn't be opened is tried again after a second");
         check(!r.failed(5, 1100) && !r.due(3099) && r.due(3100) == 5, "then after two, said only the first time");
-        uint64_t now = 3100;
-        for (int i = 0; i < 20; ++i) r.failed(5, now), now += 30000;
-        check(r.due(now) == 5, "never more than half a minute apart");
-        r.gone(5);
-        check(!r.due(now + 100000) && !r.waits(5), "opened or unplugged: no more");
-    }
-    {
-        PadTwins t;
-        uint64_t now = 0;
-        const auto both = [&](uint32_t x, uint32_t y) { return t.look({{1, x}, {2, y}}, now += 16); };
-        both(0, 0);
-        for (int i = 0; i < 2; ++i) both(kPadA, 0), both(kPadA, kPadA), both(0, kPadA), both(0, 0);  // (one poll later)
-        check(!t.of(2) && !t.of(1), "twice together may be chance");
-        both(kPadB, kPadB), both(0, 0);
-        check(t.of(2) == 1 && !t.of(1), "three presses at the same times: one controller");
-        for (int i = 0; i < 20; ++i) both(kPadA, kPadA);
-        check(t.of(2) == 1, "held for long");
-        both(kPadA | kPadTouchpad, kPadA);
-        for (int i = 0; i < 20; ++i) both(kPadA | kPadTouchpad, kPadA);
-        check(t.of(2) == 1, "a button that only the real one has says nothing");
-        bool changed = false;
-        for (int i = 0; i < 20; ++i) changed = both(kPadA | kPadX, kPadA) || changed;
-        check(changed && !t.of(2), "a button of one alone: two controllers");
-    }
-    {
-        // Two people who race: both on the gas at the start, each letting go in their own time.
-        PadTwins t;
-        uint64_t now = 0;
-        for (int i = 0; i < 2000; ++i) {
-            now += 16;
-            t.look({{1, i % 50 < 25 ? uint32_t(kPadA) : 0u}, {2, i % 57 < 25 ? uint32_t(kPadA) : 0u}}, now);
-            if (t.of(2)) break;
+        unsigned tries = 2;
+        for (uint64_t now = 3100; now < 3600000; now += 16)
+            if (r.due(now)) ++tries, r.failed(5, now);
+        check(tries == OpenRetries::kTries && r.waits(5), "five tries, and no more in an hour's play");
+        tries = 0;
+        for (uint64_t now = 3600000; now < 3620000; now += 16) {
+            r.looked_at(now);
+            if (r.due(now)) ++tries, r.failed(5, now);
         }
-        check(!t.of(2), "two people aren't one");
+        check(tries == 4 && !r.due(3700000), "again every five seconds while the list of them is on the screen");
+        r.gone(5);
+        r.looked_at(3800000);
+        check(!r.due(3800000) && !r.waits(5), "opened or unplugged: no more");
+    }
+    {
+        // Two people at two controllers, tapping quickly, the same buttons or others, are always two: a thousand pairs of them.
+        // (A rule that took two whose presses came together for one controller listed twice was wrong for nearly all.)
+        uint32_t seed = 1;
+        const auto dice = [&](uint32_t sides) { return (seed = seed * 1664525 + 1013904223) / 65536 % sides; };
+        unsigned wrong = 0;
+        for (int run = 0; run < 1000; ++run) {
+            PlayerPlaces p;
+            p.set(SecondPlayer::second_controller);
+            p.connected(1, "xbox", "port 1", false), p.connected(2, "xbox", "port 2", false);
+            p.used(1), p.used(2);
+            bool held[2]{};
+            uint32_t next[2]{dice(200), dice(200)};
+            bool right = true;
+            for (uint32_t now = 0; now < 5000; now += 16) {
+                for (uint32_t i = 0; i < 2; ++i) {
+                    if (now >= next[i]) held[i] = !held[i], next[i] = now + 40 + dice(160);
+                    if (held[i]) p.used(i + 1);
+                }
+                right = right && p.player(1) == 1 && p.player(2) == 2 && p.second_there();
+            }
+            wrong += !right;
+        }
+        check(wrong == 0, "two controllers stay two, and each its player's");
     }
     {
         BatteryWatch b;

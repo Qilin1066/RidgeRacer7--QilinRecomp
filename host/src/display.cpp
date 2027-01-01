@@ -374,7 +374,6 @@ struct Display::Impl {
     uint32_t logged = 0;
 
     OpenRetries retries;            // the controllers that couldn't be opened, to be tried again
-    PadTwins twins;
     uint32_t last_used = 0;         // the controller used last (last_pad)
     std::vector<PadNews> pad_news;  // (take_pad_news)
     void tell(PadNews news) {
@@ -420,8 +419,10 @@ struct Display::Impl {
         if (!wheel && (SDL_IsGamepad(id) || !(set_here || learner.running()))) return;
         SDL_Joystick* const j = SDL_OpenJoystick(id);
         if (!j) return;  // (a wheel's own failure is map_wheel's or open_pad's to say)
+        std::vector<bool> known;
+        for (int a = 0; a < SDL_GetNumJoystickAxes(j); ++a) known.push_back(SDL_GetJoystickAxisInitialState(j, a, nullptr));
         sticks.push_back({j, id, device, wheel, std::find(laid_out_wheels.begin(), laid_out_wheels.end(), device) != laid_out_wheels.end(),
-                          PedalAxes(axes_at_start(j))});
+                          PedalAxes(axes_at_start(j), known)});
     }
     void read_sticks() {
         int n = 0;
@@ -470,7 +471,7 @@ struct Display::Impl {
         if (!j) {
             const std::string why = SDL_GetError();
             if (retries.failed(id, SDL_GetTicks()))
-                say("controllers: can't open the steering wheel \"%s\": %s (tried again from time to time)",
+                say("controllers: can't open the steering wheel \"%s\": %s (tried again a few times)",
                     SDL_GetJoystickNameForID(id) ? SDL_GetJoystickNameForID(id) : "?", why.c_str());
             return false;
         }
@@ -500,7 +501,7 @@ struct Display::Impl {
         if (!pad) {
             const std::string why = SDL_GetError();
             if (retries.failed(id, SDL_GetTicks()))
-                say("controllers: can't open \"%s\": %s (tried again from time to time)",
+                say("controllers: can't open \"%s\": %s (tried again a few times)",
                     SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", why.c_str());
             return;
         }
@@ -514,7 +515,12 @@ struct Display::Impl {
         entry.gyro = options.gyro && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
         if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
         pads.push_back(entry);
-        if (entry.wheel) read_stick(id);
+        if (entry.wheel) {
+            read_stick(id);
+            // (Read since before it had its layout, where it couldn't be opened as a pad at first.)
+            for (Stick& one : sticks)
+                if (one.id == id) one.laid_out = std::find(laid_out_wheels.begin(), laid_out_wheels.end(), one.device) != laid_out_wheels.end();
+        }
         {
             char guid[33]{};
             SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
@@ -530,9 +536,7 @@ struct Display::Impl {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
                 say("controllers: \"%s\" disconnected", name ? name : "the controller");
                 const uint64_t at = pads[i].used_at;
-                // (Another view of one that is still there, or that one: nothing has gone from the player's hands.)
-                const bool twin = twins.of(id) || std::any_of(pads.begin(), pads.end(), [&](const Pad& p) { return twins.of(p.id) == id; });
-                if (!twin) tell({PadNews::Kind::lost, name ? name : "", at ? SDL_GetTicks() - at : PadNews::kNeverUsed, 0});
+                tell({PadNews::Kind::lost, name ? name : "", at ? SDL_GetTicks() - at : PadNews::kNeverUsed, 0});
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
@@ -1638,6 +1642,11 @@ bool Display::poll() {
     d.look_at_window();
     const uint64_t now_ms = SDL_GetTicks();
     if (const uint32_t again = d.retries.due(now_ms)) d.try_again(again);
+    for (Impl::Stick& stick : d.sticks) {
+        for (size_t a = 0; a < stick.axes.size(); ++a)
+            if (Sint16 v = 0; !stick.axes.knows(a) && SDL_GetJoystickAxisInitialState(stick.joystick, static_cast<int>(a), &v)) stick.axes.rests(a, v);
+        stick.axes.polled(now_ms);
+    }
     if (d.learner.running()) {
         std::vector<PedalLearner::Axis> axes;
         for (const Impl::Stick& stick : d.sticks)
@@ -1664,7 +1673,6 @@ bool Display::poll() {
     uint32_t b = 0;
     float set_gas = 0, set_brake = 0;
     const bool pedals_set = d.set_pedals(set_gas, set_brake);
-    std::vector<PadTwins::Held> pressed;
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* const p = pad.pad;
         uint32_t held = 0;
@@ -1735,7 +1743,6 @@ bool Display::poll() {
             say("controllers: the battery of \"%s\" is at %d%%", name ? name : "a controller", pad.charge);
             d.tell({PadNews::Kind::battery, name ? name : "", 0, pad.charge});
         }
-        if (!pad.wheel) pressed.push_back({pad.id, physical_buttons | pad.tapped});
         // Use the first controller with a readable, finite sample.
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};
@@ -1750,13 +1757,6 @@ bool Display::poll() {
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
-    if (d.twins.look(pressed, now_ms))
-        for (const PadTwins::Held& one : pressed) {
-            const uint32_t of = d.twins.of(one.id);
-            d.places.twin(one.id, of);
-            if (of) say("controllers: \"%s\" is another view of \"%s\" (a mapping program's): one player's",
-                        SDL_GetGamepadNameForID(one.id) ? SDL_GetGamepadNameForID(one.id) : "?", SDL_GetGamepadNameForID(of) ? SDL_GetGamepadNameForID(of) : "?");
-        }
     d.show_players();
     // All of them together: whichever stick and trigger is pushed furthest.
     PadsHeld all;
@@ -1901,6 +1901,7 @@ std::vector<SDL_Gamepad*> Display::menu_pads() const {
 }
 std::vector<std::string> Display::unusable_pads() const {
     std::vector<std::string> out;
+    impl_->retries.looked_at(SDL_GetTicks());  // (the list is on the screen: tried again while it is)
     int n = 0;
     SDL_JoystickID* const ids = SDL_GetJoysticks(&n);
     for (int i = 0; ids && i < n; ++i) {

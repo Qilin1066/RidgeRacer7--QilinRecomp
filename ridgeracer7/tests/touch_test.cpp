@@ -197,8 +197,14 @@ void fingers() {
         const float beside = gas.x + gas.w + 6 * l.unit;
         t.down(1, beside, gas.y, 0);
         CHECK(t.state() == TouchState{});
+        for (const TouchKey k : {TouchKey::Cross, TouchKey::Circle, TouchKey::Nitrous, TouchKey::Nitrous2}) {
+            t.move(1, l.at(k).x, l.at(k).y);
+            CHECK(t.state() == TouchState{});
+        }
         t.move(1, gas.x, gas.y);
         CHECK(t.state().gas > 0.7f);
+        t.move(1, l.at(TouchKey::Nitrous).x, l.at(TouchKey::Nitrous).y);
+        CHECK(t.state().gas > 0.7f && !t.state().nitrous && t.state().controls == 0);
         t.up(1, true, 500);
         CHECK(t.state() == TouchState{});
         t.update(TouchMode::automatic, true, true, 1000);

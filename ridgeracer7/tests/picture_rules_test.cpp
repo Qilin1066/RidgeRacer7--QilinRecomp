@@ -349,6 +349,25 @@ void halves() {
         check(right && 2 * 1280 >= w && 2 * 720 >= h, "larger ones by halves");
     }
 }
+// A film's picture, three quarters of a pixel to the right and up, reaches the screen's edges; what isn't a whole picture stays.
+void whole_pictures() {
+    const float x = 0.75f / 960, y = 0.75f / 540;
+    const rr7::HudRect film{-1 + x, 1 + x, -1 - y, 1 - y};
+    const rr7::EdgeFit fit = rr7::whole_picture_fit(film, 4, 1920, 1080);
+    const auto at = [](float ndc, float scale, float move, float size) { return move * size + (1 + ndc) / 2 * size * scale; };
+    check(fit.any() && std::fabs(at(film.x0, fit.scale_x, fit.move_x, 1920)) < 1e-2f && std::fabs(at(film.x1, fit.scale_x, fit.move_x, 1920) - 1920.75f) < 1e-2f &&
+              std::fabs(at(film.y0, fit.scale_y, fit.move_y, 1080) + 0.75f) < 1e-2f && std::fabs(at(film.y1, fit.scale_y, fit.move_y, 1080) - 1080) < 1e-2f,
+          "a film reaches the screen's edges");
+    const rr7::HudRect backdrop{-1.0148f, 1.0148f, -1.02f, 1 - y};
+    const rr7::EdgeFit down = rr7::whole_picture_fit(backdrop, 4, 1920, 1080);
+    check(down.scale_x == 1 && down.move_x == 0 && std::fabs(at(backdrop.y0, down.scale_y, down.move_y, 1080) + 10.8f) < 1e-2f &&
+              std::fabs(at(backdrop.y1, down.scale_y, down.move_y, 1080) - 1080) < 1e-2f,
+          "a backdrop larger than the picture, but short of its bottom edge, reaches that");
+    check(!rr7::whole_picture_fit({-1, 1, -1, 1}, 4, 1920, 1080).any() && !rr7::whole_picture_fit({-1.2f, 1.2f, -1.2f, 1.2f}, 4, 1920, 1080).any() &&
+              !rr7::whole_picture_fit({-1 + x, 0.4f, -1 - y, 1 - y}, 4, 1920, 1080).any() && !rr7::whole_picture_fit({-1 + x, 1 + x, 0.5f, 1 - y}, 4, 1920, 1080).any() &&
+              !rr7::whole_picture_fit({-1 + 3 * x, 1 + x, -1, 1}, 4, 1920, 1080).any() && !rr7::whole_picture_fit(film, 3, 1920, 1080).any(),
+          "a whole picture that fits already, a part of one, and a triangle stay as they are");
+}
 // What is given back first where the graphics memory is short.
 void short_memory() {
     const std::array<rr7::UnusedTexture, 3> unused{rr7::UnusedTexture{900, 100}, {800, 50}, {700, 1000}};
@@ -460,7 +479,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words(), halves(), short_memory(), left_out();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words(), halves(), whole_pictures(), short_memory(), left_out();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

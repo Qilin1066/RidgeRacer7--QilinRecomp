@@ -216,6 +216,10 @@ The game writes the RSX's commands itself (that code is the game's, and lifted),
 - **The game's own checks.** Its maths library (`NgMath`, `NgGeometry`) and its C library's heap call `abort()` when a value can't be (a square root's argument below 0 or not a number, a block's mark written over): `[the game]` lines in the log name the check, and the game exits with code 1. It also exits with 1 when `sys_memory_allocate` refuses it. Any exit of its own with a code other than 0 is reported like a stop (`report_game_ended`).
 - Tiles and zcull regions are speed on a console, not results: their parameters are kept and change nothing. `cellGcmSetTile` takes and logs parameters out of the ordinary, because the library's own answer to them isn't known here.
 
+## Pictures to the screen's edges
+
+The game lays its 2D out on 1280 by 720 and half a pixel to the right and up, three quarters of a pixel at 1920 by 1080: its films, the menus' backdrops and its fades left a line of black at the left and bottom edges (three lines at 4x). `whole_picture_fit` (`ridgeracer7/src/hud_groups.hpp`) finds a quad that is meant to span the picture, none of its edges more than a pixel short of it, and the viewport is made to end it there.
+
 ## The game's motion blur
 
 `motion_blur = false` draws the streaks of the nitrous with a strength of nothing (`kStreakedPicture`, the program of the game's `CFilterCompornentNitro`, which that draws the whole picture again, each pixel fetched from nearer the middle by a texture of noise; left out, the picture would be lost), and leaves out, at the draw, the strips the game adds to the scene behind the cars' lights at night (a vertex program that only projects, blended by addition; made by its `LightBlur` SPU tasks) and a blurred picture blended over the scene (`blurTexture`). They are known by their programs' keys, which are of the microcode alone and so the same on every disc.

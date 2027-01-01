@@ -42,6 +42,7 @@
 #include <ctime>
 #include <fstream>
 #include <future>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -320,9 +321,54 @@ void test_ios_transfer(const fs::path& top) {
         put(fonts / "A.TTF", "one");
         put(fonts / "B.TTF", "three");
         const auto alone = ios::plan_transfer(disc), with = ios::plan_transfer(disc, fonts, "data/font");
-        CHECK(alone && alone->files.size() == 1 && with && with->files.size() == 3 && with->total == 12 && with->fingerprint != alone->fingerprint);
+        CHECK(alone && alone->files.size() == 1 && with && with->files.size() == 3 && with->total == 12 && with->fingerprint == alone->fingerprint &&
+              alone->extra_fingerprint.empty() && !with->extra_fingerprint.empty() && !with->files[0].extra && with->files[1].extra && with->files[2].extra);
         CHECK(with && std::ranges::count(with->files, "iPad game/data/font/A.TTF", &ios::TransferFile::destination) == 1 &&
               std::ranges::count(with->files, "iPad game/data/font/B.TTF", &ios::TransferFile::destination) == 1);
+        // The two each have their fingerprint: other fonts, or a copy that breaks off in them, don't copy the game again.
+        ios::Install record;
+        int copies = 0, stop_at = 0;  // (the copy that fails)
+        std::set<std::string> device;
+        std::vector<std::string> copied_now;
+        const auto transfer = [&](bool unchanged = true) {
+            const auto plan = ios::plan_transfer(disc, fonts, "data/font");
+            const auto game = plan ? ios::transfer_contents(*plan) : std::string(), extra = plan ? ios::transfer_contents(*plan, nullptr, true) : std::string();
+            if (!plan || !game || !extra) return false;
+            const ios::Install before = record;
+            copies = 0, copied_now.clear();
+            const bool whole = ios::copy_transfer(*plan, *game, *extra, "disc", &before, record, [&](const ios::TransferFile& file) { return device.contains(file.destination); },
+                                                  [&](const ios::TransferFile& file) -> std::expected<void, std::string> {
+                                                      if (++copies == stop_at) return std::unexpected("unplugged");
+                                                      device.insert(file.destination);
+                                                      copied_now.push_back(file.destination.substr(file.destination.rfind('/') + 1));
+                                                      return {};
+                                                  },
+                                                  []() -> std::expected<void, std::string> { return {}; }, [&] { return unchanged; }).has_value();
+            if (whole) record.disc = "disc", record.transfer_fingerprint = *game, record.extra_fingerprint = *extra;
+            return whole;
+        };
+        using Names = std::vector<std::string>;
+        CHECK(transfer() && copied_now == (Names{"game.bin", "A.TTF", "B.TTF"}));
+        CHECK(transfer() && copied_now.empty());
+        put(fonts / "A.TTF", "another firmware's");
+        CHECK(transfer() && copied_now == (Names{"A.TTF", "B.TTF"}));
+        put(fonts / "B.TTF", "and its other");
+        stop_at = 2;
+        CHECK(!transfer() && copied_now == (Names{"A.TTF"}) && !record.transfer_fingerprint.empty() && record.disc == "disc" && record.extra_fingerprint.empty());
+        stop_at = 0;
+        CHECK(transfer() && copied_now == (Names{"A.TTF", "B.TTF"}));
+        put(disc / "game.bin", "other");
+        stop_at = 1;
+        CHECK(!transfer() && record.transfer_fingerprint.empty() && record.disc.empty() && !record.extra_fingerprint.empty());
+        stop_at = 2;
+        put(fonts / "A.TTF", "a third");
+        CHECK(!transfer() && copied_now == (Names{"game.bin"}) && !record.transfer_fingerprint.empty());  // (the first copy, broken off in the fonts)
+        stop_at = 0;
+        CHECK(transfer() && copied_now == (Names{"A.TTF", "B.TTF"}));
+        put(disc / "game.bin", "fourth");
+        put(fonts / "A.TTF", "fifth");
+        stop_at = 2;
+        CHECK(!transfer(false) && record.transfer_fingerprint.empty());  // (the game's files changed meanwhile: not noted as there)
         put(disc / "data" / "font" / "A.TTF", "own");
         const auto own = ios::plan_transfer(disc, fonts, "data/font");
         CHECK(own && own->files.size() == 3 && std::ranges::count(own->files, "iPad game/data/font/A.TTF", &ios::TransferFile::destination) == 1);
@@ -482,6 +528,25 @@ void test_crash_report(Kit kit) {
                     rest.remove_prefix(line.size() + 1);
                     shown += line != display_profile + "/a" && line != "last line" && line != "first line" && !line.starts_with("[... ") &&
                              line.find_first_not_of('y') != std::string_view::npos;
+                }
+            }
+        }
+        // A last line of its own length, a progress drawn over and over: it is kept, and no part of the name where it is cut.
+        for (int more = 0; more < 120; ++more) {
+            std::string text = "first line\n" + std::string(static_cast<std::size_t>(more), 'y') + "\n";
+            while (text.size() < 30000) text += "\r" + profile_path + "/a";
+            put(log, text + "\nlast line\n");
+            for (const auto& [limit, head] : {std::pair{12000, 0}, std::pair{12000, 200}}) {
+                const auto kept = log_excerpt(log, privacy, limit, head);
+                CHECK(kept && kept->ends_with("/a\nlast line\n") && kept->size() > 1000);
+                // (Of each time drawn but the first, which is cut, all.)
+                std::string_view rest = kept ? std::string_view(*kept) : std::string_view();
+                if (head) rest.remove_prefix(std::min(rest.size(), rest.find("left out here ...]\n") + 19));
+                const std::string cut(rest.substr(0, rest.find('\r')));
+                CHECK((display_profile + "/a").ends_with(cut));
+                while (rest.find('\r') != std::string_view::npos) {
+                    rest.remove_prefix(rest.find('\r') + 1);
+                    shown += rest.substr(0, rest.find_first_of("\r\n")) != display_profile + "/a";
                 }
             }
         }
@@ -793,6 +858,10 @@ int test_front(const fs::path& program, const fs::path& stub, const fs::path& sc
     put(kit.shared_user() / "launcher-crash-new.txt", "stopped there\n");
     const Said after_crash = prepare(top / "broken.iso", {});
     CHECK(after_crash.err.contains("The launcher stopped unexpectedly the last time."));
+    CHECK(!prepare(top / "broken.iso", {}).err.contains("stopped unexpectedly"));  // (once)
+    put(kit.shared_user() / "launcher-crash-new.txt", "stopped elsewhere\n");
+    CHECK(prepare(top / "broken.iso", {}).err.contains("stopped unexpectedly"));  // (another)
+    put(kit.shared_user() / "launcher-crash-new.txt", "stopped there\n");
     CHECK(take_own_crash(kit.shared_user()) && read_file(kit.shared_user() / "launcher-crash.txt") == "stopped there\n");
     CHECK(!prepare(top / "broken.iso", {}).err.contains("stopped unexpectedly"));
 

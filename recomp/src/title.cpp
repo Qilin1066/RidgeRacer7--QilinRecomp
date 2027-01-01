@@ -211,6 +211,8 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
     std::vector<fs::path> out;
     if (const fs::path disc = disc_folder(files); !disc.empty()) {
         out.push_back(disc / "dev_flash");
+        // (PS3_GAME itself was the folder chosen: "Play on iPad" put the fonts in it.)
+        if (const fs::path ps3_game = files.usrdir.parent_path(); same_nocase(utf8_path(ps3_game.filename()), "PS3_GAME")) out.push_back(ps3_game / "dev_flash");
         const fs::path beside = disc.parent_path();
         out.push_back(beside / "RPCS3" / "dev_flash");
         out.push_back(beside / "rpcs3" / "dev_flash");  // (the same folder where names ignore case)

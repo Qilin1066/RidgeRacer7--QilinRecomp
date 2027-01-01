@@ -338,12 +338,12 @@ std::expected<std::string, std::string> move_files_saying(std::vector<Kit>& kits
 }
 
 // A launcher without a window that stops by itself leaves the same report as one with (own_crash.hpp), and a setup
-// after it says that there is one (RecompLauncher or a terminal showed nothing but that it had ended). It stays for the
-// window to say, which takes it: this may be read by nobody.
+// after it says that there is one (RecompLauncher or a terminal showed nothing but that it had ended). Said once
+// there, it still stays for the window to say, which takes it: this may be read by nobody.
 struct CrashesKept {
     explicit CrashesKept(const Kit& kit) {
         const fs::path folder = kit.shared_user();
-        if (const fs::path report = own_crash_waiting(folder); !report.empty())
+        if (const fs::path report = own_crash_to_say(folder); !report.empty())
             std::fprintf(stderr, "The launcher stopped unexpectedly the last time. What happened is written in %s: send it with a problem report.\n",
                          show(report).c_str());
         keep_own_crashes(folder, crash_about(kit));

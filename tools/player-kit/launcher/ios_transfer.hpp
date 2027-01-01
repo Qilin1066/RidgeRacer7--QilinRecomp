@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "disc_files.hpp"
@@ -23,12 +24,14 @@ struct TransferFile {
     std::string destination;  // relative to Documents
     std::uint64_t size = 0;
     std::filesystem::file_time_type modified;
+    bool extra = false;  // from the folder beside the game's (ios_extra)
 };
 
 struct TransferPlan {
-    std::vector<TransferFile> files;
+    std::vector<TransferFile> files;  // the game's, then the extra ones
     std::uint64_t total = 0;
-    std::string fingerprint;
+    std::string fingerprint;        // of the game's
+    std::string extra_fingerprint;  // of the extra ones; "" without any
 };
 
 // `extra`: a folder of files the game reads too that isn't in `selected` (game.txt's ios_extra), copied as `extra_as` in it.
@@ -97,10 +100,11 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
                 const std::string name = top + "/" + std::string(extra_as) + "/" + show(it->path().filename());
                 if (std::any_of(plan.files.begin(), plan.files.begin() + static_cast<std::ptrdiff_t>(own), [&](const TransferFile& f) { return f.destination == name; })) continue;
                 if (auto saved = add(it->path(), name, extra_root); !saved) return std::unexpected(saved.error());
+                plan.files.back().extra = true;
             }
             if (ec) return std::unexpected("Can't read " + show(extra) + ": " + ec.message() + ".");
         }
-        std::ranges::sort(plan.files, {}, &TransferFile::destination);
+        std::ranges::sort(plan.files, {}, [](const TransferFile& file) { return std::pair(file.extra, std::string_view(file.destination)); });
     } else {
         std::string extension = show(source.extension());
         for (char& c : extension)
@@ -120,27 +124,66 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
             if (auto saved = add(*file, name, local_root); !saved) return std::unexpected(saved.error());
         }
     }
+    Sha256 extras;
+    bool any_extra = false;
     for (const auto& file : plan.files) {
-        fingerprint.add(sha256_hex(file.destination));
-        fingerprint.add(sha256_hex(show(file.source)));
-        fingerprint.add(std::to_string(file.size) + ":" + file_timestamp(file.modified.time_since_epoch()) + "\n");
+        Sha256& into = file.extra ? extras : fingerprint;
+        any_extra = any_extra || file.extra;
+        into.add(sha256_hex(file.destination));
+        into.add(sha256_hex(show(file.source)));
+        into.add(std::to_string(file.size) + ":" + file_timestamp(file.modified.time_since_epoch()) + "\n");
     }
     plan.fingerprint = fingerprint.hex();
+    if (any_extra) plan.extra_fingerprint = extras.hex();
     return plan;
 }
 
 // Layout and timestamps alone cannot tell whether an existing device copy
 // is current. Stream the contents through the same hash used by desktop builds.
+// `extra`: of the extra files instead of the game's ("" without any).
 inline std::expected<std::string, std::string> transfer_contents(
-    const TransferPlan& plan, const std::atomic<bool>* cancel = nullptr) {
+    const TransferPlan& plan, const std::atomic<bool>* cancel = nullptr, bool extra = false) {
+    if (extra && plan.extra_fingerprint.empty()) return std::string();
     Sha256 fingerprint;
-    fingerprint.add(plan.fingerprint);
+    fingerprint.add(extra ? plan.extra_fingerprint : plan.fingerprint);
     for (const auto& file : plan.files) {
+        if (file.extra != extra) continue;
         const auto contents = sha256_file(file.source, cancel);
         if (!contents) return std::unexpected(contents.error());
         fingerprint.add(*contents);
     }
     return fingerprint.hex();
+}
+
+// The plan's files copied, but for those copied before that `present` finds on the device. The game's files and the extra ones
+// have a fingerprint each in `record`: taken out (and `keep` called) before the first file of theirs is written, as a copy cut
+// short leaves part of one, and the game's put in once all of its files are there. So changed fonts, or a copy that broke off in
+// them, don't copy a game of gigabytes again. The extra files' is the caller's to put in, once all is looked at again.
+// `copy` and `keep` answer why not; `unchanged`: whether the game's files are still those of the plan.
+template <typename Present, typename Copy, typename Keep, typename Unchanged>
+std::expected<void, std::string> copy_transfer(const TransferPlan& plan, const std::string& game, const std::string& extra, const std::string& disc,
+                                               const Install* before, Install& record, Present present, Copy copy, Keep keep, Unchanged unchanged) {
+    const bool game_before = before && matches_transfer(*before, game);
+    const bool extra_before = before && !extra.empty() && before->extra_fingerprint == extra;
+    for (std::size_t i = 0; i < plan.files.size(); ++i) {
+        const TransferFile& file = plan.files[i];
+        if (!(file.extra ? extra_before : game_before) || !present(file)) {
+            std::string& noted = file.extra ? record.extra_fingerprint : record.transfer_fingerprint;
+            if (!noted.empty() || (!file.extra && !record.disc.empty())) {
+                noted.clear();
+                if (!file.extra) record.disc.clear();
+                if (auto kept = keep(); !kept) return kept;
+            }
+            if (auto copied = copy(file); !copied) return copied;
+        }
+        const bool games_last = !file.extra && i + 1 < plan.files.size() && plan.files[i + 1].extra;
+        if (games_last && !matches_transfer(record, game) && unchanged()) {
+            record.disc = disc;
+            record.transfer_fingerprint = game;
+            if (auto kept = keep(); !kept) return kept;
+        }
+    }
+    return {};
 }
 
 }  // namespace qilin::launcher::ios

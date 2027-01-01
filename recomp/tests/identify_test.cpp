@@ -491,6 +491,21 @@ int main(int argc, char** argv) {
         const auto files = find_game(game);
         CHECK(files && fs::equivalent(find_flash(*files), game / "dev_flash"));
         CHECK(files && !flash_candidates(*files).empty());
+        // "Play on iPad" of the folder PS3_GAME itself: the fonts are in it there.
+        fs::rename(game / "dev_flash", game / "PS3_GAME" / "dev_flash");
+        const auto alone = find_game(game / "PS3_GAME");
+        CHECK(alone && fs::exists(find_flash(*alone)) && fs::equivalent(find_flash(*alone), game / "PS3_GAME" / "dev_flash"));
+        fs::rename(game / "PS3_GAME" / "dev_flash", game / "dev_flash");
+    }
+    // A folder with the disc's image in it, and no game: the image is what to choose.
+    {
+        const fs::path images = game.parent_path() / "images only";
+        fs::create_directories(images);
+        const Identity none = look(images, options);
+        std::ofstream(images / "Ridge Racer 7.ISO") << "image";
+        const Identity one = look(images, options);
+        CHECK(none.code == 2 && !has(none.message, "disc image"));
+        CHECK(one.code == 2 && has(one.message, "There's no PS3 game in that folder.") && has(one.message, "Or choose your disc image: Ridge Racer 7.ISO in that folder is one. This download is for "));
     }
     // A JSON string keeps quotes, backslashes and control characters escaped.
     CHECK(has(to_json(Identity{0, true, "valid \xc3\xa9 wrong \xed\xa0\x80", "", "", "truncated \xe2\x82"}),

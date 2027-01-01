@@ -888,7 +888,9 @@ void test_ios() {
     Install transfer_record;
     transfer_record.installed = 1;
     transfer_record.transfer_fingerprint = "saved fingerprint";
+    transfer_record.extra_fingerprint = "the fonts'";
     const auto restored_record = parse_install(format_install(transfer_record));
+    CHECK(restored_record && restored_record->extra_fingerprint == "the fonts'" && installed_over(Install{}, restored_record).extra_fingerprint == "the fonts'");
     CHECK(restored_record && matches_transfer(*restored_record, "saved fingerprint"));
     const auto legacy_record = parse_install("installed=1\ndisc=disc.cue\n");
     CHECK(legacy_record && !matches_transfer(*legacy_record, "saved fingerprint"));
@@ -1281,6 +1283,10 @@ void test_words() {
                   .starts_with("L\xC3\xA4uft auf Player's iPad bis Samstag, 5. Dezember 2026 um 14:03 Uhr (Apps"));
         CHECK(german("[to do] Your iPad (or iPhone)") == "[noch zu tun] Dein iPad (oder iPhone)");
     }
+    // Other projects' recompilers' answers, which have no phrases: English as they are, not half of each.
+    for (const char* text : {"This is Other Fixture (USA), disc R8QE01 revision 0.",
+                             "This is Wii Sports (RSPP01), another game.", "This is {} ({}), a Wii disc.", "This is a file, not a folder.", "This is a pipe or a device, not a disc image file."})
+        CHECK(german(text) == text);
     CHECK(german("Choose your cartridge") == "Choose your cartridge");  // (a word no project has: English, not half of each)
     // Every sentence that names what the player owns, with each word a project has for it, in all four languages.
     {

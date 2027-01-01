@@ -242,7 +242,8 @@ std::expected<std::string, std::string> log_excerpt(const fs::path& source, cons
         // The first bytes may be the end of a name cut in two, which isn't recognised. They always go, however much
         // shorter the names taken out after them made the text; then to the start of a line.
         std::size_t start = std::min(tail.size(), static_cast<std::size_t>(behind));
-        if (const auto line = tail.find('\n', start); line != std::string::npos && line + 1 < tail.size()) start = line + 1;
+        // (Only a line that ends soon: a progress line drawn over and over, with \r, is one of a megabyte.)
+        if (const auto line = tail.find('\n', start); line != std::string::npos && line - start <= 4096 && line + 1 < tail.size()) start = line + 1;
         // (One line without an end: not from the middle of a character, as some readers then take the whole file for another encoding.)
         else
             for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;

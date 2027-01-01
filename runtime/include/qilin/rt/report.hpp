@@ -45,7 +45,9 @@ void flush_log();
 // One line saying what the log's writes cost: the slowest, and how many took over 100 ms (a timed run's report).
 void log_write_report();
 
-// One line from a terminal crash handler. Give a busy log one short wait per thread and fall back to standard error.
+// One line of a report with which the process ends. The log file is the reporting thread's from the first one on, until that end:
+// waited for up to 5 s in all (a slow disk's write), then the line goes to standard error alone until it can be had. A standard
+// error nobody reads holds the whole report up for 3 s at most.
 void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);
 
 // One stop at a time. The first thread to call it returns and has the rest to itself: its report, then the end. Another
@@ -66,8 +68,7 @@ bool stderr_seen();
 void ask_again_for_memory();
 void describe_memory(char* text, unsigned room);
 
-// The build's line and one line, then exit code 70. A busy log is waited for up to 5 s (a slow disk's write), then it
-// falls back to standard error.
+// The build's line and one line, then exit code 70: to the log file first, waited for as crash_line does.
 [[noreturn]] void fatal(const char* format, ...) QILIN_PRINTF(1, 2);
 // Called once, first, by fatal (before it takes the log): the host waits there for the files it was asked to write
 // (the settings, an F9 capture), which ended half written or not at all when fatal came while they were queued.

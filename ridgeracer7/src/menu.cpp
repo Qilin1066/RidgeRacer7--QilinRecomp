@@ -27,6 +27,7 @@
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
 #include "interpolation_cadence.hpp"
+#include "font_file.hpp"
 #include "pad_words.hpp"
 #include "sound_calls.hpp"
 #include "pause.hpp"
@@ -221,7 +222,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists (which can be a virtual pad, or a wheel's base).
-    if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+    // (Given to ImGui by menu_controllers, none by the backend.)
+    if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
     if (!start_drawing()) return;
     // A picture that is in the window already isn't presented again: the main loop waits for the game's next one. (With
     // pictures between the game's, which are due by the clock, only a millisecond at a time.)
@@ -236,11 +238,16 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     // The phone's Back opens and closes the menu, as Esc does, and doesn't also leave the game (its race with it).
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
+    say_at_start();
+    qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
+}
+
+void Menu::say_at_start() {
     hint_ = std::exchange(s_.first_start, false);  // (every start had it over the picture, for those who know it too)
     hint_until_ = SDL_GetTicks() + kHintMs;
-    // (Kept from the last time, perhaps by a slip on its key: the game was silent for good with nothing to say why.)
-    if (s_.muted) notify("The sound is off: the settings menu's Game page turns it on.");
-    qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
+    // (Kept from the last time, perhaps by a slip on its key: the game was silent for good with nothing to say why. Shortly:
+    // another player wants it so.)
+    if (s_.muted) notify("The sound is off: the settings menu's Game page turns it on.", 4000);
 }
 
 // What draws the menu, on the graphics device there is: at the start, and again after a lost one.
@@ -304,12 +311,26 @@ void Menu::graphics_back() {
     if (!ok_) return;
     ok_ = start_drawing();
     if (ok_) notify("The graphics driver stopped and was started again. The game goes on where it was.");
-    else if (open_ || opening_) open_ = opening_ = false, request_pause(false);
+    else not_drawn();
+}
+
+void Menu::leave_pick() {
+    // (By the list itself: it may have come while the pages were open, and not be drawn yet.)
+    if (screens_drawn_ && pick_screen(pick_) && pick_answered_ != pick_.id) answer_pick_screen(pick_answered_ = pick_.id, "");
+    picking_ = false;
+}
+
+void Menu::not_drawn() {
+    ok_ = false;
+    leave_pick();  // (before pick_screen_drawn(false), which takes the save at the cursor: it was written over unasked)
+    asking_ = false;
+    if (std::exchange(deleting_, false)) answer_delete_screen(deletion_answered_ = deletion_.id, "");
+    if (open_ || opening_) open_ = opening_ = false, request_pause(false);
 }
 
 Menu::~Menu() {
     if (screens_drawn_) {
-        if (std::exchange(picking_, false)) answer_pick_screen(pick_.id, "");
+        leave_pick();
         pick_screen_drawn(false), system_dialog_drawn(false);
     }
     display_.stop_wheel_force_test();
@@ -458,7 +479,21 @@ std::string Menu::waiting() const {
 void Menu::display_back() {
     if (!std::exchange(display_until_, 0)) return;
     s_.monitor = display_before_;
-    display_.move_to(s_.monitor);
+    display_.move_to(window_was_on_);
+}
+
+// The display the window is on, as Display::monitors names it; the settings' where the window system doesn't say.
+std::string Menu::window_display() const {
+    auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
+    const SDL_DisplayID on = window ? SDL_GetDisplayForWindow(window) : 0;
+    const std::vector<std::string> names = display_.monitors();
+    std::string name = s_.monitor;
+    int count = 0;
+    SDL_DisplayID* const ids = on ? SDL_GetDisplays(&count) : nullptr;
+    for (int i = 0; ids && i < count && i < int(names.size()); ++i)
+        if (ids[i] == on) name = names[size_t(i)];
+    SDL_free(ids);
+    return name;
 }
 
 bool Menu::handle(const void* event) {
@@ -603,14 +638,17 @@ bool Menu::handle(const void* event) {
     }
 }
 
-// The controllers that move about the menu: all but the wheels, which rest where they were left and ran through its rows.
+// The controllers that move about the menu: of a wheel its buttons and D-pad (menu_pads.hpp).
 void Menu::menu_controllers() {
-    if (!sdl_backend_) return;
-    std::vector<SDL_Gamepad*> now = display_.menu_pads();
-    if (menu_pads_ && now == *menu_pads_) return;
-    menu_pads_ = std::move(now);
-    // (Without any, the backend would take "manual, none" as it is given: no controller.)
-    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, menu_pads_->data(), int(menu_pads_->size()));
+    const std::vector<SDL_Gamepad*> no_wheels = display_.menu_pads();
+    std::vector<MenuPad> now;
+    int count = 0;
+    SDL_JoystickID* const ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; ++i)
+        if (SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]))  // (those the game has open)
+            now.push_back(read_menu_pad(pad, std::ranges::find(no_wheels, pad) == no_wheels.end()));
+    SDL_free(ids);
+    menu_pads_.feed(ImGui::GetIO(), now, display_.focused(), float(s_.stick_deadzone) / 100.0f);
 }
 
 void Menu::toggle() {
@@ -934,6 +972,7 @@ void Menu::touch_settings() {
 // What the game waits for the player to say: each has its screen in place of the pages.
 void Menu::look_for_screens() {
     if (screens_drawn_ != ok_) {
+        if (!ok_) leave_pick();
         screens_drawn_ = ok_;
         pick_screen_drawn(ok_), system_dialog_drawn(ok_);  // (without a menu the game goes on as if none were asked)
     }
@@ -947,19 +986,62 @@ void Menu::look_for_pick() {
         return;
     }
     if (picking_ || open_ || opening_ || pick_answered_ == pick_.id) return;
+    for (const PickableSave& save : pick_.saves) (void)can_show(save.label);
     picking_ = true, deletion_back_ = false;
     toggle();
 }
 
 void Menu::look_for_dialog() {
     if (!ok_) return;
+    if (std::exchange(box_asked_, false)) system_dialog_drawn(true);  // (the box has been shown meanwhile: take_dialog comes first)
     if (!system_dialog(dialog_)) {
         if (std::exchange(asking_, false) && (open_ || opening_)) close();
         return;
     }
     if (asking_ || open_ || opening_ || dialog_answered_ == dialog_.id) return;
+    // (Japanese, Korean, Chinese and Russian were question marks over Yes and No. What no font here has, the computer's box shows.)
+    if (!can_show(dialog_.text)) {
+        dialog_ = {}, box_asked_ = true;
+        return system_dialog_drawn(false);
+    }
     asking_ = true, deletion_back_ = false;
     toggle();
+}
+
+bool Menu::can_show(const std::string& text) {
+    ImFontAtlas* const atlas = ImGui::GetIO().Fonts;
+    const auto shown = [&] {
+        for (const char* at = text.c_str(); *at;) {
+            unsigned code = 0;
+            at += std::max(ImTextCharFromUtf8(&code, at, nullptr), 1);
+            if (code > ' ' && (code > IM_UNICODE_CODEPOINT_MAX || code == IM_UNICODE_CODEPOINT_INVALID || !atlas->Fonts[0]->IsGlyphInFont(ImWchar(code)))) return false;
+        }
+        return true;
+    };
+    if (atlas->Fonts.empty()) atlas->AddFontDefault();  // (as tick does)
+    // The console's own, each read when it is first needed.
+    while (!shown()) {
+        if (game().flash.empty() || fonts_tried_ == std::size(kConsoleFonts)) return false;
+        const std::string path = qilin::utf8_path(console_font(game().flash, kConsoleFonts[fonts_tried_++]));
+        size_t size = 0;
+        void* const file = SDL_LoadFile(path.c_str(), &size);
+        // (ImGui's reader trusts what the file says of itself: one cut short isn't given to it.)
+        if (file && whole_font_file({static_cast<const uint8_t*>(file), size})) {
+            if (void* const own = ImGui::MemAlloc(size)) {
+                std::memcpy(own, file, size);
+                ImFontConfig config;
+                config.MergeMode = true;
+                config.DstFont = atlas->Fonts[0];
+                atlas->AddFontFromMemoryTTF(own, int(size), 0.0f, &config);
+            }
+        }
+        SDL_free(file);
+    }
+    return true;
+}
+
+void Menu::room_for_notice() {
+    if (banner_height_ > 0) ImGui::Dummy(ImVec2(1.0f, banner_height_));
 }
 
 void Menu::begin_screen(const char* name) {
@@ -976,8 +1058,9 @@ void Menu::begin_screen(const char* name) {
 // (A button held since before the screen came up isn't a press of it.)
 bool Menu::backed_out() {
     const bool alone = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
-    const bool pressed = alone && deletion_back_ && ImGui::IsKeyPressed(back_button(), false);
-    deletion_back_ = alone && !ImGui::IsKeyDown(back_button());
+    const bool front = display_.focused();  // (nobody sees it behind another window)
+    const bool pressed = front && alone && deletion_back_ && ImGui::IsKeyPressed(back_button(), false);
+    deletion_back_ = front && alone && !ImGui::IsKeyDown(back_button());
     return pressed;
 }
 
@@ -1013,6 +1096,7 @@ void Menu::draw_pick() {
         ImGui::end_question();
     }
     ImGui::EndDisabled();
+    room_for_notice();
     ImGui::End();
 }
 
@@ -1035,6 +1119,7 @@ void Menu::draw_dialog() {
     }
     if (backed_out()) close_asked_ = true;
     ImGui::EndDisabled();
+    room_for_notice();
     ImGui::End();
 }
 
@@ -1070,7 +1155,6 @@ void Menu::draw_deletion() {
     ImGui::Begin("##delete saves", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted("Ridge Racer 7 - delete saves");
     ImGui::Separator();
-    const ImGuiKey back = back_button();
     const bool answered = deletion_answered_ == deletion_.id;  // (the game's thread is at it: the next list follows)
     if (!deletion_.note.empty()) ImGui::TextWrapped("%s", deletion_.note.c_str());
     ImGui::TextWrapped("%s", answered ? "Deleting..." : deletion_.saves.empty() ? "There are no saves to delete." : "Choose the save to delete.");
@@ -1084,9 +1168,7 @@ void Menu::draw_deletion() {
     }
     ImGui::Separator();
     // (A button held since before the screen came up isn't a press of it.)
-    const bool on_list = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
-    if (ImGui::Button("Back to the game") || (on_list && deletion_back_ && ImGui::IsKeyPressed(back, false))) close_asked_ = true;
-    deletion_back_ = on_list && !ImGui::IsKeyDown(back);
+    if (ImGui::Button("Back to the game") || backed_out()) close_asked_ = true;
     if (begin_question(static_cast<SDL_Window*>(display_.sdl_window()), "Delete this save?")) {
         ImGui::TextUnformatted(delete_label_.c_str());
         ImGui::TextUnformatted("A copy is kept: Save recovery in the settings can bring it back, until the game has saved it anew more than five times.");
@@ -1102,13 +1184,15 @@ void Menu::draw_deletion() {
         ImGui::end_question();
     }
     ImGui::EndDisabled();
+    room_for_notice();
     ImGui::End();
 }
 
 void Menu::close() {
     if (std::exchange(deleting_, false)) answer_delete_screen(deletion_answered_ = deletion_.id, "");
     if (std::exchange(picking_, false) && pick_answered_ != pick_.id) answer_pick_screen(pick_answered_ = pick_.id, "");
-    if (std::exchange(asking_, false) && dialog_answered_ != dialog_.id) answer_dialog(dialog_answered_ = dialog_.id, 3);
+    if (std::exchange(asking_, false) && dialog_answered_ != dialog_.id)
+        answer_dialog(dialog_answered_ = dialog_.id, dialog_.yes_no ? 2 : 1);  // (left: No, or the one answer there is. The game isn't known to take "backed out")
     display_.stop_wheel_force_test();
     display_.learn_pedals(false), pedal_note_ = nullptr;
     if (open_) {
@@ -1119,6 +1203,7 @@ void Menu::close() {
             notify(qilin::text::filled(qilin::text::say("From the next start: {0}."), {names}), 8000);
     }
     open_ = opening_ = peek_ = arranging_ = testing_ = resting_ = false;
+    page_free_ = page_back_ = deletion_back_ = false;
     menu_touch_.cancel();
     touch_try_until_ = 0;
     capture_ = -1;
@@ -1158,6 +1243,28 @@ void Menu::overlay_use() {
     display_.set_overlay_use(only_times_ || resting_ ? Use::with_pictures : Use::always, uploads);
 }
 
+void Menu::opened() {
+    opening_ = false, open_ = true, hint_ = false;
+    active_ms_ = SDL_GetTicks();
+    finger_menu_ = touch_last_ || (touch_device_ && !controller_connected());
+    pad_menu_ = pad_last_ && SDL_HasGamepad();
+    waiting_at_open_ = waiting(), sound_devices_read_ = false;
+    touch_.release();
+    save_copies_read_ = false;  // (the game may have saved since)
+    restore_note_.clear(), data_note_.clear();
+    // (Nothing is chosen until the first picture is made, so a button held since the game presses nothing.)
+    page_free_ = page_back_ = deletion_back_ = false;
+    ImGui::SetWindowFocus(nullptr);
+    focus_next_ = true;
+    ImGui::GetIO().ClearInputKeys();
+}
+
+Menu::Over Menu::over_picture(bool banner) {
+    // (The hint after a notice, at the same place: they lay over each other. F3's box not over the open menu's pages.)
+    if (banner && hint_) hint_until_ = SDL_GetTicks() + kHintMs;
+    return {!open_ && hint_ && !banner, s_.performance_overlay && (!open_ || peek_)};
+}
+
 void Menu::tick() {
     if (!ok_) return;
     {
@@ -1178,18 +1285,7 @@ void Menu::tick() {
                 qilin::rt::log("the settings menu opened while the game's frames haven't stopped (no flip within %llu ms): "
                                "it is held at its next",
                                static_cast<unsigned long long>(kPauseWaitMs));
-            opening_ = false, open_ = true, hint_ = false;
-            active_ms_ = SDL_GetTicks();
-            finger_menu_ = touch_last_ || (touch_device_ && !controller_connected());
-            pad_menu_ = pad_last_ && SDL_HasGamepad();
-            waiting_at_open_ = waiting(), sound_devices_read_ = false;
-            touch_.release();
-            save_copies_read_ = false;  // (the game may have saved since)
-            restore_note_.clear(), data_note_.clear();
-            // (Nothing is chosen until the first picture is made, so a button held since the game presses nothing.)
-            ImGui::SetWindowFocus(nullptr);
-            focus_next_ = true;
-            ImGui::GetIO().ClearInputKeys();
+            opened();
         }
     }
     ImGuiIO& io = ImGui::GetIO();
@@ -1212,7 +1308,6 @@ void Menu::tick() {
         wait_release_ = false;
     }
     // The controllers' test: what is pressed is shown, and moves nothing here.
-    menu_controllers();
     if (open_ && testing_) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     else if (capture_ < 0 && !wait_release_) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     if (!s_.mute.empty()) {
@@ -1235,7 +1330,7 @@ void Menu::tick() {
     }
     const bool banner = banner_.any(SDL_GetTicks());
     if (!banner) banner_height_ = 0;
-    else if (hint_) hint_until_ = SDL_GetTicks() + kHintMs;  // (one after the other, at the same place: they lay over each other)
+    const Over over = over_picture(banner);
     if (!open_ && !hint_ && !banner && !s_.performance_overlay && !touch) {
         drawn_ = false;
         touch_drawn_ = {};
@@ -1273,13 +1368,7 @@ void Menu::tick() {
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_NewFrame();
-    // (The backend takes a stick past a quarter of its way for pressed, whatever dead zone the player gave a worn one: the
-    // highlight ran off by itself.)
-    if (float x = 0, y = 0; s_.stick_deadzone > 24) {
-        const auto rest = [&](ImGuiKey first) { for (int k = 0; k < 4; ++k) ImGui::GetIO().AddKeyAnalogEvent(ImGuiKey(first + k), false, 0.0f); };
-        if (display_.left_stick(x, y); x == 0 && y == 0) rest(ImGuiKey_GamepadLStickLeft);
-        if (display_.right_stick(x, y); x == 0 && y == 0) rest(ImGuiKey_GamepadRStickLeft);
-    }
+    menu_controllers();
     menu_finger_input();
     // The menu confirms with the button the game does: circle (the pad's right face) on a console set so, where the
     // menu took cross and went back with circle, the game's opposite (a "back" could press Quit).
@@ -1294,9 +1383,9 @@ void Menu::tick() {
     else if (open_ && !peek_ && asking_) draw_dialog();
     else if (open_ && !peek_) draw_menu();
     if (!open_ || peek_ || arranging_ || deleting_ || picking_ || asking_) page_free_ = page_back_ = false;  // (B, LB and RB weren't the page's)
-    if (!open_ && hint_ && !banner) draw_hint();
+    if (over.hint) draw_hint();
     if (banner) draw_banner();
-    if (s_.performance_overlay && (!open_ || peek_)) draw_frame_times();  // (over the open menu's pages and Close, it hid them)
+    if (over.times) draw_frame_times();
     ImGui::Render();
     drawn_ = true;
     overlay_use();
@@ -1627,10 +1716,10 @@ void Menu::draw_menu() {
         }
         ImGui::EndTabBar();
     }
-    if (banner_height_ > 0) ImGui::Dummy(ImVec2(1.0f, banner_height_));  // (the last rows scroll clear of a notice)
+    room_for_notice();
     // B goes back to the game, as it does from the saves to delete: it only lost the highlight's place. (Not the press that
     // closed a list or let go of a slider, and not one held since before.)
-    const bool free = capture_ < 0 && !wait_release_ && !testing_ && !display_until_ && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
+    const bool free = display_.focused() && capture_ < 0 && !wait_release_ && !testing_ && !display_until_ && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
     if (free && page_back_ && ImGui::IsKeyPressed(back_button(), false)) close_asked_ = true;
     page_free_ = free, page_back_ = free && !ImGui::IsKeyDown(back_button());
@@ -1994,7 +2083,7 @@ void Menu::display_page() {
         bool moved = false;
         const auto move = [&](const std::string& to) {
             if (to == s_.monitor) return;
-            if (!display_until_) display_before_ = s_.monitor;
+            if (!display_until_) display_before_ = s_.monitor, window_was_on_ = window_display();
             s_.monitor = to, moved = true;
             display_.move_to(to);
         };

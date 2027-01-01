@@ -23,7 +23,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -35,6 +34,7 @@
 #include "save_screens.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
+#include "menu_pads.hpp"
 #include "menu_touch.hpp"
 #include "touch_controls.hpp"
 
@@ -140,7 +140,7 @@ private:
     bool controller_connected() const;
     bool controller_in_use() const;
     void menu_controllers();
-    std::optional<std::vector<SDL_Gamepad*>> menu_pads_;  // as the backend was last told
+    MenuPads menu_pads_;
     void pedals();
     const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now
@@ -173,6 +173,12 @@ private:
     uint64_t times_drawn_at_ = 0;
     void overlay_use();
     bool capture_stuck_ = false;
+    void opened();         // the game's frames have stopped: the menu is there
+    void say_at_start();
+    struct Over {
+        bool hint = false, times = false;
+    };
+    Over over_picture(bool banner);  // which of the hint and F3's times are drawn beside what else is
     Banner banner_;
     float banner_height_ = 0;  // the notice over the open menu's foot, whose last rows scroll clear of it
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
@@ -203,6 +209,13 @@ private:
     void draw_dialog();
     void begin_screen(const char* name);
     bool backed_out();       // B, newly pressed, with no question up
+    void room_for_notice();  // a screen's last rows scroll clear of a notice over its foot
+    void leave_pick();       // the game's list answered with nothing, where nobody can see it any more
+    void not_drawn();        // the menu can't be drawn from now on
+    // The console's fonts behind the menu's own, as far as `text` needs them; whether all of it can be shown then.
+    bool can_show(const std::string& text);
+    size_t fonts_tried_ = 0;
+    bool box_asked_ = false;  // a question the fonts can't show is the computer's message box's
     std::string delete_save_;         // the one asked about
     bool delete_games_own_ = false;
     double delete_asked_at_ = 0;      // when, on ImGui's clock
@@ -264,7 +277,9 @@ private:
     // The display the window was on, until the player says that they see the new one: it goes back by itself.
     std::string display_before_;
     uint64_t display_until_ = 0;
+    std::string window_was_on_;  // (not always the one the settings name: dragged to another)
     void display_back();
+    std::string window_display() const;
     // What waits for the next start: as the game has it, and as it was when the menu opened.
     Settings started_;
     std::string waiting_at_open_;

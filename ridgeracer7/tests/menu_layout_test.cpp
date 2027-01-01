@@ -52,19 +52,19 @@ uint32_t Display::last_pad() const { return 0; }
 bool Display::pads_used_within(uint64_t) const { return false; }
 std::vector<SDL_Gamepad*> Display::menu_pads() const { return {}; }
 std::vector<std::string> Display::unusable_pads() const { return {"Wireless Controller is connected, but its buttons aren't known here: a gamecontrollerdb.txt with a line for it, in the game's data folder, makes it work."}; }
-void Display::left_stick(float& x, float& y) const { x = y = 0; }
-void Display::right_stick(float& x, float& y) const { x = y = 0; }
 bool Display::has_joystick() const { return true; }
 PedalStep pedals_at = PedalStep::off;
 void Display::learn_pedals(bool on) { pedals_at = on ? PedalStep::let_go : PedalStep::off; }
 PedalStep Display::pedal_step() const { return pedals_at; }
 std::string Display::learnt_pedals() const { return "the pedals"; }
-bool Display::focused() const { return true; }
+bool in_front = true;
+bool Display::focused() const { return in_front; }
 bool Display::cursor_hidden() const { return false; }
 bool Display::fsr_available() const { return true; }
 double Display::refresh_hz() const { return 144.0; }
 std::vector<std::string> Display::monitors() const { return {"DELL U2723QE", "LG TV"}; }
-void Display::move_to(const std::string&) {}
+std::string moved_to;
+void Display::move_to(const std::string& to) { moved_to = to; }
 bool Display::fullscreen() const { return impl_->fullscreen; }
 void Display::set_fullscreen(bool on) { impl_->fullscreen = on; }
 void Display::set_picture(const Picture&) {}
@@ -89,7 +89,10 @@ void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
 uint32_t renderer_render_scale() { return 1; }
 uint32_t renderer_scale_for(uint32_t) { return 1; }
-void renderer_try_scale_again() {}
+int scale_tries = 0;
+void renderer_try_scale_again() { ++scale_tries; }
+GameInfo console;  // (no fonts of a console's, but where the test is told of some)
+const GameInfo& game() { return console; }
 float renderer_widescreen() { return 1.0f; }
 bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
@@ -109,16 +112,21 @@ PickScreen pick;  // the game's list to pick from, and its question: shown while
 SystemDialog question;
 std::vector<std::string> pick_answers;
 std::vector<int32_t> dialog_answers;
-void pick_screen_drawn(bool) {}
+// (As savedata.cpp: with nobody to draw it the save at the cursor is taken.)
+void pick_screen_drawn(bool can) {
+    if (!can && pick.id) pick_answers.push_back(pick.saves[pick.cursor].name), pick.id = 0;
+}
 bool pick_screen(PickScreen& shown) {
     if (pick.id && shown.id != pick.id) shown = pick;
     return pick.id != 0;
 }
 void answer_pick_screen(uint64_t, const std::string& name) { pick_answers.push_back(name), pick.id = 0; }
-void system_dialog_drawn(bool) {}
+bool dialogs_drawn = false;
+void system_dialog_drawn(bool can) { dialogs_drawn = can; }
 bool system_dialog(SystemDialog& shown) {
-    if (question.id) shown = question;
-    return question.id != 0;
+    if (!question.id || !dialogs_drawn) return false;
+    shown = question;
+    return true;
 }
 void answer_dialog(uint64_t, int32_t button) { dialog_answers.push_back(button), question.id = 0; }
 void answer_delete_screen(uint64_t id, const std::string& save) {
@@ -458,13 +466,16 @@ struct MenuLayoutTest {
         expect(g.Windows.back() != ::ImGui::FindWindowByName("##banner"), "but not of a question");
         tap(ImGuiKey_Escape), notice = false, menu.banner_height_ = 0;
         // A display nobody said they see.
-        s.monitor = "TV", menu.display_before_ = "Desk", menu.display_until_ = SDL_GetTicks() + 60000;
+        s.monitor = "TV", menu.display_before_ = "", menu.window_was_on_ = "Desk", menu.display_until_ = SDL_GetTicks() + 60000;
         tap(ImGuiKey_GamepadFaceRight);
         expect(!menu.close_asked_, "B doesn't leave while a display waits for its answer");
         menu.display_back();
-        expect(s.monitor == "Desk" && !menu.display_until_, "the display before is back");
-        menu.display_back();
-        expect(s.monitor == "Desk", "once");
+        expect(s.monitor.empty() && qilin::host::moved_to == "Desk" && !menu.display_until_, "the window is back where it was, and the setting as it was");
+        qilin::host::moved_to.clear(), menu.display_back();
+        expect(qilin::host::moved_to.empty(), "once");
+        // "Best" looks at the resolution anew, which the card may have refused for a while.
+        scale_tries = 0, use("Best");
+        expect(scale_tries == 1 && s.render_resolution == 2, "Best asks for its resolution again");
         // What the Game page's rows do.
         while (menu.page_ != 2) tap(ImGuiKey_GamepadR1);
         s.time_zone = 0, use("-##zone");
@@ -476,7 +487,17 @@ struct MenuLayoutTest {
         expect(s.time_zone == here.standard + here.summer, "and another begins where that is");
         use("Play a sound");
         expect(sounds_played == 1, "a sound to hear the settings by");
+        expect(menu.sound_devices_read_, "the page asks for the sound devices");
+        const auto words = [&](const char* what) {  // whether the next frame says it
+            bool said = false;
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::LogToBuffer(99), menu.draw_menu();
+            said = std::string_view(g.LogBuffer.c_str()).contains(what);
+            ::ImGui::LogFinish(), ::ImGui::Render();
+            return said;
+        };
         s.nickname = "MyPS3", use("Console's nickname");
+        io.AddInputCharacter(0xE9), frames(2);
+        expect(words("the console's names have no other letters"), "a letter the names can't have is said");
         io.AddKeyEvent(ImGuiMod_Ctrl, true), tap(ImGuiKey_A), io.AddKeyEvent(ImGuiMod_Ctrl, false), frames(2);
         io.AddInputCharacter('a'), frames(2), tap(ImGuiKey_Backspace);
         expect(s.nickname == "MyPS3", "a name typed and taken away again is the one before");
@@ -490,8 +511,36 @@ struct MenuLayoutTest {
         menu.bind({Binding::kKey, 0, "P"});
         expect(s.inputs(1).empty() && menu.note_.find("has nothing to press it now.") != std::string::npos, "a control left without any is named");
         menu.capture_ = -1, menu.wait_release_ = false, frames(2);
-        menu.close_asked_ = false, tap(ImGuiKey_GamepadFaceRight);
+        menu.close_asked_ = false, qilin::host::in_front = false, tap(ImGuiKey_GamepadFaceRight), tap(ImGuiKey_GamepadR1);
+        expect(!menu.close_asked_ && menu.page_ == 0, "not pressed for another window");
+        qilin::host::in_front = true, frames(2), tap(ImGuiKey_GamepadFaceRight);
         expect(menu.close_asked_, "B on a page goes back to the game");
+        // Closed and opened again, the page's buttons are its own only once it has been seen without them held.
+        menu.page_free_ = menu.page_back_ = true, menu.close();
+        expect(!menu.page_free_ && !menu.page_back_, "a closed menu keeps no button of its page");
+        menu.close_asked_ = false, menu.page_free_ = menu.page_back_ = true, menu.opened();
+        expect(!menu.page_free_ && !menu.page_back_ && !menu.sound_devices_read_, "an opened one has none yet, and asks for the sound devices anew");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true), frames(3);
+        expect(!menu.close_asked_, "B held as it opens doesn't close it");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(2);
+        // What lies over the picture beside what.
+        s.performance_overlay = true, menu.hint_ = true, menu.hint_until_ = 0;
+        expect(!menu.over_picture(false).times && !menu.over_picture(false).hint, "F3's box and the hint aren't over the open menu");
+        menu.close(), menu.hint_ = true, menu.hint_until_ = 0;
+        expect(!menu.over_picture(true).hint && menu.hint_until_ > SDL_GetTicks() && menu.over_picture(true).times, "the hint waits for a notice, and has its whole time after it");
+        expect(menu.over_picture(false).hint, "then it is there");
+        menu.hint_ = false, s.performance_overlay = false;
+        // F3's own rate: 40 flips in the last second.
+        SDL_Delay(2), menu.rate_from_ms_ = 1, menu.rate_from_flips_ = 100;
+        while (SDL_GetTicks() < 1001) SDL_Delay(10);
+        menu.rate_from_ms_ = SDL_GetTicks() - 1000, menu.frame_shown(140);
+        expect(menu.game_fps_ > 35 && menu.game_fps_ < 41, "F3 has the game's own rate");
+        // The sound kept off from the last time.
+        menu.ok_ = true, menu.banner_.say("", 0, 0), s.muted = true, menu.say_at_start();
+        expect(menu.banner_.note(SDL_GetTicks()).starts_with("The sound is off") && !menu.banner_.any(SDL_GetTicks() + 4100), "the start says for a moment that the sound is off");
+        menu.banner_.say("", 0, 0), s.muted = false, menu.say_at_start();
+        expect(!menu.banner_.any(SDL_GetTicks()), "and nothing when it is on");
+        menu.open_ = true;
         // The words.
         expect(shown_key_name("\xD0\xAF").empty() && shown_key_name("\xC3\x89") == "\xC3\x89" && shown_key_name(nullptr).empty(), "a key whose name the font can't show has its place's");
         expect(time_zone_words(-300) == "UTC-5:00" && time_zone_words(345) == "UTC+5:45" && time_zone_words(-15) == "UTC-0:15", "the time zone as the world writes it");
@@ -511,6 +560,53 @@ struct MenuLayoutTest {
         (void)qilin::widgets::Combo("Short", &value, kLong, 1);
         expect(::ImGui::GetItemRectSize().x >= ::ImGui::CalcTextSize(kLong[0]).x + ::ImGui::GetFrameHeight(), "a list shows its whole value");
         ::ImGui::End(), ::ImGui::Render();
+        ::ImGui::DestroyContext();
+        ++drawn;
+    }
+
+    // The controllers on ImGui's own queue of events: what a stick, a wheel or another window's presses do to the menu.
+    void pads() {
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+        io.DisplaySize = ImVec2(1280, 800);
+        MenuPads pads;
+        MenuPad pad;
+        bool front = true;
+        float dead = 0.45f;
+        const auto frame = [&] {
+            pads.feed(io, {&pad, 1}, front, dead);
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::Render();
+        };
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the menu's controllers: %s\n", what), ++failures;
+        };
+        constexpr uint32_t a = 1u << SDL_GAMEPAD_BUTTON_SOUTH, b = 1u << SDL_GAMEPAD_BUTTON_EAST, down = 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0.4f;
+        for (int i = 0; i < 300; ++i) frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight), "a stick at rest within its dead zone");
+        pad.buttons = a, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false), "A counts in the frame it is pressed");
+        expect(::ImGui::GetCurrentContext()->InputEventsQueue.Size == 0, "and no event waits");
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0.9f, pad.buttons = 0, frame();
+        expect(::ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight), "pushed past it it moves");
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0, dead = 0.25f, frame();
+        // Another window in front.
+        front = false, pad.buttons = b;
+        for (int i = 0; i < 60; ++i) frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight), "B pressed for another window");
+        front = true, frame(), frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight), "nor still held as the game comes to the front");
+        pad.buttons = 0, frame(), pad.buttons = b, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false), "pressed again it counts");
+        // A wheel, turned and with a pedal at rest in the middle.
+        pad = {down, {}, true}, pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = -0.8f, pad.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = 0.5f, frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft) && !::ImGui::IsKeyDown(ImGuiKey_GamepadR2), "a wheel's axes move nothing");
+        expect(::ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown) && (io.BackendFlags & ImGuiBackendFlags_HasGamepad), "its D-pad does");
+        pad.buttons = a, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false), "and its buttons");
         ::ImGui::DestroyContext();
         ++drawn;
     }
@@ -552,8 +648,7 @@ struct MenuLayoutTest {
         const auto come_up = [&] {
             menu.close_asked_ = false, menu.look_for_screens();
             expect(menu.opening_, "the screen opens");
-            menu.opening_ = false, menu.open_ = menu.focus_next_ = true;  // (as tick() does once the game's frames stop)
-            ::ImGui::SetWindowFocus(nullptr), frames(5);
+            menu.opened(), frames(5);
         };
         menu.ok_ = true;
         const std::vector<PickableSave> saves{{"ONE", "One", false}, {"TWO", "Two", false}, {"NEW", "A new save", true}};
@@ -589,13 +684,58 @@ struct MenuLayoutTest {
         expect(dialog_answers.size() == 2 && dialog_answers.back() == 2, "the second answer says No");
         menu.close();
         io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
-        question = {3, "Saved.", false}, come_up();
+        question = {3, "Go on?", true}, come_up();
         expect(!menu.close_asked_, "B held since before it came up answers nothing");
         io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(2), tap(ImGuiKey_GamepadFaceRight);
         menu.close();
-        expect(dialog_answers.size() == 3 && dialog_answers.back() == 3, "B backs out");
+        expect(dialog_answers.size() == 3 && dialog_answers.back() == 2, "B is No");
+        question = {4, "Saved.", false}, come_up(), tap(ImGuiKey_GamepadFaceRight), menu.close();
+        expect(dialog_answers.size() == 4 && dialog_answers.back() == 1, "and OK where that is the one answer");
+        // Behind another window nothing is answered.
+        question = {5, "Go on?", true}, come_up();
+        qilin::host::in_front = false, tap(ImGuiKey_GamepadFaceRight);
+        expect(!menu.close_asked_, "B pressed for another window leaves the question");
+        qilin::host::in_front = true;
+        // A notice has its room below the last rows.
+        const auto content = [&](const char* name) { return ::ImGui::FindWindowByName(name)->ContentSize.y; };
+        const float dialog_rows = content("##the console asks");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##the console asks") >= dialog_rows + 120, "the question scrolls clear of a notice");
+        menu.close(), menu.banner_height_ = 0;
+        draw = &Menu::draw_pick, pick = {5, true, saves, 1}, come_up();
+        const float pick_rows = content("##pick a save");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##pick a save") >= pick_rows + 120, "the list to pick from too");
+        draw = &Menu::draw_deletion, menu.banner_height_ = 0, menu.deletion_ = {77, {{"A", "A", false}}, ""}, frames(3);
+        const float delete_rows = content("##delete saves");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##delete saves") >= delete_rows + 120, "and the one to delete from");
+        menu.banner_height_ = 0, draw = &Menu::draw_pick;
+        // The driver is lost with the list open, and there is no menu any more: nothing is written over.
+        pick_answers.clear(), menu.not_drawn(), menu.look_for_screens();
+        expect(pick_answers == std::vector<std::string>{""} && !menu.open_ && !menu.picking_, "a list nobody can see any more writes over nothing");
+        // Nor one that came while the pages were open.
+        menu.ok_ = menu.open_ = true, menu.look_for_screens(), pick = {6, true, saves, 1}, pick_answers.clear();
+        menu.look_for_screens(), menu.not_drawn(), menu.look_for_screens();
+        expect(pick_answers == std::vector<std::string>{""}, "nor one that wasn't drawn yet");
+        // A question in letters no font here has is the computer's box's, and the next is the menu's again.
+        menu.ok_ = true, question = {6, "\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B", true};
+        menu.look_for_screens();
+        expect(!menu.opening_ && !dialogs_drawn, "a question that would be question marks is left to the computer's box");
+        question = {7, "Continuer \xC3\xA0 jouer ?", true}, menu.look_for_screens();
+        expect(menu.opening_ && dialogs_drawn, "the next is drawn here");
+        menu.close(), question = {};
+        // (By hand: RR7_TEST_FONTS=<dev_flash>.)
+        if (const char* const fonts = std::getenv("RR7_TEST_FONTS")) {
+            console.flash = fonts, menu.fonts_tried_ = 0;
+            expect(menu.can_show("\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B"), "Japanese with the console's fonts");
+            expect(menu.can_show("\xD0\x94\xD0\xB0 \xEA\xB3\x84\xEC\x86\x8D \xE8\xBF\x99"), "Russian, Korean and Chinese");
+            draw = &Menu::draw_dialog, question = {8, "\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B", true}, come_up();
+            expect(menu.asking_ && ::ImGui::GetIO().Fonts->Sources.Size > 1, "drawn by the menu with them");
+            menu.close(), console.flash.clear();
+        }
         // The pedals, as the steps come.
-        draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
+        menu.ok_ = true, draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
         qilin::host::pedals_at = qilin::host::PedalStep::gas, frames(1);
         expect(!menu.pedal_note_ && s.wheel_pedals.empty(), "nothing is set half-way");
         qilin::host::pedals_at = qilin::host::PedalStep::done, frames(1);
@@ -724,6 +864,7 @@ int main() {
     test.deleting();
     test.ways_back();
     test.screens();
+    test.pads();
     (void)qilin::host::wait_for_files();  // (the settings the Display page saved, as the game's own end waits for them)
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;

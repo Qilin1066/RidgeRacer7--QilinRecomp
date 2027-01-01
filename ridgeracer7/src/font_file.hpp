@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 
 namespace rr7 {
@@ -22,6 +23,10 @@ inline bool whole_font_file(std::span<const uint8_t> file) {
         if (be(12 + 16 * i + 8, 4) + be(12 + 16 * i + 12, 4) > file.size()) return false;
     return true;
 }
+
+// The console's fonts a text of any of its languages is looked for in, in font.cpp's order.
+inline constexpr const char* kConsoleFonts[] = {"SCE-PS3-NR-R-JPN.TTF", "SCE-PS3-NR-R-EXT.TTF", "SCE-PS3-RD-R-LATIN2.TTF", "SCE-PS3-VR-R-LATIN2.TTF", "SCE-PS3-YG-R-KOR.TTF", "SCE-PS3-DH-R-CGB.TTF"};
+inline std::filesystem::path console_font(const std::filesystem::path& flash, const char* name) { return flash / "data" / "font" / name; }
 
 // Whether a character no font has is to be shown as a question mark: one that would be seen. Not the control characters,
 // the joiners, marks of direction and variation, and the private ones, which were never drawn and mustn't be.

@@ -989,8 +989,9 @@ struct Renderer {
     VkCommandPool demand_pool = VK_NULL_HANDLE;
     VkCommandBuffer demand_cmd = VK_NULL_HANDLE;
     VkFence demand_fence = VK_NULL_HANDLE;
-    // The flips' pictures, on the GPU (renderer_flip), in turn; and the command buffer their copies are made with (and
-    // reads of them back), used only with g_pending_mutex held.
+    // The flips' pictures, on the GPU (renderer_flip), in turn; and the command buffers their copies are made with (and
+    // reads of them back), used only with g_pending_mutex held: each in turn with a fence of its own, as many as two flips of
+    // the most pictures take, so that none waits for the GPU to finish the one before.
     struct FrameImage {
         host::Image image;
         VkImageView opaque = VK_NULL_HANDLE;  // alpha 1: a display buffer's X8R8G8B8 has no alpha
@@ -1010,9 +1011,14 @@ struct Renderer {
     uint64_t frames_back = 0;     // the flip at which the window's pictures past the game's own are looked at once more (0: not)
     OffFor between_off;           // those turned off: what they have is given back after a while (between_turn)
     VkCommandPool flip_pool = VK_NULL_HANDLE;
-    VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
-    VkFence flip_fence = VK_NULL_HANDLE;
-    bool flip_submitted = false;  // flip_fence will be signalled
+    struct FlipCommands {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool submitted = false;  // the fence will be signalled
+    };
+    std::array<FlipCommands, 2 * (InterpolationCadence::kMaxExtraFrames + 1)> flip_ring;
+    size_t flip_at = 0;                         // the one last begun
+    VkCommandBuffer flip_cmd = VK_NULL_HANDLE;  // ...its command buffer
     host::Buffer frame_readback;
     bool frame_readback_coherent = true;
     VkDescriptorSetLayout sets[2] = {};
@@ -2594,8 +2600,10 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     host::check(vkCreateFence(gpu.device, &fence, nullptr, &r->demand_fence), "vkCreateFence");
     host::check(vkCreateCommandPool(gpu.device, &pool, nullptr, &r->flip_pool), "vkCreateCommandPool");
     alloc.commandPool = r->flip_pool;
-    host::check(vkAllocateCommandBuffers(gpu.device, &alloc, &r->flip_cmd), "vkAllocateCommandBuffers");
-    host::check(vkCreateFence(gpu.device, &fence, nullptr, &r->flip_fence), "vkCreateFence");
+    for (Renderer::FlipCommands& f : r->flip_ring) {
+        host::check(vkAllocateCommandBuffers(gpu.device, &alloc, &f.cmd), "vkAllocateCommandBuffers");
+        host::check(vkCreateFence(gpu.device, &fence, nullptr, &f.fence), "vkCreateFence");
+    }
     // The layout every translated program fits (rsx_spirv.hpp): set 0 the constant blocks, set 1 sixteen textures, 32 bytes of push constants.
     VkDescriptorSetLayoutBinding constants[2] = {};
     for (uint32_t i = 0; i < 2; ++i) {
@@ -7136,14 +7144,21 @@ static void clear_now(const Clear& c) {
     if (depth) depth->written = true, ++depth->version, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);
 }
 
-// The flip command buffer, ready to record: what it last did finished. g_pending_mutex held.
-void begin_flip_commands(Renderer& r) {
-    const host::Gpu& gpu = *r.gpu;
-    if (r.flip_submitted) {
-        host::wait_fence(gpu.device, r.flip_fence, "the game's last frame");
-        host::check(vkResetFences(gpu.device, 1, &r.flip_fence), "vkResetFences");
-        r.flip_submitted = false;
-    }
+// Waits for one of the flip command buffers, if it is in flight. g_pending_mutex held.
+void finish_flip_commands(Renderer& r, Renderer::FlipCommands& f) {
+    if (!f.submitted) return;
+    host::wait_fence(r.gpu->device, f.fence, "the game's last frame");
+    host::check(vkResetFences(r.gpu->device, 1, &f.fence), "vkResetFences");
+    f.submitted = false;
+}
+// The next flip command buffer, ready to record: what it last did finished. `alone`: and what the others did (FSR 3's frame
+// generation has one set of constants and descriptors). g_pending_mutex held.
+void begin_flip_commands(Renderer& r, bool alone = false) {
+    if (alone) finish_flip_commands(r, r.flip_ring[r.flip_at]);  // (the last submitted: the queue finishes them in order)
+    r.flip_at = (r.flip_at + 1) % r.flip_ring.size();
+    Renderer::FlipCommands& f = r.flip_ring[r.flip_at];
+    finish_flip_commands(r, f);
+    r.flip_cmd = f.cmd;
     host::check(vkResetCommandBuffer(r.flip_cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -7154,8 +7169,9 @@ void submit_flip_commands(Renderer& r) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.flip_cmd;
     const std::lock_guard lock(*r.queue);
-    renderer_submit(r, submit, r.flip_fence, "frame copy and post-processing");
-    r.flip_submitted = true;
+    Renderer::FlipCommands& f = r.flip_ring[r.flip_at];
+    renderer_submit(r, submit, f.fence, "frame copy and post-processing");
+    f.submitted = true;
 }
 
 namespace {
@@ -7388,7 +7404,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         const std::lock_guard lock(g_pending_mutex);
         if (!surface.pending && !surface.resident) return false;
         std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
-        begin_flip_commands(r);
+        begin_flip_commands(r, generating);
         ready_for_flip(r, surface);
         if (generating && fsr3_make_between(r, surface, width, height)) {
             const int next_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
@@ -7452,7 +7468,7 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& 
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     host::transfer_to_host(r.flip_cmd);
     submit_flip_commands(r);
-    host::wait_fence(gpu.device, r.flip_fence, "the game's last frame");
+    finish_flip_commands(r, r.flip_ring[r.flip_at]);
     if (!r.frame_readback_coherent) {
         const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, r.frame_readback.memory, 0, VK_WHOLE_SIZE};
         host::check(vkInvalidateMappedMemoryRanges(gpu.device, 1, &range), "vkInvalidateMappedMemoryRanges");

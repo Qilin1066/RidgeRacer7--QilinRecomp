@@ -30,7 +30,7 @@ void end_within(std::chrono::milliseconds limit, int code, std::chrono::millisec
             // (A stop being reported, its box perhaps before the player: waited for as a second thread's stop is, which then ends
             // the process itself.)
             (void)qilin::rt::begin_stop();
-            // (crash_line: it waits neither for the log's thread nor for a line being written.)
+            // (crash_line: its waits for the log file and for stderr have a limit.)
             qilin::rt::crash_line("the end took longer than %lld s (a graphics driver that no longer answers?): ended anyway%s", static_cast<long long>(limit.count() / 1000),
                                   files ? "" : "; a file was still being written");
             qilin::rt::crash_line("the process ended with code %d", code);

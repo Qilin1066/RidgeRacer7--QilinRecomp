@@ -6383,8 +6383,10 @@ static void draw_now(const Draw& d) {
     lap(DrawStep::texture_sets);
     // The surfaces from guest memory, as the batch begins with them, and a rendering instance on them.
     g_first_use = "a draw";
-    const auto pass_key = [&] {  // (its programs and its depth surface: a frame shows one of two colour surfaces in turn)
-        return ((vs.key ^ std::rotl(fs.key, 23) ^ reinterpret_cast<uintptr_t>(depth)) * 0x9e3779b97f4a7c15ull) | 1;
+    // (Its programs and its depth surface: a frame shows one of two colour surfaces in turn. The surface by its address in the
+    // game's memory, not by where its entry lies: that differs each time the program runs, and so did which two share a place.)
+    const auto pass_key = [&] {
+        return ((vs.key ^ std::rotl(fs.key, 23) ^ (depth ? depth->desc.address + uint64_t{1} : 0)) * 0x9e3779b97f4a7c15ull) | 1;
     };
     if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched) || (r.pass_unstored & settled.writes))
         open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key(), &ready);

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -267,6 +269,31 @@ int main(int argc, char** argv) {
     }
     expect(answer == all_decoded && total == 6 * 2048 + 2048, "The track and its loop once more, to the sample");
     expect(call(destroy, {handle}) == 0, "Release the looped decoder");
+    // The loop's start sounds as it did the first time. (Noise that FFmpeg can decode, the last frame another than those
+    // before it: the filter bank keeps some of each frame for the next but one, and a single frame decoded ahead isn't enough.)
+    Wave noisy{12, 60, 6};
+    put(noisy.bytes, noisy.sampler + 44, 5 * 2048);
+    put(noisy.bytes, noisy.sampler + 48, 6 * 2048 - 1);
+    for (size_t frame = 0; frame < 6; ++frame) {
+        uint32_t noise = frame == 5 ? 549 : 240;
+        uint8_t* const bytes = noisy.bytes.data() + noisy.data + frame * 64;
+        for (size_t i = 0; i < 64; ++i) bytes[i] = static_cast<uint8_t>((noise = noise * 1664525 + 1013904223) >> 24);
+        bytes[0] = static_cast<uint8_t>((bytes[0] & 0x1f) | 0x20);
+    }
+    expect(setup(noisy.bytes, noisy.bytes.size()) == 0 && call(loop, {handle, 1}) == 0 && call(create, {handle}) == 0, "Open the noisy track");
+    std::vector<float> heard;
+    while ((answer = call(decode, {handle, out, samples, finished, left})) == 0)
+        for (uint32_t i = 0; i < guest_word(samples) * 2; ++i) heard.push_back(std::bit_cast<float>(guest_word(out + 4 * i)));
+    constexpr size_t kFrameValues = 2048 * 2;
+    expect(answer == all_decoded && heard.size() == 7 * kFrameValues, "The noisy track and its loop, whole");
+    float peak = 0, off = 0;
+    for (size_t i = 5 * kFrameValues; i < 6 * kFrameValues; ++i) {
+        peak = std::max(peak, std::fabs(heard[i]));
+        off = std::max(off, std::fabs(heard[i + kFrameValues] - heard[i]));
+    }
+    std::cout << "the loop's start: " << off / peak << " of the peak off\n";
+    expect(peak > 0.1f && off < peak / 1000, "A loop's start sounds as it did the first time");
+    expect(call(destroy, {handle}) == 0, "Release the noisy track's decoder");
     // A file with nothing in it that can be decoded is given up on.
     Wave ruined{12, 60, 60};
     for (size_t frame = 0; frame < 60; ++frame) ruined.bytes[ruined.data + frame * 64] = 0xff;

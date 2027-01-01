@@ -12,7 +12,7 @@ void set_audio_device(const std::string& name);
 // Three short notes, left, right and both, with the volume, mono, balance, night mode and device as they are set. Asked
 // for again while they play: from the start.
 void play_test_sound();
-// How long a pause lasts before the device is closed (30 s; for the test).
+// How long a pause lasts before the device is closed (five minutes; for the test).
 void set_audio_rest_after(unsigned ms);
 
 }  // namespace rr7

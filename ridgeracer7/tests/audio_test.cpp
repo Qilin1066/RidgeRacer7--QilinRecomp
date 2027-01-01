@@ -429,17 +429,30 @@ void blocks() {
     }
     check(same, "PCM rounding agrees on ties and adjacent values");
 
-    // A block that never came between two loud ones: no step between neighbouring samples larger than the ramp's, where
-    // zeroes made one of full height at each end.
+    // A block that never came between two loud ones, as the card plays them: the steps between neighbouring samples that
+    // are larger than a fade's.
     {
-        std::array<int16_t, 3 * 512> around{};
         mix.fill(0.9);
-        audio::to_s16(mix.data(), around.data(), 256);
-        audio::fade_from(around[510], around[511], around.data() + 512, 256);
-        audio::to_s16(mix.data(), around.data() + 1024, 256, 1);
-        int step = 0;
-        for (size_t i = 2; i < around.size(); ++i) step = std::max(step, std::abs(around[i] - around[i - 2]));
-        check(step <= 32767 / 256 + 2 && around[1022] == 0 && around[1023] == 0, "a missed block has no click at either end");
+        const auto clicks = [&](bool ran_dry) {
+            audio::Joined joined;
+            std::vector<int16_t> played;
+            std::array<int16_t, 512> one{};
+            const auto next = [&](bool came, bool playing) {
+                joined.next(came ? mix.data() : nullptr, one.data(), 256, playing);
+                played.insert(played.end(), one.begin(), one.end());
+            };
+            joined.silence();
+            next(true, false);
+            next(true, true);
+            if (ran_dry) played.insert(played.end(), 1024, int16_t{0});  // (the card's own silence)
+            next(false, !ran_dry);
+            next(true, true);
+            int steps = 0;
+            for (size_t i = 2; i < played.size(); i += 2) steps += std::abs(played[i] - played[i - 2]) > 32767 / 256 + 2;
+            return steps;
+        };
+        check(clicks(false) == 0, "a missed block has no click at either end while the card has sound");
+        check(clicks(true) == 1, "once the card has run dry, no click is added to the one it made");
     }
     // The menu's test sound: left, right, both, without a step, and over by itself.
     {

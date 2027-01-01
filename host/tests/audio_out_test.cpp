@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -367,6 +368,52 @@ int main() {
         check(play_until([&] { return out.playing(); }) && out.take_notes().empty(), "the next put opens it again, and nothing was wrong");
         out.take_paced_stats();
         check(play_until([&] { return out.take_paced_stats().pulls > 0; }), "and it plays");
+    }
+    {
+        // What the cards themselves are given as the game goes over to another device, and after a long pause: no step
+        // between neighbouring samples larger than a fade's.
+        struct Heard {
+            std::mutex mutex;
+            std::vector<float> left;
+            static void SDLCALL listen(void* self, const SDL_AudioSpec* spec, float* data, int bytes) {
+                Heard& h = *static_cast<Heard*>(self);
+                const std::lock_guard lock(h.mutex);
+                for (size_t i = 0; i < static_cast<size_t>(bytes) / sizeof(float); i += static_cast<size_t>(spec->channels)) h.left.push_back(data[i]);
+            }
+            float last() {
+                const std::lock_guard lock(mutex);
+                return left.empty() ? -1.0f : left.back();
+            }
+            float step() {
+                const std::lock_guard lock(mutex);
+                float most = 0;
+                for (size_t i = 1; i < left.size(); ++i) most = std::max(most, std::fabs(left[i] - left[i - 1]));
+                return most;
+            }
+        } old, back;
+        const std::vector<int16_t> loud(kBlock * 2, 16000);
+        constexpr float kLoud = 16000.0f / 32768.0f, kStep = kLoud / 200;
+        AudioOut out(48000);
+        const auto play_until = [&](auto done) {
+            for (const Uint64 end = SDL_GetTicks() + 10'000; SDL_GetTicks() < end; SDL_Delay(5)) {
+                if (done()) return true;
+                if (out.queued_frames() < 2048) out.put(loud.data(), kBlock);
+            }
+            return false;
+        };
+        out.put(loud.data(), kBlock, kPrime);
+        const SDL_AudioDeviceID first = out.stream_device_for_test();
+        check(SDL_SetAudioPostmixCallback(first, Heard::listen, &old) && play_until([&] { return old.last() > kLoud * 0.99f; }), "the first device plays");
+        out.set_device(AudioOut::playback_devices().at(0));
+        check(play_until([&] { return !out.changing() && out.stream_device_for_test() != first; }), "another takes over");
+        check(play_until([&] { return old.last() == 0; }) && old.step() < kStep, "the one left is faded out");
+        out.fade_out();
+        out.rest();
+        out.put(loud.data(), kBlock, 9600);  // (a fifth of a second of silence first, to listen from the start)
+        for (const Uint64 end = SDL_GetTicks() + 10'000; !out.playing() && SDL_GetTicks() < end; SDL_Delay(1)) out.put(loud.data(), kBlock);
+        check(out.playing() && SDL_SetAudioPostmixCallback(out.stream_device_for_test(), Heard::listen, &back) &&
+                  play_until([&] { return back.last() > kLoud * 0.99f; }) && back.step() < kStep,
+              "and the one opened after a pause is faded in");
     }
     {
         // SDL waits for two of the card's buffers, and for its thread, as it closes one (a quarter of a second here): the put

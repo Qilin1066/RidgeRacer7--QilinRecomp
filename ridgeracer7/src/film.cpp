@@ -378,6 +378,7 @@ struct Es {
     int64_t pending_pts = kNoTime;     // the PTS of the sound packet whose bytes start at pending_pts_at in `pending`
     size_t pending_pts_at = 0;
     int header = -1;                   // the third and fourth bytes of the sound frames' headers, the same in every frame
+    size_t left_out = 0;               // bytes of sound left out as damaged since the last frame
     AVCodecParserContext* parser = nullptr;
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
@@ -488,12 +489,15 @@ void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
     }
 }
 
-uint32_t sound_frame_bytes(int header) { return 8 + ((static_cast<uint32_t>(header) & 0x3ffu) + 1) * 8; }
+constexpr uint32_t sound_frame_bytes(int header) { return 8 + ((static_cast<uint32_t>(header) & 0x3ffu) + 1) * 8; }
+constexpr size_t kMostSound = 2 * sound_frame_bytes(0x3ff);
 
 // The sound stream's new bytes, cut into frames with their headers.
 // A packet's PTS belongs to the first frame that starts in it.
 // Every frame of a film has the same header. Where one is damaged and the next frame is at its place, the header is put
 // right (the frame's sound is whole); otherwise the next header is looked for, and only what lies before it is left out.
+// Which header is the film's is known once two frames in a row have it: one damaged in the first frame was taken for the
+// film's, and no frame after it was found again.
 void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock, int64_t pts = kNoTime) {
     if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
         e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
@@ -510,24 +514,45 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         const auto frame_at = [&](size_t i) {  // (one whose header can't be looked at yet may be)
             return (i >= left || f[i] == 0x0f) && (i + 1 >= left || f[i + 1] == 0xd0);
         };
+        const auto header_at = [&](size_t i, int header) {  // (seen whole)
+            return left >= i + 4 && f[i] == 0x0f && f[i + 1] == 0xd0 && (f[i + 2] << 8 | f[i + 3]) == header;
+        };
+        if (e.header < 0) {
+            size_t first = 0;
+            for (; first + 4 <= left; ++first) {
+                const int header = f[first + 2] << 8 | f[first + 3];
+                if (f[first] == 0x0f && f[first + 1] == 0xd0 && header_at(first + sound_frame_bytes(header), header)) break;
+            }
+            if (first + 4 > left) {  // (until there is more; no more kept than two of the largest frames)
+                if (left > kMostSound) at += left - kMostSound;
+                break;
+            }
+            e.header = f[first + 2] << 8 | f[first + 3];  // (and with it what lies before them is looked at)
+        }
         const int header = f[2] << 8 | f[3];
         const bool sound = f[0] == 0x0f && f[1] == 0xd0;
-        if (!sound || (e.header >= 0 && header != e.header && !frame_at(sound_frame_bytes(header)))) {
-            const uint32_t usual = e.header >= 0 ? sound_frame_bytes(e.header) : 0;
-            if (usual && left < usual + 2) break;  // (until the next frame's place can be looked at)
-            d.damage.say("a damaged header of a sound frame", d.last_pts);
-            if (usual && frame_at(usual)) {
-                f[0] = 0x0f, f[1] = 0xd0, f[2] = static_cast<uint8_t>(e.header >> 8), f[3] = static_cast<uint8_t>(e.header);
+        if (!sound || header != e.header) {
+            const uint32_t next_frame = sound_frame_bytes(e.header);
+            if (left < next_frame + 4) break;  // (until the next frame's header can be looked at)
+            if (sound && header_at(sound_frame_bytes(header), header)) {
+                e.header = header;  // (two in a row: the film's)
             } else {
-                size_t next = 1;
-                while (next + 4 <= left && !(f[next] == 0x0f && f[next + 1] == 0xd0 && (e.header < 0 || (f[next + 2] << 8 | f[next + 3]) == e.header))) ++next;
-                at += next;
-                continue;
+                d.damage.say("a damaged header of a sound frame", d.last_pts);
+                if (frame_at(next_frame)) {
+                    f[0] = 0x0f, f[1] = 0xd0, f[2] = static_cast<uint8_t>(e.header >> 8), f[3] = static_cast<uint8_t>(e.header);
+                } else {
+                    size_t next = 1;
+                    while (next + 4 <= left && !header_at(next, e.header)) ++next;
+                    at += next;
+                    // (Nothing like it in two of the largest frames: the film's is another.)
+                    if ((e.left_out += next) > kMostSound) e.header = -1, e.left_out = 0;
+                    continue;
+                }
             }
         }
         const uint32_t bytes = sound_frame_bytes(f[2] << 8 | f[3]);
         if (left < bytes) break;
-        e.header = f[2] << 8 | f[3];
+        e.left_out = 0;
         int64_t frame_pts = kNoTime;
         if (e.pending_pts >= 0 && at >= e.pending_pts_at) frame_pts = e.pending_pts, e.pending_pts = kNoTime;
         found(cpu, d, e, f, bytes, lock, frame_pts);

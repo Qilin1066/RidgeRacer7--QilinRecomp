@@ -449,6 +449,11 @@ void cellFontOpenFontset(Cpu& c) {
     }
     if (game().flash.empty())
         fatal("the game needs the console's own fonts, and no system software folder was given or found: start with --flash <dev_flash> (docs/runtime.md says how to get one)");
+    // (Stops only where there is no drawing with it: FreeType can't open it, or a table it draws from is cut.)
+    const auto damaged = [](const std::filesystem::path& path) {
+        fatal("%s is damaged, most likely cut short in copying: copy it again from the PS3 system software's folder (dev_flash), or install the system software in RPCS3 again",
+              qilin::utf8_path(path).c_str());
+    };
     Font font;
     for (const char* name : set->files) {
         if (!name) break;
@@ -458,21 +463,14 @@ void cellFontOpenFontset(Cpu& c) {
         if (!bytes) {
             // (There but not readable, another program holding it or no permission, was said to be missing.)
             std::error_code ec;
-            if (!why)
-                fatal("%s is damaged, most likely cut short in copying: copy it again from the PS3 system software's folder (dev_flash), or install the system software in RPCS3 again",
-                      qilin::utf8_path(path).c_str());
+            if (!why) damaged(path);
             if (std::filesystem::exists(path, ec))
                 fatal("%s can't be read (%s): the console's fonts are needed whole", qilin::utf8_path(path).c_str(), std::strerror(why));
             fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         }
+        FT_Face face = nullptr;
+        if (FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &face)) damaged(path);
         font.files.push_back(std::move(bytes));
-    }
-    for (const FontFile& bytes : font.files) {
-        FT_Face face;
-        if (FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &face)) {
-            c.r[3] = kFontOpenFailed;
-            return;
-        }
         font.faces.push_back(Face(face));
     }
     font.console_set = true;

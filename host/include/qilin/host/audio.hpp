@@ -147,7 +147,8 @@ private:
     struct Opening;  // a device being opened, on a thread of its own once the game plays (audio.cpp)
     enum class OpenFor : uint8_t { nothing_plays, named_is_back, another_asked_for };
     void open_aside(OpenFor why);
-    void close_stream();
+    void close_stream(bool fading = false);
+    bool send_fade();
     bool take_opened();
     bool adopt(Opening& opening);
     bool start_audio();
@@ -163,9 +164,12 @@ private:
     SDL_AudioStream* stream_ = nullptr;  // null while there is no device to play on
     bool audio_up_ = false;   // SDL's audio subsystem is started (and is this object's to stop)
     bool fallback_ = false;   // the device asked for by name was lost (or not there): the default until it is back
+    bool exact_ = true;       // the device playing has the very name asked for (not that of another port)
     bool change_ = false;     // another device was asked for (set_device) and isn't being opened yet
     bool warned_ = false;     // having no device was said (once, until one plays again)
     bool fresh_ = true;       // the stream was just opened: its queue is still to be primed
+    bool ramp_ = true;        // and the first sound put to it faded in
+    std::vector<int16_t> ramped_;
     unsigned silent_ = 0;     // looks in a row that found the card not asking
     uint32_t alive_seen_ = 0;
     float gain_ = 1.0f;          // the volume asked for (0 muted)
@@ -183,6 +187,7 @@ private:
     std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;
     std::unique_ptr<Opening> opening_;
+    std::vector<std::unique_ptr<Opening>> given_up_;  // no longer wanted while it opened (rest)
     struct Closing;  // a stream being closed, on a thread of its own (audio.cpp)
     std::vector<std::unique_ptr<Closing>> closing_;
     size_t device_frames_ = 0;

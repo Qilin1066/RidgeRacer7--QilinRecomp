@@ -19,6 +19,7 @@ public final class PhoneRulesTest {
             check(PhoneRules.played(axis -> axis == one ? 0.9 : 0), "axis " + one + " is play");
         }
         check(PhoneRules.played(axis -> axis == 0 ? -1 : 0), "to the left too");
+        check(!PhoneRules.played(axis -> axis >= 17 ? -1 : 0), "triggers that rest at -1 aren't play");
         System.out.println("phone rules: right");
     }
 }

@@ -30,7 +30,7 @@ final class SaveBackupTest {
         java.util.List<String> texts = new java.util.ArrayList<>();
         try (java.util.stream.Stream<Path> stages = Files.list(history)) {
             for (Path stage : (Iterable<Path>) stages.sorted()::iterator)
-                if (stage.getFileName().toString().startsWith(".history-")) texts.add(Files.readString(stage.resolve("whole").resolve(file)));
+                if (stage.getFileName().toString().startsWith(".history-")) texts.add(Files.readString(stage.resolve(Files.exists(stage.resolve("whole")) ? "whole" : "earlier").resolve(file)));
         }
         return texts;
     }
@@ -101,6 +101,14 @@ final class SaveBackupTest {
         Files.writeString(home.toPath().resolve("savedata.before-restore/RACE/DATA"), "from 0.19");
         SaveBackup.recover(home);
         check(Files.exists(history.resolve("RACE/restore")) && waiting(history.resolve("RACE"), "DATA").equals(java.util.List.of("from 0.19")), "what was asked of Save recovery stays after an update");
+        try (java.util.stream.Stream<Path> stages = Files.list(history.resolve("RACE"))) {
+            check(stages.noneMatch(stage -> Files.exists(stage.resolve("whole"))), "and the saves it left aren't taken for the newest");
+        }
+        // Saves of more than one piece that differ in the last byte alone are two.
+        String longer = "x".repeat(200000);
+        DiscImport.remove(history);
+        for (String end : new String[] {"1", "2", "1", "2"}) SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", longer + end)));
+        check(waiting(history.resolve("RACE"), "DATA").stream().filter(text -> text.startsWith("x")).count() == 2, "compared to the last byte");
         // On the storage itself before they take the place of the saves there.
         java.util.List<String> forced = new java.util.ArrayList<>();
         Durable.forced = file -> forced.add(file.getParent().getFileName() + "/" + file.getFileName());

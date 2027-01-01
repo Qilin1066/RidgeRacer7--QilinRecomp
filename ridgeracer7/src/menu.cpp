@@ -350,6 +350,11 @@ void Menu::notify(const std::string& text, uint64_t ms) {
     banner_changed_ = true;
 }
 
+void Menu::unsay(const std::string& text) {
+    banner_.unsay(text);
+    banner_changed_ = true;
+}
+
 void Menu::pause_note(const std::string& why) {
     if (!ok_) return;
     banner_.pause(why);

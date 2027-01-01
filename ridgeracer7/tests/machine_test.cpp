@@ -178,6 +178,8 @@ void faults() {
 }
 
 void list() {
+    rr7::commit(0x30000000u, 1u << 20);
+    check(import("cellGcmSys", "_cellGcmInitBody", {rr7::allocate(4, 4), 0x10000, 1u << 20, 0x30000000u}) == 0, "the RSX is set up");
     std::thread waiting([] {
         rr7::set_current_thread(0x77, "waiter");
         rr7::thread_enters("a system call", 92, 0x12345678, 0x96000012);
@@ -206,6 +208,9 @@ void program(rr7::Cpu& c) {
     else if (mode == "leaf" || mode == "native" || mode == "null" || mode == "heap") faults();
     else if (mode == "exit") {
         rr7::stop_state::computer_refused.store(true);
+        check(!rr7::audio_muted(), "there is sound");
+        rr7::begin_end(1);
+        check(rr7::audio_muted(), "and none once the end has begun");
         import("sysPrxForUser", "sys_process_exit", {1});
     } else check(false, "calls, commands, lost or exit");
     std::puts("machine_test: ok");

@@ -31,6 +31,10 @@ public:
         said_.push_back(text);
         if (said_.size() > kKept) said_.erase(said_.begin());
     }
+    // `text` is over, if it still stands there: what else was said stays.
+    void unsay(const std::string& text) {
+        std::erase_if(notes_, [&](const Note& n) { return n.text == text; });
+    }
     // Until the next: "" for a game that goes on.
     void pause(std::string why) { pause_ = std::move(why); }
     // "" for none, now; one below the other.

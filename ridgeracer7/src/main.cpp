@@ -41,6 +41,7 @@
 
 #include "computer.hpp"
 #include "disturb.hpp"
+#include "documents_game.hpp"
 #include "freeze_watch.hpp"
 #include "gcm.hpp"
 #include "graphics_care.hpp"
@@ -550,6 +551,58 @@ bool park_in_background(qilin::host::Display& display, std::atomic<uint64_t>& pa
 }
 #endif
 
+#if !defined(QILIN_IOS)
+namespace {
+// What is there to see while the last run still writes its files (rr7::take_over): a small window that says so. Closed, the
+// start is given up. (Not on Android, where the game's own window is the only one.)
+class LastRunWindow {
+public:
+    LastRunWindow() = default;
+    LastRunWindow(const LastRunWindow&) = delete;
+    LastRunWindow& operator=(const LastRunWindow&) = delete;
+    ~LastRunWindow() {
+        if (!begun_) return;
+        SDL_DestroyRenderer(renderer_), SDL_DestroyWindow(window_);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+    // Called each second: false once the player has closed it.
+    bool show() {
+#if !defined(__ANDROID__)
+        if (!tried_) {
+            tried_ = true;
+            std::fputs("ridgeracer7: the last run is still writing its saves and settings: waiting for it\n", stderr);
+            if (std::getenv("RR7_QUIET") || !SDL_InitSubSystem(SDL_INIT_VIDEO)) return true;
+            begun_ = true;
+            window_ = SDL_CreateWindow("Ridge Racer 7", 640, 120, 0);
+            if (window_) renderer_ = SDL_CreateRenderer(window_, "software");
+        }
+        if (!window_) return true;
+        for (SDL_Event event; SDL_PollEvent(&event);)
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
+        if (renderer_) {
+            SDL_SetRenderDrawColor(renderer_, 20, 20, 24, 255), SDL_RenderClear(renderer_);
+            SDL_SetRenderDrawColor(renderer_, 235, 235, 235, 255), SDL_SetRenderScale(renderer_, 1.5f, 1.5f);
+            SDL_RenderDebugText(renderer_, 16, 24, "The last run is still writing its files.");
+            SDL_RenderDebugText(renderer_, 16, 42, "The game starts as soon as it is done.");
+            SDL_RenderPresent(renderer_);
+        }
+#endif
+        return true;
+    }
+
+private:
+    bool tried_ = false, begun_ = false;
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+};
+int stay_out(const std::string& text) {
+    std::fprintf(stderr, "ridgeracer7: %s\n", text.c_str());
+    if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
+    return 3;
+}
+}  // namespace
+#endif
+
 #if defined(QILIN_IOS)
 // iPadOS and iOS: started by main at the end of this file, which finds the game's folder in the app's Documents.
 static int run_game(int argc, char** argv) {
@@ -660,19 +713,16 @@ int main(int argc, char** argv) {
     // side by side give each its own folder: RIDGERACER7_SAVE_DIR.)
     // (The window of a run just closed is gone before its last files are written: started again at once, there was nothing to
     // close. Its log says that it is at them; it has twenty seconds and some for a save, begin_end.)
-    const auto last_run_ends = [] { return rr7::log_end(qilin::host::user_folder() / "ridgeracer7.log") == rr7::LogEnd::ending; };
-    bool had = qilin::host::lock_user_folder(3000);
-    if (!had && last_run_ends()) {
-        std::fputs("ridgeracer7: the last run is still writing its saves and settings: waiting for it\n", stderr);
-        had = qilin::host::lock_user_folder(30'000);
-    }
-    if (!had) {
-        const std::string text = last_run_ends() ? std::string("Ridge Racer 7 was closed a moment ago and is still writing its last files. Wait a little, then start it again.")
-                                                 : "Ridge Racer 7 is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
-                                                       ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "ridgeracer7: %s\n", text.c_str());
-        if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
-        return 3;
+    {
+        LastRunWindow window;
+        switch (rr7::take_over([] { return qilin::host::lock_user_folder(1000); }, [] { return rr7::log_end(qilin::host::user_folder() / "ridgeracer7.log"); },
+                               [&] { return window.show(); })) {
+        case rr7::Restart::had: break;
+        case rr7::Restart::leave: std::fputs("ridgeracer7: another start was first, or the wait was given up\n", stderr); return 0;
+        case rr7::Restart::running: return stay_out("Ridge Racer 7 is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
+                                                    ". Close it first: two copies would overwrite each other's saves and settings.");
+        case rr7::Restart::still_ending: return stay_out("Ridge Racer 7 was closed a moment ago and is still writing its last files. Wait a little, then start it again.");
+        }
     }
 #endif
     info.hdd = qilin::host::user_folder() / "dev_hdd0";
@@ -1248,9 +1298,8 @@ int main(int argc, char** argv) {
     };
     // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
     const auto hide_window = [&] {
-        rr7::begin_end();
+        rr7::begin_end();  // (the sound goes with the window)
         qilin::rt::log("%.*s", static_cast<int>(rr7::kEnding.size()), rr7::kEnding.data());  // (the next start looks for it)
-        rr7::set_audio_volume(0, true);  // (the game's music went on with no window to it, for as long as the last files took)
         display.stop_wheel_force_test();
         display.use_wheel_forces(false);  // (no push goes on while the last things are written)
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
@@ -1466,25 +1515,25 @@ int main(int argc, char** argv) {
         if (host::device_lost() && !draw_again()) continue;
         {
             // (The watchdog's word, above: shown until the first picture comes.)
-            static bool told = false;
+            static const std::string no_picture_text =
+                "Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" + qilin::utf8_path(data_folder) +
+                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
+                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.";
+            static const std::string still_text =
+                "The game has stood still for half a minute. If it doesn't go on, close it and start it again: what was saved is safe.\n"
+                "To report it, send ridgeracer7.old.log, which is there after that start, from\n" + qilin::utf8_path(data_folder) + ".";
+            static bool told = false, told_still = false;
             if (no_picture && !told) {
                 told = true;
-                menu.notify("Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" +
-                                qilin::utf8_path(data_folder) +
-                                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
-                                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.",
-                            600000);
+                menu.notify(no_picture_text, 600000);
             } else if (told && flips > 0) {
                 told = false, no_picture = false;
-                menu.notify("", 0);
+                menu.unsay(no_picture_text);
             }
-            static bool told_still = false;
             if (const bool still = stands_still; still != told_still) {
                 told_still = still;
-                if (still)
-                    menu.notify("The game has stood still for half a minute. If it doesn't go on, close it and start it again: what was saved is safe.\n"
-                                "To report it, send ridgeracer7.old.log, which is there after that start, from\n" + qilin::utf8_path(data_folder) + ".", 600000);
-                else menu.notify("", 0);
+                if (still) menu.notify(still_text, 600000);
+                else menu.unsay(still_text);
             }
         }
         if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
@@ -1824,15 +1873,6 @@ constexpr const char* kNoAddressSpace =
     "membership sign an app with it, so with a free Apple ID the Mac app may have installed the game without it. If so, "
     "choose a paid team in the Mac app and Play on iPad again. If it was signed with it, this iPad can't run the game.";
 
-// Whether `folder`, or one in it, has a PS3_GAME: a game's, though something is missing from it.
-bool holds_game_folder(const fs::path& folder) {
-    std::error_code ec;
-    if (fs::is_directory(folder / "PS3_GAME", ec)) return true;
-    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (std::error_code none; fs::is_directory(it->path() / "PS3_GAME", none)) return true;
-    return false;
-}
-
 // The game's folder: there's no command line, so it's the one folder in the app's Documents that holds the game (the disc's
 // folder, holding PS3_GAME, as title.hpp's find_game takes it), where the Mac app's "Play on iPad" copies it and the Files
 // app shows it (On My iPad, Ridge Racer 7). The data folder (qilin) and a dev_flash there aren't candidates. None, or more
@@ -1840,17 +1880,7 @@ bool holds_game_folder(const fs::path& folder) {
 fs::path game_in_documents() {
     const fs::path folder = ios::documents();
     for (;;) {
-        std::vector<fs::path> found;
-        std::string not_whole;  // what is wrong with a game's folder that is there
-        std::error_code ec;
-        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = qilin::utf8_path(it->path().filename());
-            // (Not "._" files and the like: the Mac's resource forks, made by some copies.)
-            if (name.empty() || name[0] == '.' || name == "qilin" || name == "dev_flash" || !it->is_directory(ec)) continue;
-            if (const auto game = qilin::find_game(it->path())) found.push_back(it->path());
-            else if (holds_game_folder(it->path())) not_whole = game.error();
-        }
-        std::sort(found.begin(), found.end());
+        const auto [found, not_whole] = rr7::games_in(folder);
         if (found.size() == 1) return found[0];
         std::string text;
         if (found.empty() && !not_whole.empty()) {

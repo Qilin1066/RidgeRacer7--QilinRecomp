@@ -31,8 +31,8 @@ public:
     GuestThread() noexcept = default;
     explicit GuestThread(std::function<void()> fn);
     // The same, where the game can do without: one that isn't joinable if the system refuses the thread `tries` times, a
-    // tenth of a second apart.
-    static GuestThread if_given(std::function<void()> fn, int tries);
+    // tenth of a second apart (`why`: errno's number for it).
+    static GuestThread if_given(std::function<void()> fn, int tries, int* why = nullptr);
     GuestThread(GuestThread&& other) noexcept;
     GuestThread& operator=(GuestThread&& other) noexcept;
     GuestThread(const GuestThread&) = delete;

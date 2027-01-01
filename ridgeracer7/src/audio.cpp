@@ -636,6 +636,8 @@ void set_audio_volume(unsigned percent, bool muted) {
     g_volume.store(std::min(percent, 100u) | (muted ? 0x100u : 0u), std::memory_order_relaxed);
 }
 
+bool audio_muted() { return (g_volume.load(std::memory_order_relaxed) & 0x100u) != 0; }
+
 void set_audio_shape(bool mono, bool night, int balance) {
     g_shape.store(static_cast<uint32_t>(std::clamp(balance, -100, 100) + 100) | (night ? 0x100u : 0u) | (mono ? 0x200u : 0u), std::memory_order_relaxed);
 }

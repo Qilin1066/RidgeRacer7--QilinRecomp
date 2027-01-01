@@ -43,6 +43,7 @@
 {"Gear -", {"Gang -", "Vitesse -", "Marcha -", "Marcia -"}},
 {"Gear +", {"Gang +", "Vitesse +", "Marcha +", "Marcia +"}},
 {"It plays the DualShock 3.", {"Er spielt als DualShock 3.", "Elle joue la DualShock 3.", "Hace de DualShock 3.", "Fa da DualShock 3."}},
+{"Player two's controller was disconnected. Connect it again to go on.", {"Der Controller von Spieler zwei wurde getrennt. Zum Weiterspielen wieder anschließen.", "La manette du joueur deux a été déconnectée. Reconnectez-la pour continuer.", "El mando del jugador dos se ha desconectado. Vuelve a conectarlo para seguir.", "Il controller del giocatore due è stato scollegato. Ricollegalo per continuare."}},
 {"(player one)", {"(Spieler eins)", "(joueur un)", "(jugador uno)", "(giocatore uno)"}},
 {"(player two)", {"(Spieler zwei)", "(joueur deux)", "(jugador dos)", "(giocatore due)"}},
 {"Player two: the next controller.", {"Spieler zwei: der nächste Controller.", "Joueur deux : la manette suivante.", "Jugador dos: el mando siguiente.", "Giocatore due: il controller successivo."}},

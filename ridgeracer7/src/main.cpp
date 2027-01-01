@@ -1570,6 +1570,11 @@ int main(int argc, char** argv) {
                 let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
                 qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
             }
+            // (The game says nothing of it in a race: player two's car only rolls to a stop.)
+            static bool had_second = false;
+            if (had_second && !second_there && rr7::two_players_now().value_or(false))
+                menu.notify("Player two's controller was disconnected. Connect it again to go on.", 8000);
+            had_second = second_there;
             const rr7::PlayersPads asked_for = rr7::players_pads(pressed, pressed_second, split);
             pressed = asked_for.first, pressed_second = asked_for.second;
             // A steering wheel that can be given forces is the game's own to read and to push; while the menu is open, or

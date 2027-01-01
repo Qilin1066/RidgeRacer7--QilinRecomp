@@ -83,6 +83,13 @@ public:
     // looked at again, which asks. It waited for good.)
     bool ready(const PackName& name) const { return ready_.contains(name) || (!missed_.empty() && missed_.contains(name)); }
     const PackImage* replacement(const PackName& name, bool mipmapped);
+    // One that can't be drawn here after all: as if the folder didn't have it, until it is read again.
+    void refuse(const PackName& name) { index_.erase(name); }
+    // The bytes of a replacement that has been read (0: not yet).
+    size_t ready_bytes(const PackName& name) const {
+        const auto it = ready_.find(name);
+        return it == ready_.end() ? 0 : it->second->image->pixels.size() * sizeof(uint32_t);
+    }
     // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
     bool want_dump(const PackName& name) const { return !dump_.empty() && !dumped_.contains(name); }
     void dump(const PackName& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
@@ -106,6 +113,8 @@ public:
     // again if drawn again: their textures' images on the GPU keep them meanwhile). A large pack was all held all session.
     void set_budget(size_t bytes) { budget_ = bytes; }
     size_t held_bytes() const { return held_bytes_; }
+    // The system runs out of memory: half of those held let go of, and no more than that held from now on.
+    void give_back();
     unsigned workers() const { return static_cast<unsigned>(threads_.size()); }
 
 private:
@@ -166,6 +175,7 @@ private:
     std::mutex m_;
     std::condition_variable work_;
     std::deque<Job> queue_;
+    Job next_job();                 // under m_, the queue not empty
     unsigned idle_ = 0;             // workers waiting for work, under m_
     uint64_t dump_generation_ = 0;  // shared with the workers under m_
     std::vector<PackName> failed_dumps_;

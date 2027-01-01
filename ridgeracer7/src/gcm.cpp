@@ -530,6 +530,11 @@ uint32_t flip_mode() {
 }
 
 uint64_t next_vertical_blank() { return blank_after(since_vblank_origin()); }
+std::chrono::steady_clock::time_point next_look_at_controllers() {
+    constexpr auto kBefore = std::chrono::microseconds(700);  // (a pass of the window's loop, and how late it may wake)
+    const auto now = std::chrono::steady_clock::now();
+    return look_before_blank(now, next_vertical_blank(), kBefore, vblank_time);
+}
 
 // From the blank after the next on (those before it may be slept for already).
 bool set_vblank_scale(int times) {

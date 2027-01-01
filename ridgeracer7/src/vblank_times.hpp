@@ -20,6 +20,13 @@ constexpr uint64_t blank_after_ns(int64_t elapsed, int64_t cycle = kVblankCycleN
     const int64_t remainder = elapsed % cycle;
     return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / cycle + 1);
 }
+// The next look at the controllers after `now`: `before` a blank, the one to come (`next`, whose times `at` gives) or, where
+// that look is past, the one after it.
+template <class Time, class Duration, class At>
+constexpr Time look_before_blank(Time now, uint64_t next, Duration before, At at) {
+    const Time look = at(next) - before;
+    return look > now ? look : at(next + 1) - before;
+}
 static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
 static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
 static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);

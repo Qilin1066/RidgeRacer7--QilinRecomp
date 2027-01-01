@@ -325,6 +325,9 @@ struct Display::Impl {
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
     // this swapchain.
     uint64_t present_id = 0, waitable_id = 0;
+    detail::PresentWait present_waited;  // (ready_for_picture's waits for that and show's)
+    std::chrono::steady_clock::time_point gpu_waited_since{};
+    bool waits_for_present() const { return gpu.present_wait && vsync_built && picture.low_latency && waitable_id && !acquire_stuck; }
     PresentStats present_stats;
     uint32_t buttons = 0;
     struct Pad {
@@ -1397,7 +1400,7 @@ void Display::Impl::release_graphics() {
     d.set_layout = VK_NULL_HANDLE, d.layout = VK_NULL_HANDLE, d.dpool = VK_NULL_HANDLE, d.set = d.set2 = VK_NULL_HANDLE;
     d.pipeline_format = VK_FORMAT_UNDEFINED;
     d.readback_current = false, d.need_rebuild = false, d.acquire_stuck = false, d.surface_stale = false;
-    d.present_id = d.waitable_id = 0;
+    d.present_id = d.waitable_id = 0, d.present_waited = {};
     d.surfaces_lost = d.suboptimal_rebuilds = 0;
     // (No picture of before is left to show again.)
     d.repeat_bindings.reset();
@@ -2079,9 +2082,9 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         }
         const auto waited_from = std::chrono::steady_clock::now();
         bool present_timed_out = false;
-        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
+        if (d.waits_for_present()) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
-            const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
+            const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, static_cast<uint64_t>(d.present_waited.left(d.waitable_id, waited_from).count()));
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.out_of_date();
                 return false;
@@ -2662,6 +2665,24 @@ void Display::set_live_resize(std::function<void()> step) {
 }
 void Display::set_overlay(std::function<void(VkCommandBuffer)> overlay) { impl_->overlay = std::move(overlay); }
 void Display::set_overlay_use(Overlay use, bool uses_queue) { impl_->overlay_use = use, impl_->overlay_queue = uses_queue; }
+bool Display::ready_for_picture(std::chrono::steady_clock::time_point until) {
+    Impl& d = *impl_;
+    if (!d.window || d.background || d.in_live_step || d.need_rebuild || !d.swapchain) return true;
+    const auto left = [&](std::chrono::nanoseconds most) {
+        return static_cast<uint64_t>(std::clamp<std::chrono::nanoseconds>(until - std::chrono::steady_clock::now(), std::chrono::nanoseconds(0), most).count());
+    };
+    // (Longer than this at it, the wait that says so and gives up in the end: wait_fence.)
+    constexpr auto kLong = std::chrono::milliseconds(500);
+    const auto now = std::chrono::steady_clock::now();
+    if (vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, left(kLong)) == VK_TIMEOUT) {
+        if (d.gpu_waited_since == std::chrono::steady_clock::time_point{}) d.gpu_waited_since = now;
+        return std::chrono::steady_clock::now() - d.gpu_waited_since > kLong;
+    }
+    d.gpu_waited_since = {};
+    if (!d.waits_for_present()) return true;
+    const std::chrono::nanoseconds most = d.present_waited.left(d.waitable_id, now);
+    return most <= std::chrono::nanoseconds(0) || vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, left(most)) != VK_TIMEOUT;
+}
 void Display::set_idle_wait(std::function<void(std::chrono::nanoseconds)> wait) { impl_->idle_wait = std::move(wait); }
 
 }  // namespace qilin::host

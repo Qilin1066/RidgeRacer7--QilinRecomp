@@ -321,6 +321,11 @@ public:
     // After a pass that had nothing to present, the next poll waits a moment (4 ms at the most) for something to do:
     // through this, which may return sooner (a new picture has come), or asleep.
     void set_idle_wait(std::function<void(std::chrono::nanoseconds)> wait);
+    // Waits, until `until` at the longest, for what presenting a new picture waits for: the GPU to finish the window's last
+    // one, and with vsync and low_latency for that to have reached the screen. False: not yet, and the program can look at
+    // the controllers meanwhile, which they held up. (True also where presenting has an answer of its own: no swapchain, a
+    // window put away, a GPU or a screen that takes too long.)
+    bool ready_for_picture(std::chrono::steady_clock::time_point until);
 
 private:
     struct Impl;

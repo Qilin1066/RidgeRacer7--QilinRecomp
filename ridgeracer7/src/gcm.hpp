@@ -51,6 +51,9 @@ uint32_t flip_mode();
 // game's handler only once the RSX has gone on from it to its next wait, or a millisecond has passed, as a console's
 // RSX goes on from a flip before the PPU hears of the blank).
 uint64_t next_vertical_blank();
+// When the window's thread is to look at the controllers next: just before the next blank, as the game reads them a tenth of
+// a millisecond after it.
+std::chrono::steady_clock::time_point next_look_at_controllers();
 void wait_for_vertical_blank(uint64_t n);
 // How late the vertical blank's thread finished calling the game's handler, after each blank, since last taken (a
 // development aid: RR7_FRAME_TIMES, rsx.cpp).

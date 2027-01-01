@@ -1320,12 +1320,20 @@ int main(int argc, char** argv) {
     };
     // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
     // (which holds that loop on Windows).
+    const auto new_to_show = [&] {
+        const std::lock_guard lock(frame_mutex);
+        const auto due = due_frames.next_due();
+        return pictures != shown || (due && *due <= FrameClock::now());
+    };
     const auto show_picture_now = [&] {
         while (!shown_sizes.empty() && flips.load() >= shown_sizes.begin()->first) {
             const auto [w, h] = shown_sizes.begin()->second;
             display.resize_headless(w, h), o.width = static_cast<int>(w), o.height = static_cast<int>(h);
             shown_sizes.erase(shown_sizes.begin());
         }
+        // (What a new picture waits for doesn't hold up the controllers: they are looked at in time for the game, and the newest
+        // picture there is then is the one shown.)
+        if (new_to_show() && !display.ready_for_picture(rr7::next_look_at_controllers())) return;
         if (rr7::pause_requested()) display.pause_frame_times();  // the pause (the menu's, another window's) isn't a frame time
         {
             const std::lock_guard lock(frame_mutex);
@@ -1465,6 +1473,8 @@ int main(int argc, char** argv) {
                 due = due_frames.next_due();
             }
             if (due) most = std::clamp<std::chrono::nanoseconds>(*due - FrameClock::now(), std::chrono::nanoseconds(0), most);
+            // (And for a look at the controllers just before the game's own: it was given what they were up to 4 ms before.)
+            most = std::min<std::chrono::nanoseconds>(most, rr7::next_look_at_controllers() - FrameClock::now());
             rr7::wait_for_flip(most);
         });
     if (!quiet)

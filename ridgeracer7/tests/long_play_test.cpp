@@ -41,6 +41,19 @@ int main() {
         check(even, "a month of vertical blanks: all as far apart as the first");
     }
     {
+        // The window's thread waits up to 30 ms at a time for the graphics card, as on one at its limit. Its waits end for a look at the
+        // controllers (look_before_blank), so the game, which reads them 0.1 ms after each blank, never has one older than a millisecond.
+        const auto at = [](uint64_t n) { return vblank_offset_ns(static_cast<int64_t>(n)); };
+        int64_t now = 3 * kMs, card = 0, looked = 0, oldest = 0;
+        for (uint64_t read = blank_after_ns(now); read < 2000;) {
+            if (card <= now) card = now + 30 * kMs;  // (another picture given to it)
+            const int64_t woke = std::min(card, look_before_blank(now, blank_after_ns(now), 7 * kMs / 10, at));
+            for (; at(read) + kMs / 10 < woke; ++read) oldest = std::max(oldest, at(read) + kMs / 10 - looked);
+            now = looked = woke;
+        }
+        check(oldest == 8 * kMs / 10, "the controllers as the game reads them are from just before the blank, however long the card takes");
+    }
+    {
         // Three days on, with the PC asleep for eight hours of each: the game's clock runs evenly past 32 bits of anything.
         GuestClock clock;
         int64_t host = 5 * kMs, before = clock.read_at(host);

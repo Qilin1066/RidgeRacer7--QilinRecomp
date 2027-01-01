@@ -1086,6 +1086,7 @@ struct Renderer {
     std::array<Batch, kBatchesInFlight> batches;
     // The batch being recorded (renderer.hpp), and the current batch's own (copied from batches[] by begin_batch).
     bool recording = false;
+    uint64_t flip_batch = UINT64_MAX;  // the last one submitted by the end of the last flip (flip_now)
     VkCommandBuffer uploads = VK_NULL_HANDLE;
     // What the batch uploads ahead of its draws, recorded together at its flush (record_uploads): one barrier for all the
     // images before the copies and one after, where each upload had two of its own; and the kept runs' copies, a command a
@@ -7336,6 +7337,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
             g_record_now ^= 1, g_records[g_record_now].reset();
             ++r.flips;
             if (r.split_screen) --r.split_screen;
+            r.flip_batch = r.flushes - 1;
             try {
                 let_go_of_screen_copies(r);
                 take_size(r);
@@ -7346,6 +7348,10 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
             }
         }
     } next{r};
+    // The card works on one flip while the next is recorded, and no more: what the flip before this one drew is finished now.
+    // On a card at its limit as many batches waited as may be in flight, each a whole frame, and a press on the controller was seen
+    // three frames later. (Once a flip: a wait at each of its pictures, for the one before, held up this thread within the flip.)
+    finish_batch_numbered(r, r.flip_batch);
     g_records[g_record_now].shown = address;
     // (FSR 3's scene not ended by a draw after it: ended now.)
     if (r.fsr3.active && r.fsr3.drawn && !r.fsr3.ended) {

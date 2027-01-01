@@ -119,6 +119,22 @@ private:
     bool there_ = false;
 };
 
+// How much longer a picture's reaching the screen is waited for, over all the waits for that one: a display that stops
+// refreshing (asleep, covered) costs 50 ms, however often the wait is left to look at the controllers.
+class PresentWait {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::nanoseconds kMost = std::chrono::milliseconds(50);
+    std::chrono::nanoseconds left(uint64_t id, Clock::time_point now) {
+        if (std::exchange(id_, id) != id) since_ = now;
+        return std::max<std::chrono::nanoseconds>(kMost - (now - since_), std::chrono::nanoseconds(0));
+    }
+
+private:
+    uint64_t id_ = 0;
+    Clock::time_point since_{};
+};
+
 inline bool swapchain_needs_refresh(VkResult acquired, VkResult presented, unsigned& suboptimal_rebuilds) {
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) return true;
     if (presented != VK_SUBOPTIMAL_KHR && (presented != VK_SUCCESS || acquired != VK_SUBOPTIMAL_KHR)) return false;

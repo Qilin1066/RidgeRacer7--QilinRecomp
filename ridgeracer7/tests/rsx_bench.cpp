@@ -3283,6 +3283,24 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
             static_cast<void>(pictures(240, 24));
             vkQueueSubmit = submit, vkWaitForFences = wait;
             if (submitted.size() < 24 * 4 || soon) return std::fprintf(stderr, "%u of %zu submissions of flips with pictures between were waited for at once\n", soon, submitted.size()), false;
+            // (But the card is never more than a flip behind, whatever a batch is: each flip waits for what the one before it drew.
+            // Without pictures between that is the last submission but two: that flip's copy and this one's batch came after it.)
+            static std::vector<size_t> behind;
+            behind.clear(), submitted.clear();
+            static_cast<void>(pictures(60, 4));
+            vkQueueSubmit = [](VkQueue to, uint32_t n, const VkSubmitInfo* submits, VkFence fence) { return submitted.push_back(fence), submit_as(to, n, submits, fence); };
+            vkWaitForFences = [](VkDevice device, uint32_t n, const VkFence* fences, VkBool32 all, uint64_t timeout) {
+                for (size_t i = submitted.size(); i; --i)
+                    if (submitted[i - 1] == fences[0]) {
+                        behind.push_back(submitted.size() - i);
+                        break;
+                    }
+                return wait_as(device, n, fences, all, timeout);
+            };
+            static_cast<void>(pictures(60, 24));
+            vkQueueSubmit = submit, vkWaitForFences = wait;
+            if (const auto held = std::count(behind.begin(), behind.end(), size_t{2}); held < 20)
+                return std::fprintf(stderr, "%d of 24 flips waited for what the flip before them drew\n", static_cast<int>(held)), false;
         }
         const size_t high = had();
         static_cast<void>(pictures(120, 400));

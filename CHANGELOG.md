@@ -42,6 +42,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A texture pack's pictures come in over a few frames instead of all in one, and the newest asked for come first.
 - After a slow moment, a display at a rate such as 75, 100 or 165 Hz no longer shows a picture in between out of its turn.
 - At 4x with pictures in between on a 144 Hz display, a race no longer falls to 30 frames a second for a moment, as it did on an NVIDIA GeForce GTX 1080 Ti: no picture waits any more for the graphics card to finish the one before.
+- The controller answers a little sooner: it is looked at just before the game reads it, which saves 1 to 2 ms, and some 6 ms where the graphics card can't keep up (FSR 3 at 4x on an NVIDIA GeForce GTX 1080 Ti).
 - Turning off the pictures in between gives their graphics memory back after a few seconds.
 - After the graphics driver has stopped twice, the game also leaves out the pictures in between, to keep going, and the menu names everything it leaves out.
 - B (Circle) goes back everywhere in the settings menu: out of a question or list first, then to the game. Start, Escape and Android's Back do the same.

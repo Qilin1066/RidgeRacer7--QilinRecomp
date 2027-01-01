@@ -140,6 +140,10 @@ int main() {
         check(wait(101, true, OverlayUse::none, false) == milliseconds(0), "the menu closed: presented without it");
         r.lost();
         check(wait(101, true, OverlayUse::always, false) == milliseconds(0), "the window uncovered: presented");
+        detail::PresentWait shown;
+        check(shown.left(1, at(0)) == milliseconds(50) && shown.left(1, at(16)) == milliseconds(34) && shown.left(1, at(70)) == milliseconds(0),
+              "a picture on its way to the screen is waited for 50 ms in all, in however many waits");
+        check(shown.left(2, at(71)) == milliseconds(50) && shown.left(2, at(80)) == milliseconds(41), "and the next one as long");
     }
     {
         // FSR 3's images in a few blocks: in order, aligned, apart, by memory type, none past a block's size but one larger.

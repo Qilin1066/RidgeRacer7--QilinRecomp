@@ -115,7 +115,10 @@ std::expected<std::string, std::string> build_input_identity(const std::filesyst
                                                              const std::atomic<bool>* cancel = nullptr,
                                                              FileDigests* digests = nullptr,
                                                              std::atomic<std::uint64_t>* read = nullptr,
-                                                             std::string_view parent_set = {}, std::span<const std::string> program = {});
+                                                             std::string_view parent_set = {});
+std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input, const std::atomic<bool>* cancel,
+                                                             FileDigests* digests, std::atomic<std::uint64_t>* read,
+                                                             std::string_view parent_set, std::span<const std::string> program);
 // Why the download's own file `path` couldn't be read (`why`: sha256_file's or read_file's words), for the
 // player: the download is incomplete only if the file is gone; one that is there is in another program's hands,
 // or this account may not read it.
@@ -174,11 +177,12 @@ private:
     std::ofstream file_;
 };
 
-// The files a C++ text may include, each by its last part ("cpu.hpp"), lower case: those named by any #include in
-// it, whatever #if it is under (and in its comments, which costs nothing but a compile). Nothing where it can't be
-// told from the text: an include by a macro, __has_include, #embed, a trigraph. What the compiler does read is
-// always among them (or in the toolchain).
-std::optional<std::set<std::string>> included_names(std::string_view text);
+// The files a C++ text may include, as it names them ("qilin/rt/cpu.hpp", '/' for '\'): those of any #include,
+// #include_next and __has_include in it, whatever #if it is under (and in its comments, which costs nothing but a
+// compile). Nothing where it can't be told from the text: an include by a macro, #pragma include_alias, #embed, a
+// module, a trigraph. What the compiler does read is always among them, or named by one of them.
+// `library`: a header of the toolchain's, which speaks of includes in its comments and error messages too.
+std::optional<std::set<std::string>> included_names(std::string_view text, bool library = false);
 
 // Compiling the lifted C++ (every .cpp under `gen`, in subfolders too, each
 // object at the same relative path under `obj`) with a pool of workers and

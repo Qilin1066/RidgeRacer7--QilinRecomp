@@ -133,13 +133,17 @@ SSD, on a PC that other builds used too; one run each unless a range is given.
 
 - **The input's identity** was the contents of every file in the game's folder, at the first build and at every update.
   The steps read four of them (`input_program` in the kit's `game.txt`); the game reads the others itself as it plays.
-- **An update** that leaves the lifted text and the headers it includes as they were takes 13 to 15 s (21 to 24 s
-  held to four processors), most of it the lift. An object's key (`compile_lifted` in `tools/player-kit/launcher/build.cpp`) holds the contents of the source,
-  of every header it can include by whatever way, and of every file of the toolchain, with the flags, the arguments, the
-  environment the compiler reads and what the compiler says of itself. The toolchain went in by its files' dates and by
-  the folder it lay in, so the same one unpacked by another program or elsewhere compiled everything again; and every
-  header counted for every file, so v0.17.5, which changed the SPU's only, had all the PPU code compiled again. Where a
-  source doesn't plainly say what it includes, every header still counts (`included_names`).
+- **An update** that leaves the lifted text and the headers it includes as they were takes 11 to 15 s (14 to 24 s held
+  to four processors), most of it the lift. An object's key (`compile_lifted` in `tools/player-kit/launcher/build.cpp`)
+  holds the contents of the source, of every file it can read (headers, through the toolchain's own too, and those in
+  other `-I` folders or reached by `../`), and of every file of the toolchain, with the flags, the arguments, the
+  environment set for the compiler and what the compiler says of itself. A developer's `CPATH` and its kin are kept from
+  it. The toolchain went in by its files' dates and by the folder it lay in, so the same one unpacked by another program
+  or elsewhere compiled everything again; and every header counted for every file, so v0.17.5, which changed the SPU's
+  only, had all the PPU code compiled again. Where a text doesn't plainly say what it includes, everything in `gen` and
+  the kit's headers counts (`included_names`): so it is for the SPU files, whose `spu.hpp` includes a test's header by a
+  macro. Objects of launcher 48 and earlier are taken over until the first build is whole, and only with the toolchain
+  that build began with: their keys knew it by sizes and dates.
 - **Memory**: the largest compiler takes 194 MB (`shaders.cpp`), the largest of the lifted files measured 150 MB, so a
   computer with 8 GB has room for one a processor.
 - **Not taken**: no flag made compiling faster by more than the spread without slower code (no SLP vectoriser: about 9% of

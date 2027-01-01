@@ -1138,6 +1138,8 @@ int main(int argc, char** argv) {
             CHECK(error(bad).find("(an archive directly in lib/, lib/<name>.a)") != std::string::npos);
         // One game's extras, each off without its key.
         CHECK(error("input_program=EBOOT.elf\n").starts_with("kit/game.txt has input_program"));
+        for (const char* name : {"../EBOOT.elf", "sub/EBOOT.elf", "C:\\EBOOT.elf"})
+            CHECK(error("input_program=PARAM.SFO; " + std::string(name) + "\n").starts_with("kit/game.txt has " + std::string(name) + " in input_program"));
         CHECK(error("input_parent=apb\n").starts_with("kit/game.txt says input_parent = apb"));  // (this kit's input is a file)
         CHECK(error("texture_packs=../outside\n").starts_with("kit/game.txt says texture_packs = ../outside"));
         CHECK(error("companion=arcade/play.ps1\n").find("both or neither") != std::string::npos);
@@ -1324,6 +1326,24 @@ int main(int argc, char** argv) {
             else setenv(names[i], old[i].c_str(), 1);
     }
 #endif
+    {
+        // A developer's header folders reach no compiler of the kit's, whatever their letters' case on Windows.
+        const std::string before = environment("CPATH"), other = environment("QILIN_TEST_KEPT");
+        set_env("CPATH", nullptr);
+#if defined(_WIN32)
+        set_env("CPath", "D:/somewhere/include");
+        const Command shell = tool(fs::path(environment("ComSpec")), {"/c", "set"}, top, top / "said.txt");
+#else
+        set_env("CPATH", "/somewhere/include");
+        const Command shell = tool("/usr/bin/env", {}, top, top / "said.txt");
+#endif
+        set_env("QILIN_TEST_KEPT", "kept");
+        CHECK(run(shell) == 0ul && read_file(top / "said.txt").value_or("").contains("/somewhere/include"));
+        CHECK(run(for_build(shell)) == 0ul && !read_file(top / "said.txt").value_or("/somewhere/include").contains("/somewhere/include"));
+        CHECK(read_file(top / "said.txt").value_or("").contains("QILIN_TEST_KEPT=kept"));
+        set_env("CPATH", before.empty() ? nullptr : before.c_str());
+        set_env("QILIN_TEST_KEPT", other.empty() ? nullptr : other.c_str());
+    }
     {
         const auto words = expand_command(kit, kit.steps[0], disc);
         CHECK(words && *words == std::vector<std::string>({show(kit.qilin()), "lift", show(disc), "--out", show(kit.work / "gen"), "--files", "64"}));
@@ -1953,6 +1973,10 @@ int main(int argc, char** argv) {
         fs::create_directories(parent);
         put(clone / "identity.txt", "right");
         put(parent / "shared.rom", "shared ROM");
+        // (A project with its own file in place of build.cpp defines this form.)
+        std::expected<std::string, std::string> (*const five)(const fs::path&, const std::atomic<bool>*, FileDigests*, std::atomic<std::uint64_t>*, std::string_view) =
+            &build_input_identity;
+        CHECK(five(clone, nullptr, nullptr, nullptr, {}) == build_input_identity(clone));
         const auto of = [](const fs::path& folder) { return build_input_identity(folder, nullptr, nullptr, nullptr, "apb"); };
         const auto original = of(clone), original_parent = of(parent), alone = build_input_identity(clone);
         CHECK(original && alone && *original != *alone);
@@ -2617,7 +2641,13 @@ int main(int argc, char** argv) {
                 CHECK(run(version) == 0ul);
                 part(read_file(version.out).value_or("")), part("include/stub.hpp"), part(header_digest);
                 const auto time = fs::last_write_time(job.compiler).time_since_epoch().count();
-                part("toolchain"), part(sha256_hex("compiler|" + std::to_string(fs::file_size(job.compiler)) + "|" + std::to_string(static_cast<long long>(time)) + "\n"));
+                std::string listing = "compiler|" + std::to_string(fs::file_size(job.compiler)) + "|" + std::to_string(static_cast<long long>(time)) + "\n";
+                if (!job.toolchain.empty()) {  // (one of a single file)
+                    const fs::path only = job.toolchain / "include" / "vector";
+                    listing += "include/vector|" + std::to_string(fs::file_size(only)) + "|" +
+                               std::to_string(static_cast<long long>(fs::last_write_time(only).time_since_epoch().count())) + "\n";
+                }
+                part("toolchain"), part(sha256_hex(listing));
                 const std::string source = job.gen + "/b.cpp";
                 return sha256_hex(sha256_hex(key) + std::to_string(source.size()) + ":" + source + file_hash(source_dir / "b.cpp"));
             };
@@ -2632,12 +2662,56 @@ int main(int argc, char** argv) {
             keep_as(key_of(file_hash(job.include / "stub.hpp")));
             compile(1, __LINE__);
             CHECK(read_file(job.cwd / job.obj / "b.o") == std::string("an earlier launcher's object"));
-            CHECK(std::distance(fs::directory_iterator(job.cache), fs::directory_iterator()) == 2);
+            CHECK(std::ranges::count_if(fs::directory_iterator(job.cache), fs::directory_iterator(), [](const auto& entry) { return entry.path().extension() == ".o"; }) == 2);
             compile(1, __LINE__);
             keep_as(key_of(std::string(64, '0')));  // (made with another header)
             compile(0, __LINE__);
+            // Once, while this launcher's first build lasts, and with the toolchain that one began with: they knew it by sizes and dates.
+            const std::string header_digest = file_hash(job.include / "stub.hpp");
+            const fs::path tools = top / "earlier-toolchain", patched = tools / "include" / "vector";
+            fs::create_directories(tools / "include");
+            put(patched, "// one\n");
+            job.toolchain = tools;
+            const auto patch = [&](const std::string& text) {
+                const auto time = fs::last_write_time(patched);
+                put(patched, text);
+                fs::last_write_time(patched, time);
+            };
+            keep_as(key_of(header_digest));
+            compile(1, __LINE__);
+            patch("// two\n");
+            compile(0, __LINE__);
+            CHECK(read_file(job.cwd / job.obj / "b.o") != std::string("an earlier launcher's object"));
+            keep_as(key_of(header_digest));
+            {
+                // (Stopped before it was whole: this build began, and another toolchain is there now.)
+                put(source_dir / "broken.cpp", "broken\n");
+                set_env("QILIN_STUB_COMPILE_ERROR", "1");
+                BuildProgress counters;
+                CHECK(!compile_lifted(job, log, counters, cancel) && counters.cached == 1);
+                set_env("QILIN_STUB_COMPILE_ERROR", nullptr);
+                fs::remove(source_dir / "broken.cpp");
+                compile(1, __LINE__);
+                fs::remove(job.cache / "earlier.txt");
+                put(source_dir / "broken.cpp", "broken\n");
+                set_env("QILIN_STUB_COMPILE_ERROR", "1");
+                BuildProgress again;
+                CHECK(!compile_lifted(job, log, again, cancel));
+                set_env("QILIN_STUB_COMPILE_ERROR", nullptr);
+                fs::remove(source_dir / "broken.cpp");
+                patch("// 333\n");
+                compile(0, __LINE__);
+            }
+            job.toolchain.clear();
             job.cache = usual;
         }
+        // (The kit's own toolchain from here on: what Apple's reads isn't known, and every header counts.)
+        const fs::path own_tools = top / "own-toolchain";
+        fs::create_directories(own_tools / "include");
+        put(own_tools / "include" / "vector", "// Nothing of \"rt/one.hpp\"; the #include check, #include_next Somebody's limits.h\n"
+                                              "#if defined(__has_include) && __has_include(<later.hpp>)\n#include <later.hpp>\n#endif\n#include_next <Shared.hpp>\n");
+        job.toolchain = own_tools;
+        compile(0, __LINE__);
         // A file beside the source that it doesn't include is none of its own; one it does, by whatever way, is.
         const auto generated_include = source_dir / "table.inc";
         put(generated_include, "// first table");
@@ -2698,14 +2772,71 @@ int main(int argc, char** argv) {
             compile(0, __LINE__);
             changes(include / "rt" / "other.hpp", 0, __LINE__);
             job.cxxflags = flags;
+            // A header of the toolchain's that includes, or asks for, a name the kit has or gets: the kit's comes first.
+            put(source_dir / "b.cpp", "#include <vector>\n");
+            compile(0, __LINE__);
+            compile(1, __LINE__);
+            changes(include / "rt" / "other.hpp", 1, __LINE__);
+            put(include / "shared.hpp", "int shared;\n");
+            compile(0, __LINE__);
+            changes(include / "shared.hpp", 0, __LINE__);
+            put(source_dir / "later.hpp", "int later;\n");
+            compile(0, __LINE__);
+            changes(source_dir / "later.hpp", 0, __LINE__);
+            fs::remove(source_dir / "later.hpp");
+            fs::remove(include / "shared.hpp");
+            // A name that means another file, and a .cpp reached by a macro: nothing is left out.
+            put(source_dir / "b.cpp", "#pragma include_alias(\"alias.hpp\", \"rt/other.hpp\")\n#include \"alias.hpp\"\n");
+            compile(0, __LINE__);
+            changes(include / "rt" / "other.hpp", 0, __LINE__);
+            put(source_dir / "b.cpp", "#define ANY \"rt/part.cpp\"\n#include ANY\n");
+            put(include / "rt" / "part.cpp", "int part;\n");
+            compile(0, __LINE__);
+            changes(include / "rt" / "part.cpp", 0, __LINE__);
+            fs::remove(include / "rt" / "part.cpp");
+            // Headers beyond gen and the kit's folder: beside gen, by a macro, and in another folder of the flags', with what they include.
+            const fs::path outside = job.cwd / "cache-test-outside";
+            fs::create_directories(outside / "sub");
+            put(job.cwd / "cache-test-out.hpp", "#include \"cache-test-outside/deeper.hpp\"\n");
+            put(outside / "deeper.hpp", "int deeper;\n");
+            put(source_dir / "b.cpp", "#include \"../cache-test-out.hpp\"\n");
+            compile(0, __LINE__);
+            changes(job.cwd / "cache-test-out.hpp", 0, __LINE__);
+            changes(outside / "deeper.hpp", 0, __LINE__);
+            put(source_dir / "b.cpp", "#define TEXT(x) #x\n#define OUT TEXT(../cache-test-out.hpp)\n#include OUT\n");
+            compile(0, __LINE__);
+            changes(job.cwd / "cache-test-out.hpp", 0, __LINE__);
+            changes(outside / "deeper.hpp", 0, __LINE__);
+            put(source_dir / "b.cpp", "#include \"sub/sound.hpp\"\n");
+            put(outside / "sub" / "sound.hpp", "int sound;\n");
+            compile(0, __LINE__);
+            changes(outside / "sub" / "sound.hpp", 1, __LINE__);
+            for (const std::vector<std::string>& more : {std::vector<std::string>{"-Icache-test-outside"}, {"-isystem", "cache-test-outside"}, {"@cache-test-flags.txt"}}) {
+                put(job.cwd / "cache-test-flags.txt", "-O2 -I cache-test-outside\n");
+                job.cxxflags = more;
+                compile(0, __LINE__);
+                changes(outside / "sub" / "sound.hpp", 0, __LINE__);
+                changes(outside / "deeper.hpp", 1, __LINE__);
+            }
+            job.cxxflags = flags;
+            fs::remove_all(outside);
+            put(source_dir / "b.cpp", "int plain;\n");
             job.include = kept;
             fs::remove(source_dir / "two.hpp");
         }
         using Names = std::set<std::string>;
-        CHECK(included_names("#include <bit>\n#include \"qilin/rt/CPU.hpp\"\n") == (Names{"bit", "cpu.hpp"}));
+        CHECK(included_names("#include <bit>\n#include \"qilin/rt/CPU.hpp\"\n") == (Names{"bit", "qilin/rt/CPU.hpp"}));
         CHECK(included_names("# /* */ include \"a.h\"\n%:include <b.h>\n#inc\\\nlude \"c.h\"\n") == (Names{"a.h", "b.h", "c.h"}));
         CHECK(included_names("what it includes; kInclude = 1; include the rest\nimported = embedded;\n") == Names{});
-        for (const char* unknown : {"#include HEADER\n", "#include /* */ \"a.h\"\n", "#/**/include\n", "#if __has_include(<a.h>)\n", "#include_next <a.h>\n", "#include \"a\n",
+        CHECK(included_names("#include_next <a.h>\n#if __has_include(<b.h>) || __has_include_next(\"c\\d.h\")\n#pragma push_macro(\"max\")\n") == (Names{"a.h", "b.h", "c/d.h"}));
+        CHECK(included_names("#ifdef __has_include\n#endif\n#if defined(__has_include)\n#endif\n") == Names{});
+        // (The toolchain's headers write of includes; a source that does so has every header counted.)
+        for (const char* words : {"/* The system's limits.h may #include_next GCC's. */\n", "#error \"the __has_include check\"\n", "#endif // __has_include_next\n"})
+            CHECK(!included_names(words) && included_names(words, true) == Names{});
+        for (const char* unknown : {"#include HEADER\n", "/* one */ #include HEADER // two\n", "#include_alias\n", "asm(\".incbin \\\"a.bin\\\"\");\n"})
+            check(!included_names(unknown, true), std::string("told from the library's text: ") + unknown, __LINE__);
+        for (const char* unknown : {"#include HEADER\n", "#include /* */ \"a.h\"\n", "#/**/include\n", "#if __has_include(HEADER)\n", "#include_next HEADER\n", "#define ASK __has_include\n", "#pragma include_alias(\"a.h\", \"b.h\")\n",
+                                    "_Pragma(\"include_alias(<a.h>, <b.h>)\")\n", "#pragma clang  module import a\n", "#pragma GCC pch_preprocess \"a.gch\"\n", "#include \"a\n",
                                     "#embed \"data.bin\"\n", "#import \"a.h\"\n", "import <a.h>;\n", "asm(\".incbin \\\"a.bin\\\"\");\n", "?\?=include \"a.h\"\n",
                                     "#if __has_embed(\"a\")\n", "#include \"CPU~1.HPP\"\n", "#include \"cpu.hpp.\"\n", "#inc\\\rlude \"a.h\"\n", "#include \"folder/\"\n"})
             check(!included_names(unknown), std::string("told from the text: ") + unknown, __LINE__);

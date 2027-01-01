@@ -1,5 +1,6 @@
 // Running programs without console windows, on Windows (process.hpp).
 #include "process.hpp"
+#include "desktop_text.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 
@@ -75,7 +76,10 @@ std::wstring quote_argument(std::wstring_view arg) {
 }
 
 Command for_system(Command command) { return command; }
-Command for_build(Command command) { return command; }
+Command for_build(Command command) {
+    command.kit_program = true;
+    return command;
+}
 void leave_appimage(char**) {}
 
 std::string describe_command(const Command& command) {
@@ -164,7 +168,15 @@ struct EnvironmentNameLess {
 };
 
 std::expected<std::wstring, std::string> environment_block(const Command& command) {
-    if (command.environment.empty()) return std::wstring{};
+    // (A developer's header and library folders for compilers aren't the kit's: process.hpp.)
+    const auto for_compilers = [&](std::wstring_view name) {
+        if (!command.kit_program) return false;
+        std::string text = narrow(name);
+        for (char& c : text)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        return compiler_variable(text);
+    };
+    if (command.environment.empty() && !command.kit_program) return std::wstring{};
     const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> own(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
     if (!own) return std::unexpected("can't read the parent environment: " + system_message(GetLastError()));
     std::map<std::wstring, std::wstring, EnvironmentNameLess> entries;
@@ -172,7 +184,7 @@ std::expected<std::wstring, std::string> environment_block(const Command& comman
         const std::wstring_view entry(p);
         // Drive working-directory entries begin with '=' and are inherited too.
         const auto equal = entry.find(L'=', entry.front() == L'=' ? 1 : 0);
-        if (equal != std::wstring_view::npos) entries.emplace(entry.substr(0, equal), entry.substr(equal + 1));
+        if (equal != std::wstring_view::npos && !for_compilers(entry.substr(0, equal))) entries.emplace(entry.substr(0, equal), entry.substr(equal + 1));
     }
     for (const auto& [name, value] : command.environment) {
         auto key = command_text(name);

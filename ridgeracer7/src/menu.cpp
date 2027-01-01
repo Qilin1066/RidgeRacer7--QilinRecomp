@@ -2208,7 +2208,7 @@ void Menu::display_page() {
         if (!draw_as_usual_ && renderer_scale_for(s_.render_resolution) != s_.render_resolution)
             ImGui::TextWrapped("This graphics device cannot use the requested render resolution. Using %ux.", renderer_scale_for(s_.render_resolution));
         if (draw_as_usual_) {
-            ImGui::TextWrapped("The graphics driver stopped again and again, so the game draws more carefully for now.");
+            ImGui::TextWrapped("The graphics driver stopped again and again. For now the game draws at 1x and 16:9, without pictures in between, FSR 3 or sharper textures, whatever is set here.");
             if (ImGui::Button("Draw as usual from the next start")) std::exchange(draw_as_usual_, nullptr)();
         }
         // The picture's shape (settings.hpp): the game's cameras widened to it, not stretched. Narrower screens than

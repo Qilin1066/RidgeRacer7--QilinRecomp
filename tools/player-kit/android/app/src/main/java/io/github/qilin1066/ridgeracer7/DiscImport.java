@@ -61,11 +61,13 @@ final class DiscImport {
         return Files.exists(path, LinkOption.NOFOLLOW_LINKS);
     }
 
-    static boolean complete(Path disc) {
-        Path fonts = disc.resolve("dev_flash/data/font");
-        return nonemptyFile(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"))
-            && nonemptyFile(fonts.resolve("SCE-PS3-NR-R-JPN.TTF"))
-            && nonemptyFile(fonts.resolve("SCE-PS3-NR-R-EXT.TTF"));
+    static boolean complete(Path disc) { return missing(disc) == null; }
+
+    // The first of the game's files that isn't there, or is empty; null if all are.
+    static String missing(Path disc) {
+        for (String file : DiscNeeds.FILES)
+            if (!nonemptyFile(disc.resolve(file)) && !nonemptyFile(disc.resolve(file + DiscNeeds.FIRST_PART))) return file;
+        return null;
     }
 
     private static boolean nonemptyFile(Path path) {

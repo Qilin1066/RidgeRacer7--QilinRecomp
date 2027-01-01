@@ -679,6 +679,32 @@ void test_crash_report(Kit kit) {
         CHECK(!fs::exists(packed_capture / latest.filename()));
         CHECK(fs::is_regular_file(*report));
     }
+    {
+        // The folders whose place is the player's own affair, as F9's captures hide them: none of them under the home folder.
+#if defined(_WIN32)
+        const std::string drive = "Q:\\Their Name";
+#else
+        const std::string drive = "/media/Their Name";
+#endif
+        const auto in = [&](const std::string& name) { return drive + (drive[0] == 'Q' ? "\\" : "/") + name; };
+        Kit away = kit;
+        away.files = from_utf8(in("Big files/QilinRecomp files"));
+        put(away.disc_file(), in("Discs/rr7.iso") + "\n");
+        put(away.run_log(), "data: " + show(away.user) + "/ridgeracer7.ini\nthe game: " + in("Discs/rr7.iso") + "\nkept in " + show(away.files) + "/discs\n" +
+                                "a save of the game was found in " + in("My RPCS3/dev_hdd0") + " and copied\nopened /dev_hdd0/home\n");
+        put(away.build_log(), "in " + show(away.top) + "/work\n");
+        const auto hidden = save_crash_report(away, 7);
+        CHECK(hidden.has_value());
+        const fs::path opened = kit.work / "extracted-hidden";
+        fs::create_directory(opened);
+        CHECK(hidden && unpack(*hidden, opened, kit.work / "unpack-hidden.log").has_value());
+        const auto log = read_file(opened / "run.log"), build = read_file(opened / "build.log");
+        CHECK(log && !log->contains("Their Name") && log->starts_with("data: <data folder>") && log->contains("the game: <game folder>") && log->contains("kept in <files folder>") &&
+              log->contains("found in <RPCS3 folder>") && log->ends_with("opened /dev_hdd0/home\n"));
+        CHECK(build && build->starts_with("in <download folder>"));
+        if (hidden) fs::remove(*hidden);
+        fs::remove(away.disc_file());
+    }
     // The host's own names (host/src/capture.cpp): the time, then the process, a tick and a serial.
     const fs::path hosted = captures / "capture-20261224-050607-4242-123456789-0.tar";
     put(fixture / "trace.txt", "host capture\n");

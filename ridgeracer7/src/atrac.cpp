@@ -15,8 +15,8 @@
 // then two numbers), "smpl" (a loop's first and last samples), then "data", raw frames.
 //
 // The game's buffer is a ring of the file as it is read, from the file's start (what was read before the decoder was set
-// up). After a loop's end the reader is sent back to the frame before the loop's start (decoded and thrown away, so the
-// decoder's overlap is right), as many times as the loop count says.
+// up). After a loop's end the reader is sent back to two frames before the loop's start (decoded and thrown away, so the
+// decoder's overlap and its filters' history are right), as many times as the loop count says.
 // *Stated readings:* the decoder's delay is fact's last number, and the loop's samples count from after it; the output is
 // interleaved big-endian floats in the system's channel order (L, C, R, Ls, Rs, LFE, as cellAdec's: film.cpp); no second
 // buffer is ever needed, since the ring takes the loop's start again.
@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 
 #include "kernel.hpp"
@@ -56,6 +57,11 @@ constexpr uint64_t kApiFailed = 0x80610301u, kNoDecoder = 0x80610321u,
 constexpr uint64_t kReadOverBuffer = 0x80610311u, kUnknownFormat = 0x80610312u,
                    kReadTooSmall = 0x80610313u, kInvalidRate = 0x80610314u, kInvalidData = 0x80610315u;
 constexpr uint32_t kSamplesPerFrame = 2048;
+// Frames decoded and thrown away before a loop's start: one for the transform's overlap, one more for the filter bank's
+// history, which comes from the frame before.
+constexpr uint64_t kPrimingFrames = 2;
+// So many damaged frames in a row (two seconds) are a file that can't be played, not a damaged place in one.
+constexpr unsigned kMostDamagedInARow = 48;
 
 uint32_t le32(const uint8_t* p) { return p[0] | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24); }
 uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
@@ -87,6 +93,7 @@ struct Atrac {
     bool decode_first_pass = true;
     int last_error = 0;
     unsigned failures = 0;  // frames that failed to decode (the first few are logged)
+    unsigned failures_in_a_row = 0;
     // The decoder, and what each frame goes through on its way in and out: the frame's bytes are followed by the zeroes
     // FFmpeg may read past a packet's end (AV_INPUT_BUFFER_PADDING_SIZE).
     std::unique_ptr<AVCodecContext, FreeContext> context;
@@ -120,7 +127,7 @@ bool atrac_outputs(Cpu& c, std::initializer_list<uint32_t> outputs) {
 // The first frame of the loop's start, and the end of the frame holding its last sample, in the file.
 uint64_t loop_restart(const Atrac& a) {
     const uint64_t frame = (uint64_t{a.delay} + a.loop_first) / kSamplesPerFrame;
-    return a.data_offset + (frame ? frame - 1 : 0) * a.frame_bytes;  // (one frame before, to prime the decoder)
+    return a.data_offset + (frame > kPrimingFrames ? frame - kPrimingFrames : 0) * a.frame_bytes;  // (to prime the decoder)
 }
 uint64_t pass_end(const Atrac& a, int32_t loops_left) {
     if (a.has_loop && loops_left != 0)
@@ -152,7 +159,8 @@ void advance_decoded_frame(Atrac& a, uint64_t end) {
 }
 
 // A frame the decoder couldn't take, logged with where it was in the file and the stream (the first five of a track):
-// the game is told the decoder failed, and it was said nowhere, so music that stopped or clicked left no trace.
+// it is played as silence, or after many the game is told, and it was said nowhere, so music that stopped or clicked left no
+// trace.
 void log_failure(Atrac& a, uint32_t handle, const char* why, int error) {
     if (++a.failures > 5) return;
     char text[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -459,10 +467,78 @@ void cellAtracAddStreamData(Cpu& c) {
     c.r[3] = kOk;
 }
 
-// cellAtracDecode(handle, float* out, uint32_t* samples, uint32_t* finished, int32_t* frames left): one frame.
+// One frame, at the decoder's place: its samples that are kept, to `out`. False (and last_error) if it is damaged: they are
+// then silence. There is a frame's data.
+bool decode_frame(Atrac& a, uint32_t handle, uint32_t out, uint64_t end, uint32_t& written) {
+    // The frame, from the buffer: at its file position when all is in memory, else at its place in the ring.
+    uint8_t* const frame = a.frame.data();
+    if (a.on_memory) {
+        std::memcpy(frame, guest_memory() + a.buffer + a.decode_at, a.frame_bytes);
+    } else {
+        // Stream positions are file positions, and the frames start after the header, which isn't a whole number of frames:
+        // so a frame can run over the ring's end and go on at its start.
+        const uint32_t at = static_cast<uint32_t>(a.consumed % a.buffer_size);
+        const uint32_t first_part = std::min(a.frame_bytes, a.buffer_size - at);
+        std::memcpy(frame, guest_memory() + a.buffer + at, first_part);
+        std::memcpy(frame + first_part, guest_memory() + a.buffer, a.frame_bytes - first_part);
+    }
+    // The samples this frame holds, in the decoded stream (with the delay), and those this pass keeps.
+    const uint64_t first = (a.decode_at - a.data_offset) / a.frame_bytes * kSamplesPerFrame;
+    const uint64_t keep_from = uint64_t{a.delay} + (a.decode_first_pass ? 0 : a.loop_first);
+    const uint64_t keep_to = a.delay + ((a.has_loop && a.decode_loops != 0) ? uint64_t{a.loop_last} + 1 : a.total);
+    const auto kept = [&](uint64_t samples) {  // (a run within the frame)
+        const uint64_t begin = std::min(samples, keep_from > first ? keep_from - first : 0);
+        return std::pair(begin, std::max(begin, std::min(samples, keep_to > first ? keep_to - first : 0)));
+    };
+    AVPacket* const packet = a.packet.get();
+    AVFrame* const decoded = a.decoded.get();
+    packet->data = frame, packet->size = static_cast<int>(a.frame_bytes);
+    written = 0;
+    const char* why = nullptr;
+    a.last_error = avcodec_send_packet(a.context.get(), packet);
+    if (a.last_error < 0) {
+        why = "not taken";
+    } else {
+        int received = 0;
+        while ((received = avcodec_receive_frame(a.context.get(), decoded)) == 0) {
+            const int channels = decoded->ch_layout.nb_channels;
+            if (decoded->format != AV_SAMPLE_FMT_FLTP || channels != static_cast<int>(a.channels) ||
+                decoded->nb_samples < 0 || static_cast<uint32_t>(decoded->nb_samples) > kSamplesPerFrame - written) {
+                why = "decoded in another layout";
+                break;
+            }
+            int from[8];
+            for (int k = 0; k < channels; ++k) from[k] = k;
+            // (FFmpeg's 5.1 planes are L, R, C, LFE, Ls, Rs: film.cpp)
+            if (channels == 6) from[1] = 2, from[2] = 1, from[3] = 4, from[4] = 5, from[5] = 3;
+            const auto [begin, stop] = kept(static_cast<uint64_t>(decoded->nb_samples));
+            const float* planes[8];
+            for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(decoded->extended_data[from[k]]) + begin;
+            audio::pack_pcm(planes, channels, static_cast<size_t>(stop - begin), guest_memory() + out + size_t{written} * static_cast<size_t>(channels) * 4);
+            written += static_cast<uint32_t>(stop - begin);
+        }
+        if (!why && received != AVERROR(EAGAIN) && received != AVERROR_EOF) why = "not decoded";
+        if (why) a.last_error = received < 0 ? received : AVERROR_INVALIDDATA;
+    }
+    if (why) {
+        log_failure(a, handle, why, a.last_error);
+        const auto [begin, stop] = kept(kSamplesPerFrame);
+        written = static_cast<uint32_t>(stop - begin);
+        std::memset(guest_memory() + out, 0, size_t{written} * a.channels * sizeof(float));
+    }
+    advance_decoded_frame(a, end);
+    return why == nullptr;
+}
+
+// cellAtracDecode(handle, float* out, uint32_t* samples, uint32_t* finished, int32_t* frames left): one frame, and before
+// it those with no samples to keep (the decoder's delay, and the frames before a loop's start, which the game gave one of
+// its three buffers each).
+//
+// A frame that can't be decoded is silence of its length. (The game takes every answer but "no data yet" and "done" for the
+// track's end: one damaged frame on the disc, and the rest of the race had no music.)
 void cellAtracDecode(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]), samples_at = static_cast<uint32_t>(c.r[5]), finished_at = static_cast<uint32_t>(c.r[6]),
-                   left_at = static_cast<uint32_t>(c.r[7]);
+                   left_at = static_cast<uint32_t>(c.r[7]), handle = static_cast<uint32_t>(c.r[3]);
     const std::lock_guard lock(g_mutex);
     auto* const registered = atrac_of(c, kNoDecoder);
     if (!registered) return;
@@ -482,78 +558,29 @@ void cellAtracDecode(Cpu& c) {
     if (!atrac_outputs(c, {samples_at, finished_at, left_at})) return;
     store32(samples_at, 0);
     store32(finished_at, 0);
-    store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
-    const uint64_t end = pass_end(a, a.decode_loops);
-    if (a.decode_at >= end) {
-        store32(finished_at, 1);
-        c.r[3] = kAllDecoded;
-        return;
-    }
-    // The frame, from the buffer: at its file position when all is in memory, else at its place in the ring.
-    uint8_t* const frame = a.frame.data();
-    if (a.on_memory) {
-        std::memcpy(frame, guest_memory() + a.buffer + a.decode_at, a.frame_bytes);
-    } else {
-        if (a.delivered - a.consumed < a.frame_bytes) {
-            c.r[3] = kNoData;
-            return;
-        }
-        // Stream positions are file positions, and the frames start after the header, which isn't a whole number of frames:
-        // so a frame can run over the ring's end and go on at its start.
-        const uint32_t at = static_cast<uint32_t>(a.consumed % a.buffer_size);
-        const uint32_t first_part = std::min(a.frame_bytes, a.buffer_size - at);
-        std::memcpy(frame, guest_memory() + a.buffer + at, first_part);
-        std::memcpy(frame + first_part, guest_memory() + a.buffer, a.frame_bytes - first_part);
-    }
-    // The samples this frame holds, in the decoded stream (with the delay), and those this pass keeps.
-    const uint64_t first = (a.decode_at - a.data_offset) / a.frame_bytes * kSamplesPerFrame;
-    const uint64_t keep_from = uint64_t{a.delay} + (a.decode_first_pass ? 0 : a.loop_first);
-    const uint64_t keep_to = a.delay + ((a.has_loop && a.decode_loops != 0) ? uint64_t{a.loop_last} + 1 : a.total);
-    AVPacket* const packet = a.packet.get();
-    AVFrame* const decoded = a.decoded.get();
-    packet->data = frame, packet->size = static_cast<int>(a.frame_bytes);
-    a.last_error = avcodec_send_packet(a.context.get(), packet);
-    if (a.last_error < 0) {
-        log_failure(a, static_cast<uint32_t>(c.r[3]), "not taken", a.last_error);
-        advance_decoded_frame(a, end);
-        if (!a.on_memory) store32(left_at, static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
-        c.r[3] = kApiFailed;
-        return;
-    }
     uint32_t written = 0;
-    int received = 0;
-    bool layout_valid = true;
-    while ((received = avcodec_receive_frame(a.context.get(), decoded)) == 0) {
-        const int channels = decoded->ch_layout.nb_channels;
-        if (decoded->format != AV_SAMPLE_FMT_FLTP || channels != static_cast<int>(a.channels) ||
-            decoded->nb_samples < 0 || static_cast<uint32_t>(decoded->nb_samples) > kSamplesPerFrame - written) {
-            layout_valid = false;
+    c.r[3] = kOk;
+    while (written == 0) {
+        const uint64_t end = pass_end(a, a.decode_loops);
+        if (a.decode_at >= end) {
+            store32(finished_at, 1);
+            c.r[3] = kAllDecoded;
             break;
         }
-        int from[8];
-        for (int k = 0; k < channels; ++k) from[k] = k;
-        // (FFmpeg's 5.1 planes are L, R, C, LFE, Ls, Rs: film.cpp)
-        if (channels == 6) from[1] = 2, from[2] = 1, from[3] = 4, from[4] = 5, from[5] = 3;
-        // The samples this pass keeps, a run within the frame.
-        const uint64_t samples = static_cast<uint64_t>(decoded->nb_samples);
-        const uint64_t begin = std::min(samples, keep_from > first ? keep_from - first : 0);
-        const uint64_t stop = std::max(begin, std::min(samples, keep_to > first ? keep_to - first : 0));
-        const float* planes[8];
-        for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(decoded->extended_data[from[k]]) + begin;
-        audio::pack_pcm(planes, channels, static_cast<size_t>(stop - begin), guest_memory() + out + size_t{written} * static_cast<size_t>(channels) * 4);
-        written += static_cast<uint32_t>(stop - begin);
+        if (!a.on_memory && a.delivered - a.consumed < a.frame_bytes) {
+            c.r[3] = kNoData;
+            break;
+        }
+        if (decode_frame(a, handle, out, end, written)) {
+            a.failures_in_a_row = 0;
+        } else if (++a.failures_in_a_row >= kMostDamagedInARow) {
+            written = 0;
+            c.r[3] = kApiFailed;
+            break;
+        }
     }
-    if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF))
-        log_failure(a, static_cast<uint32_t>(c.r[3]), layout_valid ? "not decoded" : "decoded in another layout", layout_valid ? received : AVERROR_INVALIDDATA);
-    advance_decoded_frame(a, end);
     store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
-    if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
-        a.last_error = layout_valid ? received : AVERROR_INVALIDDATA;
-        c.r[3] = kApiFailed;
-        return;
-    }
     store32(samples_at, written);
-    c.r[3] = kOk;
 }
 
 constexpr NativeImport kImports[] = {

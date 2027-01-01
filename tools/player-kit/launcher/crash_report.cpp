@@ -201,6 +201,53 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
     return {};
 }
 
+// The folders a log names a PS3's dev_hdd0 or dev_flash in: the player's RPCS3, wherever it is.
+void add_console_folders(const fs::path& log, std::vector<std::pair<fs::path, std::string>>& folders) {
+    std::ifstream in(long_path(log), std::ios::binary | std::ios::ate);
+    const std::streamoff size = in ? std::streamoff(in.tellg()) : 0;
+    // (What a report keeps of it: its start and its end.)
+    constexpr std::streamoff kPart = 2 << 20;
+    for (std::streamoff from = 0;; from = std::max(kPart, size - kPart)) {
+        std::string text(static_cast<std::size_t>(std::clamp<std::streamoff>(size - from, 0, kPart)), '\0');
+        if (!in || text.empty() || !in.seekg(from) || !in.read(text.data(), std::streamoff(text.size()))) return;
+        for (const std::string_view name : {std::string_view("dev_hdd0"), std::string_view("dev_flash")}) {
+            for (std::size_t at = text.find(name); at != std::string::npos && folders.size() < 64; at = text.find(name, at + name.size())) {
+                if (at < 2 || (text[at - 1] != '/' && text[at - 1] != '\\') || text[at - 2] == ' ') continue;
+                const std::size_t line = text.rfind('\n', at) + 1;
+                const std::string_view before = std::string_view(text).substr(line, at - 1 - line);
+                std::size_t start = std::string_view::npos;
+#if defined(_WIN32)
+                for (std::size_t i = 0; i + 2 < before.size(); ++i)
+                    if ((before[i + 1] == ':' && (before[i + 2] == '/' || before[i + 2] == '\\')) || (before.substr(i, 2) == "\\\\" && (i == 0 || before[i - 1] == ' '))) start = i;
+#else
+                for (std::size_t i = 0; i < before.size() && start == std::string_view::npos; ++i)
+                    if (before[i] == '/' && (i == 0 || std::string_view(" \t\"'(=").contains(before[i - 1]))) start = i;
+#endif
+                if (start == std::string_view::npos) continue;
+                const std::pair<fs::path, std::string> found{from_utf8(before.substr(start)), "<RPCS3 folder>"};
+                if (std::ranges::find(folders, found) == folders.end()) folders.push_back(found);
+            }
+        }
+        if (from || std::streamoff(text.size()) >= size) return;
+    }
+}
+
+// A report goes to others: besides the home folder, the folders whose place is the player's own affair, as F9's captures have them
+// (host/src/capture.cpp, report_privacy): the data folder, the game's, the one for big files, the download's, and the RPCS3 one.
+ProfileRedaction report_privacy(const Kit& kit, const std::vector<fs::path>& logs) {
+    std::vector<std::pair<fs::path, std::string>> folders{{kit.user, "<data folder>"}};
+    std::error_code ec;
+    if (const auto disc = read_remembered_disc(kit)) folders.emplace_back(fs::is_directory(long_path(*disc), ec) || !disc->has_extension() ? *disc : disc->parent_path(), "<game folder>");
+    if (!kit.files.empty()) folders.emplace_back(kit.files, "<files folder>");
+    folders.emplace_back(kit.top, "<download folder>");
+    for (const fs::path& log : logs) add_console_folders(log, folders);
+    // (One in another by its own name: the longer ones first.)
+    std::ranges::stable_sort(folders, std::ranges::greater(), [](const auto& each) { return each.first.native().size(); });
+    ProfileRedaction privacy;
+    for (const auto& [folder, marker] : folders) privacy.also(folder, marker);
+    return privacy;
+}
+
 struct ReportStage {
     fs::path directory;
     ~ReportStage() {
@@ -292,7 +339,6 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, std::opti
     if (ec) return std::unexpected("Can't create a staging folder: " + ec.message());
 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
-    const ProfileRedaction privacy;
     std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
                                  "\nLauncher: " QILIN_LAUNCHER_VERSION "\nHost: " + release_asset_suffix() +
                                  // The system's own version: a crash that only one Windows build or
@@ -314,6 +360,7 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, std::opti
     const fs::path& updated = updates.empty() ? kit.user : updates;
     for (const fs::path& own : {updated / "update.log", updated / "update-cleanup.log", kit.shared_user() / "tidy.log", kit.shared_user() / kOwnCrashReport})
         logs.push_back(own);
+    const ProfileRedaction privacy = report_privacy(kit, logs);
     for (const auto& log : logs) {
         if (const auto copied = stage_log(log, contents, privacy, 1 << 20, kLogHead); !copied)
             metadata += "Log unavailable: " + copied.error() + "\n";

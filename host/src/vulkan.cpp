@@ -7,20 +7,30 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <vulkan/vulkan_beta.h>  // (the portability subset, which MoltenVK has)
 #endif
 
 namespace qilin::host {
@@ -370,6 +380,41 @@ static void let_go_of_instance(VkInstance instance) {
     if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+namespace {
+// A card is there, but this account may not use it: a driver installed once more wouldn't help. (As the launcher looks.)
+bool cards_refused() {
+    std::error_code ec;
+    bool refused = false;
+    for (std::filesystem::directory_iterator it("/dev/dri", ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->path().filename().string().starts_with("renderD")) continue;
+        if (access(it->path().c_str(), R_OK | W_OK) == 0) return false;
+        refused |= errno == EACCES || errno == EPERM;
+    }
+    return refused;
+}
+}  // namespace
+#endif
+
+std::string no_driver(const std::string& why) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (why.empty() && cards_refused())
+        return "This account may not use the graphics card: add it to the groups \"render\" and \"video\", then sign out and in again.";
+#endif
+    return "This computer has no working graphics driver with Vulkan" + (why.empty() ? std::string() : " (" + why + ")") +
+           ", which the game draws with. "
+#if defined(_WIN32)
+           "Install the newest driver for your graphics card from its maker (NVIDIA, AMD, Intel or Qualcomm), restart the computer and start the game again."
+#elif defined(__APPLE__)
+           "MoltenVK, which comes with the game, is missing or damaged: download the game's files again."
+#elif defined(__ANDROID__)
+           "An update of the phone's system may bring one."
+#else
+           "Install your distribution's Vulkan driver (Mesa's Vulkan drivers for AMD and Intel, NVIDIA's own for its cards) and start the game again."
+#endif
+        ;
+}
+
 void Gpu::forget_refusals() { g_not_starting.clear(); }
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
@@ -378,7 +423,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     volkInitializeCustom(moltenvk_loader());  // linked in: nothing to look for
 #else
     if (volkInitialize() != VK_SUCCESS)
-        die("no Vulkan loader was found: install your GPU's Vulkan 1.3 driver (on macOS, MoltenVK)");
+        die("%s", no_driver("no Vulkan loader was found").c_str());
 #endif
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
         die("the Vulkan loader is older than 1.3: update your GPU driver");
@@ -445,7 +490,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = static_cast<uint32_t>(ext.size());
     ici.ppEnabledExtensionNames = ext.data();
-    check(vkCreateInstance(&ici, nullptr, &g.instance), "vkCreateInstance");
+    const VkResult instance = vkCreateInstance(&ici, nullptr, &g.instance);
+    if (instance == VK_ERROR_INCOMPATIBLE_DRIVER) die("%s", no_driver("").c_str());  // (the loader found none that starts)
+    check(instance, "vkCreateInstance");
     volkLoadInstance(g.instance);
 
     if (make_surface) {
@@ -533,9 +580,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             g.name = device_name;
         }
     }
+    if (devices.empty()) die("%s", no_driver("").c_str());
     if (!g.physical)
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
-            rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
+            rejected.c_str());
     {
         // The driver as its maker numbers it ("NVIDIA 566.36"), the Vulkan it gives, and the loader's.
         VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -731,8 +779,33 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         }
     }
+    // Optional: a texture's border in any colour (see Gpu::custom_border_samplers).
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT fborder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    if (has_extension(g.physical, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fborder};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fborder.customBorderColors && fborder.customBorderColorWithoutFormat) {
+            VkPhysicalDeviceCustomBorderColorPropertiesEXT most{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &most};
+            vkGetPhysicalDeviceProperties2(g.physical, &p);
+            g.custom_border_samplers = most.maxCustomBorderColorSamplers;
+            fborder.pNext = f13.pNext;
+            f13.pNext = &fborder;
+            dext.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+        }
+    }
 #if defined(__APPLE__)
-    if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+    // What of Vulkan this driver has is to be asked for with the device: unasked, all of it counts as off.
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{};
+    fsubset.sType = static_cast<VkStructureType>(1000163000);  // (its name is only there with the beta extensions on)
+    if (has_extension(g.physical, "VK_KHR_portability_subset")) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsubset};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        g.sampler_lod_bias = fsubset.samplerMipLodBias == VK_TRUE;
+        fsubset.pNext = f13.pNext;
+        f13.pNext = &fsubset;
+        dext.push_back("VK_KHR_portability_subset");
+    }
 #endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     dci.queueCreateInfoCount = 1;

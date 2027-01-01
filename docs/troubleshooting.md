@@ -52,7 +52,7 @@ Your saves, settings and texture packs are in the data folder, which no update t
 
 | Message | What to do |
 |---|---|
-| "no Vulkan loader was found", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
+| "no working graphics driver with Vulkan", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
 | "This account may not use the graphics card" (Linux) | Add your account to the groups `render` and `video` (`sudo usermod -aG render,video $USER`), then log in again. |
 | "This game was built from ..., but ... is ...'s program" | The folder now holds another disc's `EBOOT.elf`. Choose the folder again and build. |
 | "can't be opened", "can't be read" with a file's name | The game folder's drive isn't connected, the file is held by another program, or the copy is damaged. |
@@ -91,6 +91,10 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 "DISC 2: Net DISC" is there only when the game finds decrypted music. **Unlock the music DLC with RPCS3** in the launcher does that with your own RPCS3 and its licence files; restart the game afterwards.
 
+## "A PlayStation Network connection is required"
+
+This port has no online play, as the game's servers closed long ago: nothing is wrong with your connection, and there is nothing to set up. Everything else in the game works without it.
+
 ## Reporting a problem
 
-**Copy details for a report** in the settings puts the version, the graphics card and the changed settings on the clipboard; F9 packs the next pictures, the log and the settings into one file in the data folder's `captures`. In the launcher, **Save crash report** (after the game stopped) or **Save a report** (a build that failed, a game that doesn't start, or at any time under **More**) packs the logs, the system and the graphics card into one file, with your home folder's name taken out; look through it before you send it, and send that rather than the logs themselves. Say on which course it happened, and whether it happens again there.
+**Copy details for a report** in the settings puts the version, the disc, the computer, the controllers, the changed settings and the notices on the clipboard; F9 packs the same with the next pictures and the logs into one file in the data folder's `captures`. In the launcher, **Save crash report** (after the game stopped) or **Save a report** (a build that failed, a game that doesn't start, or at any time under **More**) packs the logs, the system and the graphics card into one file, with your home folder's name taken out; look through it before you send it, and send that rather than the logs themselves. Say on which course it happened, and whether it happens again there.

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -24,6 +25,7 @@ std::condition_variable atomic_changed;
 void (*atomic_watch)(uint32_t) = nullptr;
 std::vector<rr7::SpuTaskSetup> launches;
 bool load_task_image = true;
+std::string log_text;
 std::mutex join_mutex;
 std::condition_variable join_changed;
 bool join_waiting = false;
@@ -117,7 +119,14 @@ uint64_t receive_event(uint32_t, Event&) { return kEinval; }
 
 namespace qilin::rt {
 int logged = 0;
-void log(const char*, ...) { ++logged; }
+void log(const char* format, ...) {
+    char line[1024];
+    std::va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof line, format, arguments);
+    va_end(arguments);
+    ++logged, log_text += line, log_text += '\n';
+}
 [[noreturn]] void fatal(const char* message, ...) {
     std::va_list arguments;
     va_start(arguments, message);
@@ -169,6 +178,14 @@ int main(int argc, char**) {
     check(create_task() == 0x80410907u && rr7::load32(kIdOut) == 0xfeedu && launches.empty(),
           "an unrecognized SPU image reports NOEXEC and leaves the task ID unpublished");
     load_task_image = true;
+    check(create_task() == rr7::kOk, "a task to report on");
+    memory[kTaskset + 0x50] |= 0x80;  // (it waits for a signal)
+    log_text.clear();
+    rr7::spurs_report();
+    check(log_text.find("taskset 00000100: 1 tasks begun and not ended, 1 of them waiting for a signal: 0 (program at 00001b00, waits for a signal)") != std::string::npos,
+          "the watchdog's list has the taskset's tasks");
+    rr7::spurs_task_exited(launches.back(), 0);
+    launches.clear();
     const uint32_t overlapping_argument = kTaskset + 0x80 + 4;
     rr7::store32(overlapping_argument, 0x10203040u);
     for (uint32_t id = 0; id < kTaskCount; ++id) {

@@ -14,6 +14,12 @@ public final class PhoneRulesTest {
         focus.system(false);
         focus.system(true);
         check(!focus.input(), "Android gave the focus back itself");
+        check(!PhoneRules.played(axis -> 0.2), "a resting controller isn't play");
+        for (int one : new int[] { 0, 1, 15, 16, 17, 18, 22, 23 }) {
+            check(PhoneRules.played(axis -> axis == one ? 0.9 : 0), "axis " + one + " is play");
+        }
+        check(PhoneRules.played(axis -> axis == 0 ? -1 : 0), "to the left too");
+        check(!PhoneRules.played(axis -> axis >= 17 ? -1 : 0), "triggers that rest at -1 aren't play");
         System.out.println("phone rules: right");
     }
 }

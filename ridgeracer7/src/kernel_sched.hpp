@@ -359,6 +359,8 @@ void run_above_background();
 // render threads do. Linux and Android: a nice value of -8, or as near it as the limits allow; macOS and iOS: user-interactive.
 // RR7_PRIORITY=normal leaves them as they are. `name` is for the log.
 void raise_frame_thread(const char* name);
+// Before the stop over a thread that hasn't gone on from a hold (Hold::stuck): what says in the log where the others are.
+void set_stuck_report(void (*say)());
 
 // One thread's wait that others can end early, timed as precisely as sleep_until_precisely. A wake given while nobody
 // waits ends the next wait at once (it is not lost). One thread parks on it at a time. The wake is a word: waking one that
@@ -530,7 +532,7 @@ public:
                 const MarkWait mark(WaitMark::blocked);
                 while (gone_.load(std::memory_order_acquire) < hold && begun_.load(std::memory_order_relaxed) == hold) {
                     cv_.wait_for(lock, std::chrono::milliseconds(100));
-                    if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) stuck();
+                    if (std::chrono::steady_clock::now() - since > stuck_after) stuck();
                 }
             }
             if (hook) hook({WaitKind::hold, false, 0, began, 0, wait_clock_ns()});
@@ -538,6 +540,8 @@ public:
             waited = true;  // (and a later hold, begun meanwhile, looked at in turn)
         }
     }
+    // (Tests shorten it.)
+    static inline std::chrono::milliseconds stuck_after{30'000};
     // How many times catch_up has waited (for tests and reports).
     uint64_t caught_up() const { return caught_up_.load(std::memory_order_relaxed); }
 

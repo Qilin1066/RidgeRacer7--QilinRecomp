@@ -18,6 +18,7 @@ std::condition_variable changed;
 bool first_entered = false, release_first = false, barrier_entered = false, slow_entered = false, release_slow = false;
 bool dump_threw = false;
 unsigned reads = 0;
+std::vector<std::string> read_order;
 // (Dumps, by names of the packs' form: no other is written.)
 const std::string good_name = rr7::pack_name(1, 1, 0x60d), dropped_name = rr7::pack_name(1, 1, 0xd20), failed_name = rr7::pack_name(1, 1, 0xfa1),
                   after_failure_name = rr7::pack_name(1, 1, 0xaf7);
@@ -31,6 +32,7 @@ namespace qilin::host {
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& pixels, std::string& error) {
     std::unique_lock lock(mutex);
     ++reads;
+    read_order.push_back(file.filename().string());
     if (file.filename().string() == first_name) {
         first_entered = true; changed.notify_all();
         changed.wait(lock, [] { return release_first; });
@@ -359,6 +361,27 @@ int main(int argc, char** argv) {
             (void)two.update();
         }
         check(two.ready(next) && !two.ready(first_name) && two.workers() == 2, "a replacement waited behind a slow one with a worker to spare");
+    }
+    // Of several asked for while one is read, the last first: what is drawn now, not what a menu left waiting.
+    {
+        rr7::TexturePacks order(1);
+        {
+            std::lock_guard lock(mutex);
+            first_entered = release_first = false, read_order.clear();
+        }
+        order.configure(root / "load", {});
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !order.has(first_name) && std::chrono::steady_clock::now() < until; std::this_thread::sleep_for(1ms)) (void)order.update();
+        (void)order.replacement(first_name, false);
+        {
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 5s, [] { return first_entered; })) return 2;
+        }
+        for (const uint64_t n : {2u, 3u, 4u}) (void)order.replacement(rr7::pack_name(1, 1, n), false);
+        std::unique_lock lock(mutex);
+        release_first = true, changed.notify_all();
+        for (const auto until = std::chrono::steady_clock::now() + 5s; read_order.size() < 4 && std::chrono::steady_clock::now() < until;) lock.unlock(), std::this_thread::sleep_for(1ms), lock.lock();
+        const std::vector<std::string> newest_first{first_name, rr7::pack_name(1, 1, 4), rr7::pack_name(1, 1, 3), rr7::pack_name(1, 1, 2)};
+        check(read_order == newest_first, "the replacement asked for last isn't read first");
     }
     return failures ? 1 : 0;
 }

@@ -9,15 +9,17 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <string_view>
-#include <vector>
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
+#include "qilin/path.hpp"
 #include "save_files.hpp"
 #include "save_zip.hpp"
+#include "sfo.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -40,18 +42,31 @@ void check(bool ok, const char* what) {
 std::string text(const std::optional<std::string>& bytes) { return bytes ? *bytes : std::string("(none)"); }
 const uint8_t* u8(const char* s) { return reinterpret_cast<const uint8_t*>(s); }
 
-// A zip as the phone's "Back up saves" writes one (packed, each file's sizes after it): savedata/BLJS10001GAME/ with GAME,
-// ICON0.PNG and PARAM.SFO.
+// Zips as the phone's "Back up saves" writes them (packed, each file's sizes after it): savedata/BLJS10001GAME/ with GAME, ICON0.PNG
+// and PARAM.SFO. The first as earlier versions did, with the time it was made; the second with the time the save was written.
 constexpr std::string_view kPhoneZip =
-    "504b030414000800080083909e5d0000000000000000000000001b00000073617665646174612f424c4a53313030303147414d452f47414d452b6728"
-    "c8c8cf4b55c8492c18d41800504b0708e95ccab10f000000a8000000504b030414000800080083909e5d000000000000000000000000200000007361"
-    "7665646174612f424c4a53313030303147414d452f49434f4e302e504e472bc84c2e292d4a0500504b0708894fdb160900000007000000504b030414"
-    "000800080083909e5d0000000000000000000000002000000073617665646174612f424c4a53313030303147414d452f504152414d2e53464f630808"
-    "762bc8c8cf4b0500504b0708f39d7efa0b00000009000000504b0102140014000800080083909e5de95ccab10f000000a80000001b00000000000000"
-    "0000000080010000000073617665646174612f424c4a53313030303147414d452f47414d45504b0102140014000800080083909e5d894fdb16090000"
-    "000700000020000000000000000000000080015800000073617665646174612f424c4a53313030303147414d452f49434f4e302e504e47504b010214"
-    "0014000800080083909e5df39d7efa0b000000090000002000000000000000000000008001af00000073617665646174612f424c4a53313030303147"
-    "414d452f504152414d2e53464f504b05060000000003000300e5000000080100000000";
+    "504b030414000808080083909e5d0000000000000000000000001b00000073617665646174612f424c4a53313030303147414d452f47414d452b67"
+    "28c8c8cf4b55c8492c00e3c1cb0300504b0708ad5efa0f11000000aa000000504b030414000808080083909e5d0000000000000000000000002000"
+    "000073617665646174612f424c4a53313030303147414d452f49434f4e302e504e472bc84c2e292d4a0500504b0708894fdb160900000007000000"
+    "504b030414000808080083909e5d0000000000000000000000002000000073617665646174612f424c4a53313030303147414d452f504152414d2e"
+    "53464f630808766364646030616060f000622606106061620553600e033b90cf05a41ba0622eae218e9e3e0cc1a14ef1219e213eae20e1d0e2d422"
+    "8651300a46c18804013989950a2e89258903643f00504b0708f739c73e4d000000c8040000504b0102140014000808080083909e5dad5efa0f1100"
+    "0000aa0000001b000000000000000000000000000000000073617665646174612f424c4a53313030303147414d452f47414d45504b010214001400"
+    "0808080083909e5d894fdb16090000000700000020000000000000000000000000005a00000073617665646174612f424c4a53313030303147414d"
+    "452f49434f4e302e504e47504b0102140014000808080083909e5df739c73e4d000000c80400002000000000000000000000000000b10000007361"
+    "7665646174612f424c4a53313030303147414d452f504152414d2e53464f504b05060000000003000300e50000004c0100000000";
+constexpr std::string_view kDatedZip =
+    "504b030414000808080083909e5d0000000000000000000000001b00090073617665646174612f424c4a53313030303147414d452f47414d455554"
+    "0500019647356b2b6728c8c8cf4b55c8492c00e3c1cb0300504b0708ad5efa0f11000000aa000000504b030414000808080083909e5d0000000000"
+    "000000000000002000090073617665646174612f424c4a53313030303147414d452f49434f4e302e504e4755540500019647356b2bc84c2e292d4a"
+    "0500504b0708894fdb160900000007000000504b030414000808080083909e5d0000000000000000000000002000090073617665646174612f424c"
+    "4a53313030303147414d452f504152414d2e53464f55540500019647356b630808766364646030616060f000622606106061620553600e033b90cf"
+    "05a41ba0622eae218e9e3e0cc1a14ef1219e213eae20e1d0e2d4228651300a46c18804013989950a2e89258903643f00504b0708f739c73e4d0000"
+    "00c8040000504b0102140014000808080083909e5dad5efa0f11000000aa0000001b00090000000000000000000000000000007361766564617461"
+    "2f424c4a53313030303147414d452f47414d4555540500019647356b504b0102140014000808080083909e5d894fdb160900000007000000200009"
+    "00000000000000000000006300000073617665646174612f424c4a53313030303147414d452f49434f4e302e504e4755540500019647356b504b01"
+    "02140014000808080083909e5df739c73e4d000000c80400002000090000000000000000000000c300000073617665646174612f424c4a53313030"
+    "303147414d452f504152414d2e53464f55540500019647356b504b0506000000000300030000010000670100000000";
 std::string from_hex(std::string_view hex) {
     const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
     std::string bytes;
@@ -64,6 +79,32 @@ std::string renamed(std::string zip, std::string_view from, std::string_view to)
     return zip;
 }
 
+// A plain zip of these (not packed smaller), 2026-12-30 18:04:06. `count`: of entries, when more are listed than there are (the last again).
+std::string zip_of(const std::vector<std::pair<std::string, std::string>>& files, size_t count = 0) {
+    const auto number = [](uint32_t value, int bytes) {
+        std::string out;
+        for (int i = 0; i < bytes; ++i) out += static_cast<char>(value >> 8 * i & 0xff);
+        return out;
+    };
+    std::string zip, list, last;
+    for (const auto& [name, bytes] : files) {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (const char c : bytes) {
+            crc ^= static_cast<uint8_t>(c);
+            for (int k = 0; k < 8; ++k) crc = crc & 1 ? 0xEDB88320u ^ crc >> 1 : crc >> 1;
+        }
+        const std::string same = number(0, 4) + number(0x5D9E9083, 4) + number(~crc, 4) + number(static_cast<uint32_t>(bytes.size()), 4) +
+                                 number(static_cast<uint32_t>(bytes.size()), 4) + number(static_cast<uint32_t>(name.size()), 2) + number(0, 2);
+        last = number(0x02014B50, 4) + number(0x00140014, 4) + same + number(0, 10) + number(static_cast<uint32_t>(zip.size()), 4) + name;
+        list += last;
+        zip += number(0x04034B50, 4) + number(0x14, 2) + same + name + bytes;
+    }
+    for (size_t n = files.size(); n < count; ++n) list += last;
+    const auto entries = static_cast<uint32_t>(std::max(count, files.size()));
+    return zip + list + number(0x06054B50, 4) + number(0, 4) + number(entries, 2) + number(entries, 2) + number(static_cast<uint32_t>(list.size()), 4) +
+           number(static_cast<uint32_t>(zip.size()), 4) + number(0, 2);
+}
+
 // A save brought in a zip (save_zip.hpp): damaged anywhere it is refused, and wherever the program ends on the way the save
 // here is the old one or the new one, whole, with the old one kept.
 void test_zip(const stdfs::path& data) {
@@ -73,13 +114,13 @@ void test_zip(const stdfs::path& data) {
     const std::string zip = from_hex(kPhoneZip);
     std::string why;
     const auto read = rr7::read_save_zip(zip, &why);
-    check(read && read->size() == 1 && read->front().name == "BLJS10001GAME" && read->front().dated == "2026-12-30 18:04:06" && read->front().files.size() == 3, "the phone's zip is read");
+    check(read && read->size() == 1 && read->front().name == "BLJS10001GAME" && read->front().why.empty() && read->front().packed && rr7::clock_words(read->front().time) == "2026-12-30 18:04:06" && read->front().files.size() == 3, "the phone's zip is read");
     if (!read || read->empty()) {
         std::fprintf(stderr, "save_files_test: %s\n", why.c_str());
         return;
     }
     const Files phone = read->front().files;
-    check(phone.at("GAME").starts_with(std::string_view("w\0phone lap lap ", 16)) && phone.at("GAME").size() == 168, "and unpacked");
+    check(phone.at("GAME").starts_with(std::string_view("w\0phone lap lap ", 16)) && phone.at("GAME").size() == 170, "and unpacked");
     bool refused = true, same = true;
     for (size_t n = 0; n < zip.size(); ++n) refused = refused && !rr7::read_save_zip(zip.substr(0, n));
     for (size_t n = 0; n < zip.size(); ++n)
@@ -87,20 +128,40 @@ void test_zip(const stdfs::path& data) {
             std::string other = zip;
             other[n] = static_cast<char>(other[n] ^ 1 << bit);
             // (Either refused, or a byte nothing goes by, such as a date's: the same files then.)
-            if (const auto got = rr7::read_save_zip(other)) same = same && got->size() == 1 && got->front().files == phone;
+            if (const auto got = rr7::read_save_zip(other)) same = same && got->size() == 1 && got->front().why.empty() && got->front().files == phone;
         }
     check(refused, "cut short anywhere, it is refused");
     check(same, "with a byte wrong anywhere, no other file comes out of it");
     const auto refuses = [&](std::string_view from, std::string_view to, const char* what) {
         why.clear();
-        return !rr7::read_save_zip(renamed(zip, from, to), &why) && why.find(what) != std::string::npos;
+        const auto saves_in = rr7::read_save_zip(renamed(zip, from, to), &why);
+        return (saves_in ? saves_in->size() == 1 && saves_in->front().why.find(what) != std::string::npos : why.find(what) != std::string::npos);
     };
     check(refuses("savedata/BLJS10001GAME/GAME", "savedata/../BLJS10001GAME/G", "outside"), "a path that leaves the folder");
-    check(refuses("savedata/BLJS10001", "savedata/BLUS99999", "no save of this game"), "another game's save");
-    check(refuses("savedata/", "somedata/", "no save of this game"), "no savedata folder");
+    check(!rr7::read_save_zip(zip_of({{"savedata/NPUB30000SAVE/GAME", "theirs"}, {"savedata/NPUB30000SAVE/PARAM.SFO", phone.at("PARAM.SFO")}}), &why) &&
+              why == "it holds no save of this game", "another game's save");
+    check(refuses("savedata/BLJS10001", "somedata/NOTSAVES1", "no save of this game"), "no savedata folder");
     check(refuses("GAME/GAME", "GAME/GAMX", "incomplete"), "a save without its game file");
     check(refuses("PARAM.SFO", "PARAM.SFX", "incomplete"), "a save without its description");
     check(refuses("ICON0.PNG", "ICON0:PNG", "no save of this game has"), "a name that is none of a save's");
+    check(refuses("/BLJS10001GAME/", "/BLJS10001game/", "no save of this game has"), "a folder's name in small letters");
+    for (const char* const name : {"NUL", "COM1", "CON", "AUX.TXT", "LPT9.DAT", "game", "TOOLONGFORIT.X", "X."}) {
+        const auto named = rr7::read_save_zip(zip_of({{"savedata/BLJS10001GAME/GAME", phone.at("GAME")}, {"savedata/BLJS10001GAME/PARAM.SFO", phone.at("PARAM.SFO")},
+                                                      {std::string("savedata/BLJS10001GAME/") + name, "rubbish"}}));
+        check(named && named->size() == 1 && !named->front().why.empty(), name);
+    }
+    // The save's folder alone, and each release's, as Android takes them; not a copy in the history.
+    for (const char* const folder : {"BLJS10001GAME/", "My saves/BCES00009GAME/", "x\\savedata\\BLUS30001GAME\\"}) {
+        const auto alone = rr7::read_save_zip(zip_of({{std::string(folder) + "GAME", phone.at("GAME")}, {std::string(folder) + "PARAM.SFO", phone.at("PARAM.SFO")}}));
+        check(alone && alone->size() == 1 && alone->front().why.empty() && alone->front().files.size() == 2, folder);
+    }
+    check(!rr7::read_save_zip(zip_of({{"save-history/BLJS10001GAME/GAME", phone.at("GAME")}, {"save-history/BLJS10001GAME/PARAM.SFO", phone.at("PARAM.SFO")}})), "a copy isn't the save");
+    // One made to keep its reader busy: the same bytes listed again and again, or too many files.
+    check(!rr7::read_save_zip(zip_of({{"savedata/BLJS10001GAME/GAME", phone.at("GAME")}, {"x", std::string(1000, 'x')}}, 300), &why) && why.find("damaged") != std::string::npos, "files that lie over each other");
+    check(!rr7::read_save_zip(zip_of({{"x", "x"}}, 401), &why) && why.find("too many") != std::string::npos, "too many files");
+    // The save's own time, where the zip has it.
+    const auto dated = rr7::read_save_zip(from_hex(kDatedZip), &why);
+    check(dated && dated->size() == 1 && !dated->front().packed && dated->front().time == 1798653846 && dated->front().files == phone, "the time the save was written");
 
     // (This one has a file the phone's hasn't.)
     const Files old{{"GAME", std::string("w\0computer", 10)}, {"OLDER", "older"}, {"PARAM.SFO", std::string("\0PSFcomputer", 12)}};
@@ -133,7 +194,8 @@ void test_zip(const stdfs::path& data) {
     anew();
     std::ofstream(data / "cut.ZIP", std::ios::binary) << zip.substr(0, zip.size() / 2);
     found = rr7::save_zips(data);
-    check(found.saves.size() == 1 && found.saves[0].label == "BLJS10001GAME, in phone.zip, dated 2026-12-30 18:04:06" && found.saves[0].now.starts_with("20"), "both ages are told");
+    check(found.saves.size() == 1 && found.saves[0].label == "Play Data, User (BLJS10001GAME), in phone.zip, packed 2026-12-30 18:04:06" && found.saves[0].packed &&
+              found.saves[0].now.starts_with("BLJS10001GAME, saved 20"), "both ages are told");
     check(found.refused.size() == 1 && found.refused[0] == "cut.ZIP can't be used: it is damaged, or wasn't copied whole.", "and why one can't be used");
     rr7::ZipSave cut = found.saves.empty() ? rr7::ZipSave{} : found.saves[0];
     cut.zip = data / "cut.ZIP";
@@ -141,6 +203,32 @@ void test_zip(const stdfs::path& data) {
     check(!found.saves.empty() && rr7::ask_zip_save(histories, found.saves[0], &why) && holds(save) == old, "asked: the save stays until the next start");
     check(rr7::apply_save_restores(saves, histories).size() == 1 && holds(save) == phone && holds(its / "1") == old, "the zip's save is in place, the old one the newest copy");
     check(rr7::apply_save_restores(saves, histories).empty() && holds(save) == phone, "once");
+    // Which is the older is said.
+    for (const int days : {-1, 1}) {
+        anew();
+        std::ofstream(data / "phone.zip", std::ios::binary) << from_hex(kDatedZip);
+        for (const auto& [name, bytes] : old)
+            stdfs::last_write_time(save / name, stdfs::file_time_type::clock::now() + std::chrono::seconds(1798653846 + days * 86400 -
+                                                    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+        found = rr7::save_zips(data);
+        check(found.saves.size() == 1 && found.saves[0].older == (days > 0) && found.saves[0].label == "Play Data, User (BLJS10001GAME), in phone.zip, saved " + rr7::clock_words(1798653846),
+              "the older one is said to be");
+    }
+    // One save in it that can't be used keeps no other from being; changed since it was listed, it asks nothing.
+    {
+        anew();
+        std::vector<std::pair<std::string, std::string>> both{{"savedata/BLJS10001GAME/GAME", phone.at("GAME")}, {"savedata/BLJS10001GAME/PARAM.SFO", phone.at("PARAM.SFO")},
+                                                               {"savedata/BLUS30001GAME/GAME", "encrypted"}, {"savedata/BLUS30001GAME/PARAM.SFO", phone.at("PARAM.SFO")}};
+        std::ofstream(data / "phone.zip", std::ios::binary) << zip_of(both);
+        found = rr7::save_zips(data);
+        check(found.saves.size() == 1 && found.saves[0].save == "BLJS10001GAME" && found.refused.size() == 1 &&
+                  found.refused[0].starts_with("phone.zip, BLUS30001GAME can't be used: it is incomplete"), "the good one is listed, the other named");
+        both[0].second += "later";
+        std::ofstream(data / "phone.zip", std::ios::binary) << zip_of(both);
+        check(!found.saves.empty() && !rr7::ask_zip_save(histories, found.saves[0], &why) && why.find("changed since it was listed") != std::string::npos &&
+                  rr7::save_restores_asked(histories).empty(), "changed since it was listed");
+        check(rr7::save_zips(data, std::chrono::milliseconds(-1)).refused == std::vector<std::string>{"There are too many .zip files to look at: phone.zip and those after it are left out."}, "no longer than it may take");
+    }
     // The program ended as the files were set out, after each of them: the next start leaves the save as it is.
     for (size_t n = 0; n <= phone.size(); ++n) {
         anew();
@@ -515,6 +603,205 @@ int main() {
     }
 
     test_zip(root / "zipped");
+    const auto put_file = [](const stdfs::path& file, const std::string& bytes) {
+        stdfs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << bytes;
+    };
+    const auto save_as = [](const stdfs::path& save, const stdfs::path& kept, const std::string& data, std::string* why = nullptr) {
+        stdfs::create_directories(save);
+        SaveChanges changes(save);
+        changes.write("DATA", 0, u8(data.c_str()), data.size(), true);
+        return changes.commit(kept, why);
+    };
+    const auto copies_hold = [](const stdfs::path& kept, int copies) {
+        std::vector<std::string> held;
+        for (int n = 1; n <= copies; ++n) held.push_back(text(rr7::read_whole_file(kept / std::to_string(n) / "DATA")));
+        while (!held.empty() && held.back() == "(none)") held.pop_back();
+        return held;
+    };
+    const auto leftovers = [](const stdfs::path& kept) {
+        size_t count = 0;
+        for (const auto& e : stdfs::directory_iterator(kept)) count += e.path().filename().native().front() == '.';
+        return count;
+    };
+    using Held = std::vector<std::string>;
+
+    // A save cut off while its copies moved, at each step, and what Android's restore leaves: every copy has its place again at the next
+    // start, in the order they were made, and nothing is left over.
+    {
+        const stdfs::path base = root / "cut", kept = base / "save-history" / "RACE", stage = kept / ".history-1-0";
+        const auto now = stdfs::file_time_type::clock::now();
+        const auto copy = [&](const stdfs::path& made, const std::string& bytes, int hours) {
+            put_file(made / "DATA", bytes);
+            stdfs::last_write_time(made / "DATA", now - std::chrono::hours(hours));
+        };
+        const auto starts = [&](std::initializer_list<const char*> slots) {  // (as they stood before the save: one is the newest)
+            stdfs::remove_all(base);
+            int n = 0;
+            for (const char* const data : slots)
+                if (++n; *data) copy(kept / std::to_string(n), data, n);
+        };
+        const auto start = [&] { return rr7::apply_save_restores(base / "savedata", base / "save-history").empty() && leftovers(kept) == 0; };
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "making", "half", 0);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four", "five"}, "cut as the copy was made: the copies as they were");
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "whole", "new", 0);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "three", "four"}, "cut once it was whole: it is the newest");
+        starts({"one", "two", "three", "", "four"}), copy(stage / "whole", "new", 0), copy(stage / "oldest", "five", 6);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "three", "four"}, "cut as they moved: none but the oldest goes");
+        starts({"", "one", "two", "", "three"}), copy(stage / "oldest", "four", 7);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four"}, "gaps are filled and the one pushed out is back");
+        starts({"one", "two", "", "", "three"});
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three"}, "gaps alone too");
+        starts({"one", "", "three"}), copy(kept / ".history-2-0" / "whole", "two", 2);
+        check(start() && copies_hold(kept, 9) == Held{"two", "one", "three"}, "one that waited is newer than the others, whatever its time");
+        // The clock put back, and a full history: the newest was taken for the oldest, and dropped.
+        starts({"one", "two", "three", "four", "five"}), copy(kept / ".history-1-0" / "whole", "new", 99), copy(kept / ".history-2-0" / "whole", "newer", 98);
+        check(rr7::save_copies(base / "save-history").size() == 7 && rr7::save_copies(base / "save-history")[0].folder.parent_path().filename() == ".history-2-0", "those that wait are listed, the newest first");
+        check(start() && copies_hold(kept, 9) == Held{"newer", "new", "one", "two", "three"}, "two that waited, by a clock put back");
+        // One of those that waited in its place already, the other not: (cut, or held, in the middle of that).
+        starts({"", "new", "one", "two", "three"}), copy(kept / ".history-2-0" / "whole", "newer", 98), copy(kept / ".dropped-1-0", "four", 9);
+        check(start() && copies_hold(kept, 9) == Held{"newer", "new", "one", "two", "three"}, "and cut in the middle of that");
+        starts({"one"}), copy(kept / ".dropped-1-0", "old", 9);
+        check(start() && copies_hold(kept, 9) == Held{"one"}, "a copy dropped and not yet gone goes");
+        starts({"", "one"}), copy(stage / "incoming", "new", 0);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one"}, "an earlier version's, cut as the copies moved");
+        // What version 0.19 left, two months ago: by its time, and not for the newest.
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "incoming", "old", 1500), copy(stage / "oldest", "older", 1501);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four", "five"}, "an earlier version's left long ago pushes none out");
+        for (const char* const name : {"incoming", "earlier"}) {
+            starts({"one", "two"}), copy(stage / name, "old", 1500), copy(stage / "oldest", "older", 1501);
+            check(start() && copies_hold(kept, 9) == Held{"one", "two", "old", "older"}, "and comes after the newer ones");
+        }
+        starts({"one", "two"}), copy(stage / "earlier", "old", 1500), copy(kept / ".history-1-0" / "whole", "new", 1600);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "old"}, "this version's own before them, whatever its time");
+        starts({"one"}), copy(stage / "incoming", "half", 0);
+        check(start() && copies_hold(kept, 9) == Held{"one"}, "and cut before that");
+        // The copies of an earlier day: the one made whole takes the place of the one set aside, or that one is back.
+        starts({"one"}), copy(kept / ".day-old", "old", 40), copy(kept / ".day-new", "new day", 20), copy(kept / "week", "week", 200), copy(kept / ".week-new", "half", 30);
+        check(start() && text(rr7::read_whole_file(kept / "day" / "DATA")) == "new day" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "week", "the day's and the week's, cut short");
+        starts({"one"}), copy(kept / ".day-old", "old", 40);
+        check(start() && text(rr7::read_whole_file(kept / "day" / "DATA")) == "old", "the day before's is back");
+    }
+
+    // The last save of an earlier day and of an earlier week are kept beside the five.
+    {
+        const stdfs::path save = root / "days" / "savedata" / "RACE", kept = root / "days" / "save-history" / "RACE";
+        const auto saved = [&](const std::string& data, int days_ago) {
+            check(save_as(save, kept, data), "a save on a day");
+            stdfs::last_write_time(save / "DATA", stdfs::file_time_type::clock::now() - std::chrono::hours(24 * days_ago));
+        };
+        saved("two weeks ago", 15), saved("the day before yesterday", 2);
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "two weeks ago" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "two weeks ago", "an earlier week's");
+        for (int n = 0; n < 7; ++n) saved("today " + std::to_string(n), 0);
+        check(copies_hold(kept, 9) == Held{"today 5", "today 4", "today 3", "today 2", "today 1"}, "today's push each other out");
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "the day before yesterday", "and not the last of an earlier day");
+        const auto copies = rr7::save_copies(root / "days" / "save-history");
+        check(copies.size() == 7 && copies[5].label.find("RACE, the last of an earlier day, saved ") == 0 && copies[6].label.find("earlier week") != std::string::npos, "both are listed");
+        check(leftovers(kept) == 0, "nothing left over of them");
+    }
+
+    // An older copy put back: the save it replaces is kept as its day's and week's too, and a list on the screen while the copies move
+    // still asks for the copy it shows.
+    {
+        const stdfs::path base = root / "moved", save = base / "savedata" / "RACE", kept = base / "save-history" / "RACE";
+        for (const char* const data : {"one", "two", "three"}) check(save_as(save, kept, data), "a save"), std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto list = rr7::save_copies(base / "save-history");
+        check(list.size() == 2 && save_as(save, kept, "four"), "listed, and then the game saves");
+        check(list.size() == 2 && rr7::ask_save_restore(base / "save-history", list[1]) && text(rr7::read_whole_file(kept / "restore" / "DATA")) == "one", "the copy that was listed, not the one in its place now");
+        for (const char* const data : {"5", "6", "7", "8", "9"}) check(save_as(save, kept, data), "a save");
+        std::string why;
+        check(list.size() == 2 && !rr7::ask_save_restore(base / "save-history", list[1], &why) && why.find("look at the list again") != std::string::npos, "one pushed out since isn't another");
+        check(text(rr7::read_whole_file(kept / "restore" / "DATA")) == "one", "what was asked before stays");
+        stdfs::last_write_time(save / "DATA", stdfs::file_time_type::clock::now() - std::chrono::hours(24 * 15));
+        check(rr7::apply_save_restores(base / "savedata", base / "save-history").size() == 1 && text(rr7::read_whole_file(save / "DATA")) == "one", "put back");
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "9" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "9", "the one it replaced is its day's and its week's last");
+    }
+
+    // What the list says of a copy: the save's own words, and the damaged ones, called so.
+    {
+        const stdfs::path histories = root / "words", kept = histories / "RACE";
+        qilin::Sfo sfo;
+        sfo.entries.push_back({"DETAIL", false, 0, "User\n120.5km/74.9mi"});
+        sfo.entries.push_back({"SUB_TITLE", false, 0, "Play Data"});
+        const auto bytes = sfo.bytes();
+        const std::string described(bytes.begin(), bytes.end());
+        put_file(kept / "1" / "PARAM.SFO", described), put_file(kept / "damaged" / "1" / "PARAM.SFO", described), put_file(kept / "damaged" / "1" / "DATA", "x");
+        const auto copies = rr7::save_copies(histories);
+        check(copies.size() == 2 && copies[0].label.starts_with("Play Data, User, 120.5km/74.9mi (RACE), replaced 2") && !copies[0].damaged, "what the save says of itself");
+        check(copies.size() == 2 && copies[1].damaged && copies[1].label.find("damaged") != std::string::npos && rr7::ask_save_restore(histories, copies[1]) &&
+                  rr7::apply_save_restores(root / "words-saves", histories).size() == 1 && text(rr7::read_whole_file(root / "words-saves" / "RACE" / "DATA")) == "x",
+              "a damaged one can be had back");
+    }
+
+    // A save of RPCS3's, offered where there is none here, its folder only read.
+    {
+        const stdfs::path base = root / "found", home = base / "theirs" / "home", saves = base / "savedata", kept = base / "save-history";
+        const auto bytes = [] {
+            qilin::Sfo sfo;
+            sfo.entries.push_back({"SUB_TITLE", false, 0, "Play Data"});
+            return sfo.bytes();
+        }();
+        const std::string described(bytes.begin(), bytes.end());
+        const auto offer = [&] { return rr7::offer_found_save(saves, kept, home, "RACE", "GAME", 0x77); };
+        check(!offer(), "no RPCS3");
+        put_file(home / "00000001" / "savedata" / "RACE" / "GAME", "encrypted"), put_file(home / "00000001" / "savedata" / "RACE" / "PARAM.SFO", described);
+        check(!offer() && !stdfs::exists(kept / "RACE"), "one still encrypted isn't touched");
+        put_file(home / "00000002" / "savedata" / "RACE" / "GAME", "w theirs"), put_file(home / "00000002" / "savedata" / "RACE" / "PARAM.SFO", described);
+        put_file(kept / ".found-RACE" / "found" / "GAME", "w half");  // (the program ended in the middle of copying one)
+        // A save asked for from a .zip, and given up: there is a history, with no copy in it.
+        check(rr7::ask_save_files(kept, "RACE", {{"GAME", "w zip"}}) && !offer(), "nothing is offered while one is asked for");
+        check(rr7::cancel_save_restore(kept, "RACE") && stdfs::exists(kept / "RACE"), "given up");
+        check(rr7::save_copies(kept).empty() && offer() && !offer(), "copied once");
+        const auto copies = rr7::save_copies(kept);
+        check(copies.size() == 1 && copies[0].label.find("found in RPCS3") != std::string::npos && !stdfs::exists(saves / "RACE"), "offered, not put in place");
+        check(text(rr7::read_whole_file(home / "00000002" / "savedata" / "RACE" / "GAME")) == "w theirs" &&
+                  std::distance(stdfs::directory_iterator(home / "00000002" / "savedata" / "RACE"), {}) == 2, "theirs is as it was");
+        check(copies.size() == 1 && rr7::ask_save_restore(kept, copies[0]) && rr7::apply_save_restores(saves, kept).size() == 1 &&
+                  text(rr7::read_whole_file(saves / "RACE" / "GAME")) == "w theirs", "chosen, it is the save");
+        stdfs::remove_all(kept);
+        check(!offer(), "nothing is offered over a save that is there");
+    }
+
+    // A data folder deep in others: the names a save is written under are longer than any the folder has.
+    {
+        stdfs::path deep = root / "deep";
+        while (deep.native().size() < 225) deep /= "a folder in a folder";
+        deep = qilin::deep_folder(deep);
+        const stdfs::path save = deep / "savedata" / "BLJS10001GAME", kept = deep / "save-history" / "BLJS10001GAME";
+        std::error_code error;
+        stdfs::create_directories(save, error);
+        check(!error && save_as(save, kept, "one") && save_as(save, kept, "two") && text(rr7::read_whole_file(save / "DATA")) == "two" &&
+                  copies_hold(kept, 5) == Held{"one"}, "a save and its copy in a folder of 230 characters");
+        check(qilin::deep_folder("short") == "short", "a short one is as it was");
+        check(qilin::shown_path(deep).find('?') == std::string::npos && qilin::shown_path("short") == "short", "shown without what only the system takes");
+#if defined(_WIN32)
+        check(qilin::shown_path(L"\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x", "a share's too");
+#endif
+        stdfs::remove_all(qilin::deep_folder(root / "deep" / std::string(120, 'x')).parent_path(), error);
+    }
+
+#if defined(_WIN32)
+    // An older copy held by another program for longer than it is waited for: the save is written all the same, no copy is lost, and
+    // they are in order once it is let go.
+    {
+        const stdfs::path save = root / "held" / "savedata" / "RACE", kept = root / "held" / "save-history" / "RACE";
+        for (const char* const data : {"one", "two", "three", "four", "five", "six"}) check(save_as(save, kept, data), "a save");
+        const HANDLE held = CreateFileW((kept / "3").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold a copy");
+        check(save_as(save, kept, "seven") && save_as(save, kept, "eight") && text(rr7::read_whole_file(save / "DATA")) == "eight", "the saves are written");
+        SaveChanges back(save);
+        back.write("DATA", 0, u8("older"), 5, true);
+        std::string why;
+        check(!back.commit(kept, &why, true) && text(rr7::read_whole_file(save / "DATA")) == "eight", "but not one that must find its copy the newest");
+        CloseHandle(held);
+        check(rr7::settle_save_history(kept, 5) && copies_hold(kept, 9) == Held{"seven", "six", "five", "four", "three"} && leftovers(kept) == 0, "let go, the copies are in order, none lost");
+        // A save that can't be written, tried again and again: it pushes no copy out.
+        const HANDLE locked = CreateFileW((save / "DATA").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        for (int n = 0; n < 2; ++n) check(!save_as(save, kept, "nine", &why), "a save held by another program");
+        CloseHandle(locked);
+        check(copies_hold(kept, 9) == Held{"eight", "seven", "six", "five", "four"}, "it is kept once, however often it is tried");
+    }
+#endif
 
     std::error_code ignored;
     stdfs::remove_all(root, ignored);

@@ -19,8 +19,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongConsumer;
 
@@ -104,15 +106,28 @@ final class DocumentTree {
     static String needs(ContentResolver resolver, Uri tree, String folder) throws IOException {
         boolean image = false;
         for (Entry entry : children(resolver, tree, folder)) image |= !entry.folder && entry.name.toLowerCase(java.util.Locale.ROOT).contains(".iso");
-        return DiscNeeds.problem(path -> has(resolver, tree, folder, path), image);
+        // (Each folder is listed once: a cloud folder's app takes its time over every one.)
+        Map<String, List<Entry>> listed = new HashMap<>();
+        return DiscNeeds.problem(path -> has(resolver, tree, folder, path, listed), image);
     }
 
-    private static boolean has(ContentResolver resolver, Uri tree, String folder, String path) throws IOException {
+    // The game's folder in the one chosen (DiscNeeds.discFolder).
+    static String discFolder(ContentResolver resolver, Uri tree, String chosen) throws IOException {
+        List<String> inside = new ArrayList<>();
+        for (Entry entry : children(resolver, tree, chosen)) if (entry.folder && inside.size() < 200) inside.add(entry.id);
+        return DiscNeeds.discFolder(chosen, inside, folder -> {
+            stopIfAsked();
+            return has(resolver, tree, folder, "PS3_GAME", new HashMap<>());
+        });
+    }
+
+    private static boolean has(ContentResolver resolver, Uri tree, String folder, String path, Map<String, List<Entry>> listed) throws IOException {
         int slash = path.indexOf('/');
         String name = slash < 0 ? path : path.substring(0, slash);
-        for (Entry entry : children(resolver, tree, folder)) {
+        if (!listed.containsKey(folder)) listed.put(folder, children(resolver, tree, folder));
+        for (Entry entry : listed.get(folder)) {
             if (!DiscNeeds.is(entry.name, name)) continue;
-            if (slash < 0 || (entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1)))) return true;
+            if (slash < 0 || (entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1), listed))) return true;
         }
         return false;
     }
@@ -132,6 +147,7 @@ final class DocumentTree {
             String at = pending.pop();
             if (!seen.add(at)) throw new IOException("A folder points back to one of its parents.");
             for (Entry entry : children(resolver, tree, at)) {
+                if (at.equals(folder) && DiscNeeds.leftOut("", entry.name)) continue;
                 if (entry.folder) pending.push(entry.id);
                 else all += Math.max(entry.size, 0);
             }
@@ -152,6 +168,7 @@ final class DocumentTree {
             Folder at = pending.pop();
             if (!seen.add(at.id)) throw new IOException("A folder points back to one of its parents: " + at.path.getFileName());
             List<Entry> entries = children(resolver, tree, at.id);
+            entries.removeIf(entry -> DiscNeeds.leftOut(at.place, entry.name));
             Set<String> names = new HashSet<>();
             for (Entry entry : entries)
                 if (!names.add(DiscNeeds.name(at.place, entry.name))) throw new IOException("The chosen folder contains two entries named " + entry.name + ".");

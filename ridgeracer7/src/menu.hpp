@@ -32,6 +32,7 @@
 #include "qilin/host/menu_shortcut.hpp"
 #include "banner.hpp"
 #include "machine.hpp"
+#include "save_screens.hpp"
 #include "save_files.hpp"
 #include "save_zip.hpp"
 #include "settings.hpp"
@@ -47,8 +48,11 @@
 struct ImDrawList;
 struct ImFont;
 union SDL_Event;
+enum ImGuiKey : int;
 
 namespace rr7 {
+
+class MenuPads;  // (menu_pads.hpp: not here, as it has ImGui with it)
 
 // The settings written on the file worker's thread (qilin/host/file_worker.hpp), not the caller's: the main loop polls
 // the window and presents, and the write's sync stopped the picture each time F3, F11, the window's size or closing the
@@ -82,9 +86,12 @@ public:
     void pause_for(const std::string& why);
     // The game's Delete Data: the menu opens at the screen for it (savedata.cpp's delete_screen), and closes as the player goes
     // back. Each pass of the main loop.
+    void look_for_screens();
     void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
+    void two_play_begin();  // the split screen's two: whose controller is whose
     void notify(const std::string& text, uint64_t ms = 20000);
+    void unsay(const std::string& text);  // (that notice alone)
     // Why the game stands still, beside that until the next call; "": it goes on.
     void pause_note(const std::string& why);
     // The game is drawn more carefully than usual after its graphics driver stopped (graphics_care.hpp): the Display page says so,
@@ -100,7 +107,7 @@ public:
     // the settings and what the program knows of the machine). `source` gives the game's last picture (RGBA8, its size)
     // or false when there is none yet; the main loop calls frame_shown() after each new one is shown.
     void set_frame_source(std::function<bool(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height)> source) { frame_source_ = std::move(source); }
-    void frame_shown();
+    void frame_shown(uint64_t flips);  // `flips`: the game's so far, without the pictures made between them
     // As F9 does (RR7_CAPTURE, a development aid, asks so at a flip).
     void request_capture();
 
@@ -119,9 +126,18 @@ private:
     void draw_hint();
     void draw_banner();
     void save_recovery();
+    void list_zips();
+    void take_zips();
     void screenshot();
+    std::string details();
     void copy_details();
     bool key_bound(const char* name) const;
+    // Escape, Android's Back and a controller's Start with a list, a question, a field or a slider in use, or the controls
+    // being moved: they close that, not the menu. True: done.
+    bool close_what_is_on_top();
+    ImGuiKey back_button() const;         // the controller's that goes back: B (Circle), or Cross on a console set so
+    bool answered_no(const char* label);  // a question's first answer, the one that loses nothing, by every way back too
+    std::string close_label() const;
     uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);
     bool take_capture_frame();
     void finish_capture();
@@ -130,6 +146,11 @@ private:
     // Fingers: the controller drawn on the screen (touch_controls.hpp), and the menu itself (menu_touch.hpp).
     bool finger(const SDL_Event& e);
     bool controller_connected() const;
+    bool controller_in_use() const;
+    void menu_controllers();
+    std::unique_ptr<MenuPads> menu_pads_;
+    void pedals();
+    const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now
     bool update_touch();        // once a picture: whether any of it shows
     void menu_finger_input();   // the menu's finger to ImGui, before its frame
@@ -147,6 +168,7 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
     unsigned scaled_for_ = 0;
+    unsigned zoom(unsigned set) const;  // the menu's size, percent, with this in the settings
     VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
@@ -160,7 +182,14 @@ private:
     uint64_t times_drawn_at_ = 0;
     void overlay_use();
     bool capture_stuck_ = false;
+    void opened();         // the game's frames have stopped: the menu is there
+    void say_at_start();
+    struct Over {
+        bool hint = false, times = false;
+    };
+    Over over_picture(bool banner);  // which of the hint and F3's times are drawn beside what else is
     Banner banner_;
+    float banner_height_ = 0;  // the notice over the open menu's foot, whose last rows scroll clear of it
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
     std::string width_refused_;
     uint64_t opening_since_ = 0;
@@ -172,6 +201,7 @@ private:
     std::vector<SaveCopy> save_copies_;
     SaveZips save_zips_;  // (saves brought in a zip: save_zip.hpp)
     std::optional<size_t> zip_asked_;  // the one the player is asked about
+    bool zips_wanted_ = false;  // the file worker is still looking at them
     std::vector<std::string> restores_asked_;
     bool save_copies_read_ = false;
     std::string restore_note_, data_note_;
@@ -179,6 +209,25 @@ private:
     DeleteScreen deletion_;
     uint64_t deletion_answered_ = 0;  // its id, once the player has answered it
     bool deleting_ = false, deletion_back_ = false;
+    // The list to pick a save from, and the system's own question, each in place of the pages too, until it is answered.
+    PickScreen pick_;
+    SystemDialog dialog_;
+    uint64_t pick_answered_ = 0, dialog_answered_ = 0;
+    bool picking_ = false, asking_ = false, screens_drawn_ = false;
+    std::string pick_name_, pick_label_;
+    void look_for_pick();
+    void look_for_dialog();
+    void draw_pick();
+    void draw_dialog();
+    void begin_screen(const char* name);
+    bool backed_out();       // B, newly pressed, with no question up
+    void room_for_notice();  // a screen's last rows scroll clear of a notice over its foot
+    void leave_pick();       // the game's list answered with nothing, where nobody can see it any more
+    void not_drawn();        // the menu can't be drawn from now on
+    // The console's fonts behind the menu's own, as far as `text` needs them; whether all of it can be shown then.
+    bool can_show(const std::string& text);
+    size_t fonts_tried_ = 0;
+    bool box_asked_ = false;  // a question the fonts can't show is the computer's message box's
     std::string delete_save_;         // the one asked about
     bool delete_games_own_ = false;
     double delete_asked_at_ = 0;      // when, on ImGui's clock
@@ -230,16 +279,38 @@ private:
     const bool touch_device_ = false;
 #endif
     bool touch_last_ = false;       // the player's last input was a finger's
+    bool pad_last_ = false;         // ... or a controller's, and which one's
+    bool pad_menu_ = false;         // the menu was opened by one: it says which buttons work it
+    // The game's own rate, for F3 beside the pictures made between its own: over the last second or so.
+    uint64_t rate_from_ms_ = 0, rate_from_flips_ = 0;
+    double game_fps_ = 0;
+    bool page_free_ = false, page_back_ = false;  // as the last picture of the page ended: LB and RB, and B, were the page's
+    int page_ = 0, page_asked_ = -1;              // the page shown, and the one a button asks for (until it's there)
+    // The display the window was on, until the player says that they see the new one: it goes back by itself.
+    std::string display_before_;
+    uint64_t display_until_ = 0;
+    std::string window_was_on_;  // (not always the one the settings name: dragged to another)
+    void display_back();
+    std::string window_display() const;
+    // What waits for the next start: as the game has it, and as it was when the menu opened.
+    Settings started_;
+    std::string waiting_at_open_;
+    std::string waiting() const;
+    std::vector<std::string> sound_devices_;
+    bool sound_devices_read_ = false;
+    void time_zone_row();
     bool finger_menu_ = false;      // the menu was opened by one: laid out for fingers until it closes
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool finger_sized_ = false;     // the style is
     uint64_t touch_try_until_ = 0;  // the controls shown over the menu while their settings change
-    std::string note_;           // said under the table (what moved where)
+    std::string note_;           // said in the table, at the row it is of (what moved where)
+    int note_row_ = -1;
     // What the file worker's jobs have to say (a failed save, where a capture went), shown by tick().
     struct Mailbox {
         std::mutex mutex;
         std::string text;
         uint64_t ms = 0;
+        std::optional<SaveZips> zips;  // (list_zips)
     };
     std::shared_ptr<Mailbox> mail_ = std::make_shared<Mailbox>();
 };

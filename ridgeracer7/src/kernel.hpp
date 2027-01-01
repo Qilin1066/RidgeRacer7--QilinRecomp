@@ -25,12 +25,18 @@ inline constexpr uint64_t kEagain = 0x80010001u, kEinval = 0x80010002u, kEnosys 
 
 // The id of the guest thread this host thread runs.
 uint32_t current_thread();
-void set_current_thread(uint32_t id);
+// (`name`: what the game or its program calls it, for the lists and reports; kept: a copy.)
+void set_current_thread(uint32_t id, const char* name = nullptr);
+// The calling thread's name: the guest thread's, else the host's (qilin/rt/thread_name.hpp); "" where it has none.
+const char* current_thread_name();
 
 // Where each guest thread is, for the watch (a development aid: with RR7_WATCH=<seconds> in the
 // environment, after that long the runtime prints what system function each thread is inside, and stops).
 // `what` is a name that lives for ever, or null on the way out; `number` a system call's, `from` the caller's address.
-void thread_enters(const char* what, uint32_t number, uint32_t from);
+// `first`: the call's first argument, for most calls that wait the object they wait for.
+void thread_enters(const char* what, uint32_t number, uint32_t from, uint32_t first = 0);
+// An SPU program's thread, which makes no such calls: what it waits in (a name that lives for ever), or null once it goes on.
+void thread_waits_in(const char* what);
 // The Cpu of the guest thread this host thread runs (for the fault report), or null.
 void set_current_cpu(const Cpu* cpu);
 const Cpu* current_cpu();

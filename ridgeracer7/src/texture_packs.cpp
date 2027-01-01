@@ -419,6 +419,11 @@ void TexturePacks::keep_within_budget() {
     free_later(std::move(gone));
 }
 
+void TexturePacks::give_back() {
+    // (Freed by the next update, as a batch begins: this comes at a flush, which may be in the middle of a draw that is to copy one.)
+    budget_ = std::max(std::min(budget_, held_bytes_) / 2, std::min(budget_, kLeastHeld));
+}
+
 void TexturePacks::free_later(std::vector<std::unique_ptr<PackImage>> images) {
     if (images.empty()) return;
     {
@@ -513,6 +518,17 @@ bool TexturePacks::retry_dump(const std::string& name) {
     return n && retry_dump(*n);
 }
 
+// The replacement asked for last first: what is drawn now. (In the order asked for, a course's came after all those of the menus
+// and the course before it that were still waiting, and its road was the game's own for as long.) Dumps, one after another, when
+// no replacement waits.
+TexturePacks::Job TexturePacks::next_job() {
+    const auto last = std::find_if(queue_.rbegin(), queue_.rend(), [](const Job& job) { return !job.save; });
+    const auto at = last == queue_.rend() ? queue_.begin() : std::prev(last.base());
+    Job job = std::move(*at);
+    queue_.erase(at);
+    return job;
+}
+
 void TexturePacks::run() {
     for (;;) {
         std::optional<ScanRequest> scan;
@@ -528,8 +544,7 @@ void TexturePacks::run() {
             if (!spent.empty()) continue;
             scan = std::exchange(scan_request_, std::nullopt);
             if (!scan) {
-                job = std::move(queue_.front());
-                queue_.pop_front();
+                job = next_job();
             }
         }
         if (scan) {

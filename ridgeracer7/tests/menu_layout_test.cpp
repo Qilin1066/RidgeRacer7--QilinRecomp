@@ -2,6 +2,8 @@
 // phone's, a tablet's and a computer's size: no row wider than the window, no window past the screen's
 // edge or under a phone's cutout. A failure names the size, the language and the page. Built twice:
 // ridgeracer7_menu_layout_phone_test has QILIN_MENU_HANDHELD, a phone's or tablet's pages.
+#include <cmath>
+
 #include "../src/menu.cpp"
 
 #include <cstring>
@@ -46,12 +48,24 @@ int Display::player_of(uint32_t) const { return 2; }
 void Display::reset_player_order() {}
 std::string Display::test_wheel_force(uint32_t, bool) { return {}; }
 void Display::stop_wheel_force_test() {}
-bool Display::focused() const { return true; }
+uint32_t Display::last_pad() const { return 0; }
+bool Display::pads_used_within(uint64_t) const { return false; }
+std::vector<SDL_Gamepad*> Display::menu_pads() const { return {}; }
+std::vector<std::string> Display::unusable_pads() const { return {"Wireless Controller is connected, but its buttons aren't known here: a gamecontrollerdb.txt with a line for it, in the game's data folder, makes it work."}; }
+std::vector<PadShown> Display::pads_shown() const { return {shown_wheel(0, 1, 1, 0)}; }
+bool Display::has_joystick() const { return true; }
+PedalStep pedals_at = PedalStep::off;
+void Display::learn_pedals(bool on) { pedals_at = on ? PedalStep::let_go : PedalStep::off; }
+PedalStep Display::pedal_step() const { return pedals_at; }
+std::string Display::learnt_pedals() const { return "the pedals"; }
+bool in_front = true;
+bool Display::focused() const { return in_front; }
 bool Display::cursor_hidden() const { return false; }
 bool Display::fsr_available() const { return true; }
 double Display::refresh_hz() const { return 144.0; }
 std::vector<std::string> Display::monitors() const { return {"DELL U2723QE", "LG TV"}; }
-void Display::move_to(const std::string&) {}
+std::string moved_to;
+void Display::move_to(const std::string& to) { moved_to = to; }
 bool Display::fullscreen() const { return impl_->fullscreen; }
 void Display::set_fullscreen(bool on) { impl_->fullscreen = on; }
 void Display::set_picture(const Picture&) {}
@@ -64,12 +78,26 @@ namespace rr7 {
 void request_pause(bool, PauseFor) {}
 bool held_at(HoldPoint) { return true; }
 void wait_for_flip(std::chrono::nanoseconds) {}
+#if defined(_WIN32) || defined(__APPLE__)  // (phone.hpp has it inline elsewhere)
+namespace phone {
+bool sparing() { return false; }
+}  // namespace phone
+#endif
+int sounds_played = 0;
+void play_test_sound() { ++sounds_played; }
 void renderer_set_anisotropy(uint32_t) {}
 void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
 uint32_t renderer_render_scale() { return 1; }
 uint32_t renderer_scale_for(uint32_t) { return 1; }
-void renderer_try_scale_again() {}
+std::string system_name() { return "Windows 10.0.26100"; }
+std::string processor_name() { return "Some Processor"; }
+std::string processor_kinds() { return ""; }
+bool two_players_now() { return false; }
+int scale_tries = 0;
+void renderer_try_scale_again() { ++scale_tries; }
+GameInfo console;  // (no fonts of a console's, but where the test is told of some)
+const GameInfo& game() { return console; }
 float renderer_widescreen() { return 1.0f; }
 bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
@@ -85,6 +113,27 @@ bool delete_screen(DeleteScreen& shown) {
     shown = deletion;
     return true;
 }
+PickScreen pick;  // the game's list to pick from, and its question: shown while their id isn't 0
+SystemDialog question;
+std::vector<std::string> pick_answers;
+std::vector<int32_t> dialog_answers;
+// (As savedata.cpp: with nobody to draw it the save at the cursor is taken.)
+void pick_screen_drawn(bool can) {
+    if (!can && pick.id) pick_answers.push_back(pick.saves[pick.cursor].name), pick.id = 0;
+}
+bool pick_screen(PickScreen& shown) {
+    if (pick.id && shown.id != pick.id) shown = pick;
+    return pick.id != 0;
+}
+void answer_pick_screen(uint64_t, const std::string& name) { pick_answers.push_back(name), pick.id = 0; }
+bool dialogs_drawn = false;
+void system_dialog_drawn(bool can) { dialogs_drawn = can; }
+bool system_dialog(SystemDialog& shown) {
+    if (!question.id || !dialogs_drawn) return false;
+    shown = question;
+    return true;
+}
+void answer_dialog(uint64_t, int32_t button) { dialog_answers.push_back(button), question.id = 0; }
 void answer_delete_screen(uint64_t id, const std::string& save) {
     if (id == deletion.id) deletion_answers.push_back(save);
 }
@@ -122,10 +171,11 @@ struct MenuLayoutTest {
         style.ScaleAllSizes(1.25f * screen.dpi);
         menu.open_ = menu.save_copies_read_ = true;
         menu.save_copies_ = {{"BLUS30001-SYSTEM", 1, "BLUS30001-SYSTEM, replaced 2026-12-24 18:03:22", {}}, {"BLUS30001-SYSTEM", 2, "BLUS30001-SYSTEM, replaced 2026-12-23 21:15:02", {}}};
-        menu.save_zips_ = {{{"BLJS10001GAME", "BLJS10001GAME, in ridgeracer7-saves.zip, dated 2026-12-30 18:04:06", "2026-12-24 18:03:22", {}},
-                             {"BLJS10001GAME", "BLJS10001GAME, in savedata.zip, dated 2026-12-31 09:10:12", "2026-12-24 18:03:22", {}}},
+        const std::string words = "Play Data, User, 120.5km/74.9mi (BLJS10001GAME)", here = words + ", saved 2026-12-24 18:03:22";
+        menu.save_zips_ = {{{"BLJS10001GAME", words + ", in ridgeracer7-saves.zip, packed 2026-12-22 18:04:06", here, true, true, {}, {}},
+                             {"BLJS10001GAME", words + ", in savedata.zip, saved 2026-12-31 09:10:12", here, false, false, {}, {}}},
                             {"old.zip can't be used: it is damaged, or wasn't copied whole."}};
-        menu.zip_asked_ = 0;
+        menu.zip_asked_ = 0, menu.zips_wanted_ = true;
         menu.restores_asked_ = {"BLUS30001-SYSTEM"};
         menu.note_ = "Pad LB moved here from L3 (left stick, pressed).";
         menu.restore_note_ = "Asked: quit the game and start it again. What you save until then is kept as a copy too.";
@@ -228,6 +278,10 @@ struct MenuLayoutTest {
         asked("a save to delete");
         menu.deletion_ = {2, {}, "The save BLUS30001REPLAY01 couldn't be deleted (another program may have it open): it is as it was."};
         page("Delete saves, none", {}, &Menu::draw_deletion);
+        menu.pick_ = {1, true, {{"A", "A new save", true}, {"BLUS30001REPLAY01", "Replay Data, a long course's name in it, 2:31.123 (BLUS30001REPLAY01), saved 2026-12-22 18:04:05", false}}, 1};
+        page("Pick a save", {}, &Menu::draw_pick);
+        menu.dialog_ = {1, "There isn't enough free space on the hard disk. 2048 KB more are needed to save the game's data. Go on without saving?", true};
+        page("The console asks", {}, &Menu::draw_dialog);
         ::ImGui::DestroyContext();
     }
 
@@ -338,6 +392,458 @@ struct MenuLayoutTest {
         ++drawn;
     }
 
+    // The way back: what is on top closes first, by Escape, Start and B, and B on a page goes back to the game; the shoulders
+    // turn the pages; a notice lies over the open menu; a display nobody said they see is left again; and what the rows say.
+    void ways_back() {
+        Settings s = default_settings();
+        s.menu_language = 1;
+        qilin::host::Display display({});
+        std::mutex queue;
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Ridge Racer 7", queue);
+        qilin::text::choose_language(1);
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        ::ImGui::GetStyle().FontScaleMain = 1.25f;
+        menu.open_ = menu.save_copies_read_ = menu.focus_next_ = true;
+        const ImGuiContext& g = *::ImGui::GetCurrentContext();
+        bool notice = false;
+        const auto frames = [&](int count) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                menu.draw_menu();
+                if (notice) menu.draw_banner();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true), frames(2);
+            io.AddKeyEvent(key, false), frames(2);
+        };
+        const auto item = [&](const char* label) {  // on the page shown
+            ImGuiID id = 0;
+            auto& bars = ::ImGui::GetCurrentContext()->TabBars;
+            for (int b = 0; b < bars.GetMapSize(); ++b)
+                if (auto* bar = bars.TryGetMapData(b); bar && menu.page_ < bar->Tabs.Size) id = ImHashStr(qilin::widgets::named(label).c_str(), 0, bar->Tabs[menu.page_].ID);
+            return id;
+        };
+        const auto use = [&](const char* label) { ::ImGui::ActivateItemByID(item(label)), frames(3); };
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the way back: %s\n", what), ++failures;
+        };
+        frames(4);
+        tap(ImGuiKey_GamepadR1);
+        expect(menu.page_ == 1, "RB shows the next page");
+        tap(ImGuiKey_GamepadL1), tap(ImGuiKey_GamepadL1);
+        expect(menu.page_ == 2, "LB the one before, and round");
+        tap(ImGuiKey_GamepadR1);
+        expect(menu.page_ == 0 && !menu.close_asked_, "and on to the first");
+        const struct { int page; const char* button; } kQuestions[] = {{0, "Back to the defaults"}, {1, "Back to the default picture settings"}};
+        for (const auto& [page, button] : kQuestions) {
+            while (menu.page_ != page) tap(ImGuiKey_GamepadR1);
+            for (const ImGuiKey key : {ImGuiKey_GamepadFaceRight, ImGuiKey_Escape}) {
+                use(button);
+                expect(g.OpenPopupStack.Size == 1, "the question opens");
+                tap(ImGuiKey_GamepadR1);
+                expect(menu.page_ == page, "no page is turned behind a question");
+                tap(key);
+                expect(g.OpenPopupStack.Size == 0 && !menu.close_asked_, "B and Escape leave a question, and only that");
+            }
+            use(button);
+            expect(menu.close_what_is_on_top(), "Start and Android's Back close a question");
+            frames(3);
+            expect(g.OpenPopupStack.Size == 0 && menu.open_ && !menu.close_what_is_on_top(), "and then the menu");
+        }
+#if !defined(QILIN_MENU_HANDHELD)
+        use("Display");
+        expect(g.OpenPopupStack.Size == 1, "the displays' list opens");
+        tap(ImGuiKey_GamepadFaceRight);
+        expect(g.OpenPopupStack.Size == 0 && !menu.close_asked_, "B closes a list, not the menu");
+#endif
+        // A notice is in front of the menu, also after a click on it.
+        notice = true, menu.banner_.say("A save couldn't be written.", SDL_GetTicks(), 600000), frames(2);
+        ::ImGui::SetWindowFocus("Settings"), frames(2);
+        expect(g.Windows.back() == ::ImGui::FindWindowByName("##banner"), "a notice is in front of the open menu");
+        use("Back to the default picture settings");
+        expect(g.Windows.back() != ::ImGui::FindWindowByName("##banner"), "but not of a question");
+        tap(ImGuiKey_Escape), notice = false, menu.banner_height_ = 0;
+        // A display nobody said they see.
+        s.monitor = "TV", menu.display_before_ = "", menu.window_was_on_ = "Desk", menu.display_until_ = SDL_GetTicks() + 60000;
+        tap(ImGuiKey_GamepadFaceRight);
+        expect(!menu.close_asked_, "B doesn't leave while a display waits for its answer");
+        menu.display_back();
+        expect(s.monitor.empty() && qilin::host::moved_to == "Desk" && !menu.display_until_, "the window is back where it was, and the setting as it was");
+        qilin::host::moved_to.clear(), menu.display_back();
+        expect(qilin::host::moved_to.empty(), "once");
+        // "Best" looks at the resolution anew, which the card may have refused for a while.
+        scale_tries = 0, use("Best");
+        expect(scale_tries == 1 && s.render_resolution == 2, "Best asks for its resolution again");
+        // What the Game page's rows do.
+        while (menu.page_ != 2) tap(ImGuiKey_GamepadR1);
+        s.time_zone = 0, use("-##zone");
+        expect(s.time_zone == -15, "the time zone's - is a quarter of an hour");
+        use("As the computer");
+        expect(s.time_zone == kComputerTimeZone, "the computer's own time zone can be chosen");
+        use("As the computer");
+        const ComputerTimeZone here = computer_time_zone();
+        expect(s.time_zone == here.standard + here.summer, "and another begins where that is");
+        use("Play a sound");
+        expect(sounds_played == 1, "a sound to hear the settings by");
+        expect(menu.sound_devices_read_, "the page asks for the sound devices");
+        const auto words = [&](const char* what) {  // whether the next frame says it
+            bool said = false;
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::LogToBuffer(99), menu.draw_menu();
+            said = std::string_view(g.LogBuffer.c_str()).contains(what);
+            ::ImGui::LogFinish(), ::ImGui::Render();
+            return said;
+        };
+        s.nickname = "MyPS3", use("Console's nickname");
+        io.AddInputCharacter(0xE9), frames(2);
+        expect(words("the console's names have no other letters"), "a letter the names can't have is said");
+        io.AddKeyEvent(ImGuiMod_Ctrl, true), tap(ImGuiKey_A), io.AddKeyEvent(ImGuiMod_Ctrl, false), frames(2);
+        io.AddInputCharacter('a'), frames(2), tap(ImGuiKey_Backspace);
+        expect(s.nickname == "MyPS3", "a name typed and taken away again is the one before");
+        tap(ImGuiKey_Enter), tap(ImGuiKey_Escape);
+        menu.close_asked_ = false;
+        menu.started_ = s, s.language = s.language == "german" ? "french" : "german", s.nickname = "Other";
+        expect(menu.waiting() == "The game's language, Console's nickname", "what waits for the next start is named");
+        // A binding that moved says so in the row it was asked from, and which control is left with none.
+        while (menu.page_ != 0) tap(ImGuiKey_GamepadR1);
+        s.inputs(1).clear(), s.inputs(1).push_back({Binding::kKey, 0, "P"}), menu.capture_ = menu.note_row_ = 0;
+        menu.bind({Binding::kKey, 0, "P"});
+        expect(s.inputs(1).empty() && menu.note_.find("has nothing to press it now.") != std::string::npos, "a control left without any is named");
+        menu.capture_ = -1, menu.wait_release_ = false, frames(2);
+        menu.close_asked_ = false, qilin::host::in_front = false, tap(ImGuiKey_GamepadFaceRight), tap(ImGuiKey_GamepadR1);
+        expect(!menu.close_asked_ && menu.page_ == 0, "not pressed for another window");
+        qilin::host::in_front = true, frames(2), tap(ImGuiKey_GamepadFaceRight);
+        expect(menu.close_asked_, "B on a page goes back to the game");
+        // Closed and opened again, the page's buttons are its own only once it has been seen without them held.
+        menu.page_free_ = menu.page_back_ = true, menu.close();
+        expect(!menu.page_free_ && !menu.page_back_, "a closed menu keeps no button of its page");
+        menu.close_asked_ = false, menu.page_free_ = menu.page_back_ = true, menu.opened();
+        expect(!menu.page_free_ && !menu.page_back_ && !menu.sound_devices_read_, "an opened one has none yet, and asks for the sound devices anew");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true), frames(3);
+        expect(!menu.close_asked_, "B held as it opens doesn't close it");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(2);
+        // What lies over the picture beside what.
+        s.performance_overlay = true, menu.hint_ = true, menu.hint_until_ = 0;
+        expect(!menu.over_picture(false).times && !menu.over_picture(false).hint, "F3's box and the hint aren't over the open menu");
+        menu.close(), menu.hint_ = true, menu.hint_until_ = 0;
+        expect(!menu.over_picture(true).hint && menu.hint_until_ > SDL_GetTicks() && menu.over_picture(true).times, "the hint waits for a notice, and has its whole time after it");
+        expect(menu.over_picture(false).hint, "then it is there");
+        menu.hint_ = false, s.performance_overlay = false;
+        // F3's own rate: 40 flips in the last second.
+        SDL_Delay(2), menu.rate_from_ms_ = 1, menu.rate_from_flips_ = 100;
+        while (SDL_GetTicks() < 1001) SDL_Delay(10);
+        menu.rate_from_ms_ = SDL_GetTicks() - 1000, menu.frame_shown(140);
+        expect(menu.game_fps_ > 35 && menu.game_fps_ < 41, "F3 has the game's own rate");
+        // The sound kept off from the last time.
+        menu.ok_ = true, menu.banner_.say("", 0, 0), s.muted = true, menu.say_at_start();
+        expect(menu.banner_.note(SDL_GetTicks()).starts_with("The sound is off") && !menu.banner_.any(SDL_GetTicks() + 4100), "the start says for a moment that the sound is off");
+        menu.banner_.say("", 0, 0), s.muted = false, menu.say_at_start();
+        expect(!menu.banner_.any(SDL_GetTicks()), "and nothing when it is on");
+        menu.open_ = true;
+        // The words.
+        expect(shown_key_name("\xD0\xAF").empty() && shown_key_name("\xC3\x89") == "\xC3\x89" && shown_key_name(nullptr).empty(), "a key whose name the font can't show has its place's");
+        expect(time_zone_words(-300) == "UTC-5:00" && time_zone_words(345) == "UTC+5:45" && time_zone_words(-15) == "UTC-0:15", "the time zone as the world writes it");
+        expect(named_device("TV", {"Desk"}) == "TV (not connected)" && named_device("Desk", {"Desk"}) == "Desk", "a device that isn't there is said to be away");
+        // The explanations' grey against the menu (94% of it) over a white picture: 4.5 to 1 is what small words need.
+        ImGuiStyle style;
+        menu_colours(style);
+        const auto light = [](float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
+        const float behind = light(1.0f - style.Colors[ImGuiCol_WindowBg].w * (1.0f - style.Colors[ImGuiCol_WindowBg].x));
+        expect((light(style.Colors[ImGuiCol_TextDisabled].x) + 0.05f) / (behind + 0.05f) >= 4.5f, "the explanations are light enough to read");
+        // A list is as wide as the value it shows.
+        io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame();
+        ::ImGui::SetNextWindowSize(ImVec2(700, 300)), ::ImGui::Begin("a list");
+        const char* const kLong[] = {"A value with so many words that the box cut its end off"};
+        int value = 0;
+        (void)qilin::widgets::Combo("Short", &value, kLong, 1);
+        expect(::ImGui::GetItemRectSize().x >= ::ImGui::CalcTextSize(kLong[0]).x + ::ImGui::GetFrameHeight(), "a list shows its whole value");
+        ::ImGui::End(), ::ImGui::Render();
+        ::ImGui::DestroyContext();
+        ++drawn;
+    }
+
+    // What is said of the players, and to a report; the menu's size on a television.
+    void words() {
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the menu's words: %s\n", what), ++failures;
+        };
+        const std::vector<std::string> alike = numbered({"Pad", "Wheel", "Pad"});
+        expect(alike == std::vector<std::string>{"Pad (1)", "Wheel", "Pad (2)"}, "two alike are numbered");
+        TwoSeats seats = two_seats(alike, {1, 1, 2}, false, false);
+        expect(seats.first == "Pad (1)" && seats.second == "Pad (2)", "each player's own controller");
+        seats = two_seats({"Pad"}, {2}, false, false);
+        expect(seats.first == "the keyboard" && seats.second == "Pad", "player one on the keyboard");
+        expect(two_seats({"Pad"}, {2}, true, false).first == "the steering wheel" && two_seats({"Pad"}, {2}, false, true).first == "the touch controls", "a wheel, the screen");
+
+#if defined(QILIN_MENU_HANDHELD)
+        expect(menu_zoom(100, 1, 2752, 2064, false) == 100, "a tablet's menu doesn't grow");
+#else
+        expect(menu_zoom(100, 1, 3840, 2160, true) == 200 && menu_zoom(100, 1, 3840, 2160, false) == 150, "a 4K picture where no scale is reported");
+        expect(menu_zoom(100, 1, 1440, 2560, false) == 100 && menu_zoom(100, 1, 1080, 1920, true) == 100, "a screen on its side");
+        // 100% chosen on a 4K screen stays 100% (and one more), whatever was set before.
+        expect(menu_zoom(kept_menu_size(100, menu_zoom(100, 1, 3840, 2160, false)), 1, 3840, 2160, false) == 101, "the player's own 100%");
+#endif
+        expect(kept_menu_size(100, 100) == 100 && kept_menu_size(120, 150) == 120, "other sizes are kept as chosen");
+        expect(menu_zoom(100, 1, 2560, 1440, false) == 100 && menu_zoom(100, 1, 1920, 1080, true) == 100 && menu_zoom(100, 1, 1280, 720, true) == 100, "no other display changes");
+        expect(menu_zoom(100, 1.5f, 3840, 2160, false) == 100 && menu_zoom(120, 1, 3840, 2160, true) == 120, "nor one with a scale, nor the player's own size");
+
+        // The .zip files in the data folder are looked at on the file worker: the window goes on while it is busy.
+        {
+            Settings quiet = default_settings();
+            std::mutex held, queue_lock;
+            qilin::host::Display display({});
+            const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("rr7-zips-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(folder);
+            std::ofstream(folder / "x.zip") << "no zip";
+            Menu menu(display, quiet, folder, queue_lock);
+            held.lock();
+            qilin::host::file_worker().post([&] { const std::lock_guard wait(held); });
+            menu.list_zips(), menu.take_zips();
+            expect(menu.zips_wanted_ && menu.save_zips_.refused.empty(), "the window doesn't wait for the .zip files");
+            held.unlock();
+            qilin::host::file_worker().wait();
+            menu.zip_asked_ = 0;
+            menu.take_zips();
+            expect(!menu.zips_wanted_ && menu.save_zips_.refused.size() == 1 && !menu.zip_asked_, "and lists them once they are read");
+            std::error_code error;
+            std::filesystem::remove_all(folder, error);
+        }
+        // The report, from the menu.
+        Settings s = default_settings();
+        s.muted = true;
+        std::mutex queue;
+        qilin::host::Display display({});
+#if defined(_WIN32)
+        const std::string data = "D:/Some Name/rr7";
+#else
+        const std::string data = "/media/Some Name/rr7";
+#endif
+        Menu menu(display, s, std::filesystem::path(data), queue);
+        const char* const home = std::getenv(
+#if defined(_WIN32)
+            "USERPROFILE"
+#else
+            "HOME"
+#endif
+        );
+        const std::string file = std::string(home ? home : "") + "/shot.png";
+        menu.banner_.say("Screenshot saved: " + file, 0, 5000);
+        menu.banner_.say("Captured for a report: " + data + "/captures/capture-1.tar", 0, 5000);
+        console.title_id = "BLUS30001";
+        const std::string text = menu.details();
+        for (const char* each : {"Disc: BLUS30001", "System: Windows 10.0.26100", "Processor: Some Processor", "Memory: ", "Render resolution: ", "Aspect ratio: ", "Controllers: ", "Two play: no",
+                                 "Frame times: ", "Screenshot saved: "})
+            expect(text.contains(each), each);
+        expect(!text.contains("Some Name") && text.contains("<data folder>/captures/capture-1.tar"), "nor the name over the data folder");
+        expect(!home || !*home || !text.contains(home), "no folder of the player's");
+        console = {};
+        ++drawn;
+    }
+
+    // The controllers on ImGui's own queue of events: what a stick, a wheel or another window's presses do to the menu.
+    void pads() {
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+        io.DisplaySize = ImVec2(1280, 800);
+        MenuPads pads;
+        MenuPad pad;
+        bool front = true;
+        float dead = 0.45f;
+        const auto frame = [&] {
+            pads.feed(io, {&pad, 1}, front, dead);
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::Render();
+        };
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the menu's controllers: %s\n", what), ++failures;
+        };
+        constexpr uint32_t a = 1u << SDL_GAMEPAD_BUTTON_SOUTH, b = 1u << SDL_GAMEPAD_BUTTON_EAST, down = 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0.4f;
+        for (int i = 0; i < 300; ++i) frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight), "a stick at rest within its dead zone");
+        pad.buttons = a, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false), "A counts in the frame it is pressed");
+        expect(::ImGui::GetCurrentContext()->InputEventsQueue.Size == 0, "and no event waits");
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0.9f, pad.buttons = 0, frame();
+        expect(::ImGui::IsKeyDown(ImGuiKey_GamepadLStickRight), "pushed past it it moves");
+        pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = 0, dead = 0.25f, frame();
+        // Another window in front.
+        front = false, pad.buttons = b;
+        for (int i = 0; i < 60; ++i) frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight), "B pressed for another window");
+        front = true, frame(), frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight), "nor still held as the game comes to the front");
+        pad.buttons = 0, frame(), pad.buttons = b, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false), "pressed again it counts");
+        // A wheel, turned and with a pedal at rest in the middle.
+        pad = {down, {}, true}, pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = -0.8f, pad.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = 0.5f, frame();
+        expect(!::ImGui::IsKeyDown(ImGuiKey_GamepadLStickLeft) && !::ImGui::IsKeyDown(ImGuiKey_GamepadR2), "a wheel's axes move nothing");
+        expect(::ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown) && (io.BackendFlags & ImGuiBackendFlags_HasGamepad), "its D-pad does");
+        pad.buttons = a, frame();
+        expect(::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false), "and its buttons");
+        ::ImGui::DestroyContext();
+        ++drawn;
+    }
+
+    // What the game asks by a list or a question of the console's, by a controller.
+    void screens() {
+        Settings s = default_settings();
+        s.menu_language = 1;
+        qilin::host::Display display({});
+        std::mutex queue;
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Ridge Racer 7", queue);
+        qilin::text::choose_language(1);
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        void (Menu::*draw)() = &Menu::draw_pick;
+        const auto frames = [&](int count) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                (menu.*draw)();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true), frames(2);
+            io.AddKeyEvent(key, false), frames(2);
+        };
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the game's screens: %s\n", what), ++failures;
+        };
+        const auto come_up = [&] {
+            menu.close_asked_ = false, menu.look_for_screens();
+            expect(menu.opening_, "the screen opens");
+            menu.opened(), frames(5);
+        };
+        menu.ok_ = true;
+        const std::vector<PickableSave> saves{{"ONE", "One", false}, {"TWO", "Two", false}, {"NEW", "A new save", true}};
+        pick = {1, false, saves, 1}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers == std::vector<std::string>{"TWO"} && menu.close_asked_, "the first press loads the one the game's cursor is on");
+        menu.close();
+        expect(pick_answers.size() == 1, "answered once");
+        pick = {2, true, saves, 1}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 1 && ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 1, "writing over a save asks first");
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 1 && ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 0, "No first");
+        tap(ImGuiKey_GamepadFaceDown), tap(ImGuiKey_GamepadDpadRight), tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 2 && pick_answers.back() == "TWO", "and then writes over it");
+        menu.close();
+        pick = {3, true, saves, 2}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(pick_answers.size() == 3 && pick_answers.back() == "NEW", "a new one is written without a question");
+        menu.close();
+        pick = {4, false, saves, 0}, come_up();
+        tap(ImGuiKey_GamepadFaceRight);
+        expect(menu.close_asked_ && pick_answers.size() == 3, "B goes back");
+        menu.close();
+        expect(pick_answers.size() == 4 && pick_answers.back().empty(), "which the game is told");
+        draw = &Menu::draw_dialog;
+        question = {1, "Go on?", true}, come_up();
+        tap(ImGuiKey_GamepadFaceDown);
+        expect(dialog_answers == std::vector<int32_t>{1} && menu.close_asked_, "the first press says Yes");
+        menu.close();
+        question = {2, "Go on?", true}, come_up();
+        tap(ImGuiKey_GamepadDpadRight), tap(ImGuiKey_GamepadFaceDown);
+        expect(dialog_answers.size() == 2 && dialog_answers.back() == 2, "the second answer says No");
+        menu.close();
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
+        question = {3, "Go on?", true}, come_up();
+        expect(!menu.close_asked_, "B held since before it came up answers nothing");
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(2), tap(ImGuiKey_GamepadFaceRight);
+        menu.close();
+        expect(dialog_answers.size() == 3 && dialog_answers.back() == 2, "B is No");
+        question = {4, "Saved.", false}, come_up(), tap(ImGuiKey_GamepadFaceRight), menu.close();
+        expect(dialog_answers.size() == 4 && dialog_answers.back() == 1, "and OK where that is the one answer");
+        // Under the game's word on its network, that there is nothing to repair; not under another.
+        const auto said = [&](const char* what) {
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::LogToBuffer(99), menu.draw_dialog();
+            const bool there = std::string_view(::ImGui::GetCurrentContext()->LogBuffer.c_str()).contains(what);
+            ::ImGui::LogFinish(), ::ImGui::Render();
+            return there;
+        };
+        question = {11, "A PLAYSTATION\xC2\xAENetwork connection is required in order to continue.", false}, come_up();
+        expect(said("Nothing is wrong with your connection"), "the network's message has the port's line");
+        menu.close(), question = {12, "There is not enough space on the hard disk.", false}, come_up();
+        expect(!said("Nothing is wrong with your connection"), "another message hasn't");
+        menu.close();
+        // Behind another window nothing is answered.
+        question = {5, "Go on?", true}, come_up();
+        qilin::host::in_front = false, tap(ImGuiKey_GamepadFaceRight);
+        expect(!menu.close_asked_, "B pressed for another window leaves the question");
+        qilin::host::in_front = true;
+        // A notice has its room below the last rows.
+        const auto content = [&](const char* name) { return ::ImGui::FindWindowByName(name)->ContentSize.y; };
+        const float dialog_rows = content("##the console asks");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##the console asks") >= dialog_rows + 120, "the question scrolls clear of a notice");
+        menu.close(), menu.banner_height_ = 0;
+        draw = &Menu::draw_pick, pick = {5, true, saves, 1}, come_up();
+        const float pick_rows = content("##pick a save");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##pick a save") >= pick_rows + 120, "the list to pick from too");
+        draw = &Menu::draw_deletion, menu.banner_height_ = 0, menu.deletion_ = {77, {{"A", "A", false}}, ""}, frames(3);
+        const float delete_rows = content("##delete saves");
+        menu.banner_height_ = 120, frames(3);
+        expect(content("##delete saves") >= delete_rows + 120, "and the one to delete from");
+        menu.banner_height_ = 0, draw = &Menu::draw_pick;
+        // The driver is lost with the list open, and there is no menu any more: nothing is written over.
+        pick_answers.clear(), menu.not_drawn(), menu.look_for_screens();
+        expect(pick_answers == std::vector<std::string>{""} && !menu.open_ && !menu.picking_, "a list nobody can see any more writes over nothing");
+        // Nor one that came while the pages were open.
+        menu.ok_ = menu.open_ = true, menu.look_for_screens(), pick = {6, true, saves, 1}, pick_answers.clear();
+        menu.look_for_screens(), menu.not_drawn(), menu.look_for_screens();
+        expect(pick_answers == std::vector<std::string>{""}, "nor one that wasn't drawn yet");
+        // A question in letters no font here has is the computer's box's, and the next is the menu's again.
+        menu.ok_ = true, question = {6, "\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B", true};
+        menu.look_for_screens();
+        expect(!menu.opening_ && !dialogs_drawn, "a question that would be question marks is left to the computer's box");
+        question = {7, "Continuer \xC3\xA0 jouer ?", true}, menu.look_for_screens();
+        expect(menu.opening_ && dialogs_drawn, "the next is drawn here");
+        menu.close(), question = {};
+        // (By hand: RR7_TEST_FONTS=<dev_flash>.)
+        if (const char* const fonts = std::getenv("RR7_TEST_FONTS")) {
+            console.flash = fonts, menu.fonts_tried_ = 0;
+            expect(menu.can_show("\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B"), "Japanese with the console's fonts");
+            expect(menu.can_show("\xD0\x94\xD0\xB0 \xEA\xB3\x84\xEC\x86\x8D \xE8\xBF\x99"), "Russian, Korean and Chinese");
+            draw = &Menu::draw_dialog, question = {8, "\xE7\xB6\x9A\xE3\x81\x91\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B", true}, come_up();
+            expect(menu.asking_ && ::ImGui::GetIO().Fonts->Sources.Size > 1, "drawn by the menu with them");
+            menu.close(), console.flash.clear();
+        }
+        // The pedals, as the steps come.
+        menu.ok_ = true, draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
+        qilin::host::pedals_at = qilin::host::PedalStep::gas, frames(1);
+        expect(!menu.pedal_note_ && s.wheel_pedals.empty(), "nothing is set half-way");
+        qilin::host::pedals_at = qilin::host::PedalStep::done, frames(1);
+        expect(s.wheel_pedals == "the pedals" && qilin::host::pedals_at == qilin::host::PedalStep::off, "the pedals shown are kept");
+        menu.close();
+        ::ImGui::DestroyContext();
+        ++drawn;
+    }
+
     // The menu, just opened, and its question answer the first press of a key or of a controller's button, the question
     // with its first answer, whatever opened it and whatever the mouse did before; what was held as the menu came up
     // presses nothing.
@@ -365,10 +871,11 @@ struct MenuLayoutTest {
         style.ScaleAllSizes(1.25f * 1.0f);
         menu.open_ = menu.save_copies_read_ = true;
         menu.save_copies_ = {{"BLUS30001-SYSTEM", 1, "BLUS30001-SYSTEM, replaced 2026-12-24 18:03:22", {}}, {"BLUS30001-SYSTEM", 2, "BLUS30001-SYSTEM, replaced 2026-12-23 21:15:02", {}}};
-        menu.save_zips_ = {{{"BLJS10001GAME", "BLJS10001GAME, in ridgeracer7-saves.zip, dated 2026-12-30 18:04:06", "2026-12-24 18:03:22", {}},
-                             {"BLJS10001GAME", "BLJS10001GAME, in savedata.zip, dated 2026-12-31 09:10:12", "2026-12-24 18:03:22", {}}},
+        const std::string words = "Play Data, User, 120.5km/74.9mi (BLJS10001GAME)", here = words + ", saved 2026-12-24 18:03:22";
+        menu.save_zips_ = {{{"BLJS10001GAME", words + ", in ridgeracer7-saves.zip, packed 2026-12-22 18:04:06", here, true, true, {}, {}},
+                             {"BLJS10001GAME", words + ", in savedata.zip, saved 2026-12-31 09:10:12", here, false, false, {}, {}}},
                             {"old.zip can't be used: it is damaged, or wasn't copied whole."}};
-        menu.zip_asked_ = 0;
+        menu.zip_asked_ = 0, menu.zips_wanted_ = true;
         menu.restores_asked_ = {"BLUS30001-SYSTEM"};
         menu.note_ = "Pad LB moved here from L3 (left stick, pressed).";
         menu.restore_note_ = "Asked: quit the game and start it again. What you save until then is kept as a copy too.";
@@ -451,13 +958,18 @@ int main() {
     constexpr Screen kScreens[] = {{"phone", 2280, 1080, 2.75f}, {"tablet", 2048, 1488, 2.0f}, {"small tablet", 1280, 800, 1.33f}};
 #else
     // A small window, a handheld computer, a large monitor at 150%.
-    constexpr Screen kScreens[] = {{"960x720", 960, 720, 1.0f}, {"1280x800", 1280, 800, 1.0f}, {"4K", 3840, 2160, 1.5f}};
+    constexpr Screen kScreens[] = {{"960x720", 960, 720, 1.0f}, {"1280x800", 1280, 800, 1.0f}, {"4K", 3840, 2160, 1.5f},
+                                   {"1280x800, the menu at 150%", 1280, 800, 1.5f}, {"1920x1080, the menu at 200%", 1920, 1080, 2.0f}};
 #endif
     rr7::MenuLayoutTest test;
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
     test.first_press();
     test.deleting();
+    test.ways_back();
+    test.screens();
+    test.pads();
+    test.words();
     (void)qilin::host::wait_for_files();  // (the settings the Display page saved, as the game's own end waits for them)
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;

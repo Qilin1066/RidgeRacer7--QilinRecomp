@@ -149,6 +149,18 @@ void profile_report();
 // Where each guest thread is (inside which system call, or out of which last), one log line a thread, as RR7_WATCH
 // says it: for a start that has shown no picture for a while (main.cpp's watchdog).
 void log_guest_threads();
+// All there is to say of a game that stands still, in the log: log_guest_threads, spurs_report and the RSX's wait. On a thread of
+// its own, waited for three seconds at most: a lock one of them takes may be held by what stands still.
+void log_where_all_are();
+// SPURS's side of it: each taskset's tasks, running and waiting for a signal, and the event flags the game waits on (spurs.cpp).
+void spurs_report();
+// The calling host thread's number for the system (0 where it isn't used), and, for one that is in the game's own code, the
+// lifted functions it is in, " at 00012345, under 00023456, ..." (the innermost first; those it is under are read off its
+// stack, where one that has returned since may still be): it is stopped for a moment. Windows; elsewhere empty (host_profile.cpp).
+uint32_t host_thread_id();
+std::string places_in_game(uint32_t host_thread);
+// The lifted function a host address is in, or 0 (fault.cpp: from the table report_faults is given).
+uint32_t lifted_function_of_host(uintptr_t address);
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
@@ -178,6 +190,8 @@ void spu_report();
 uint32_t lifted_function_at(uint32_t address);
 // The name of the program's import by its index in the import table (its stub's slot), for RR7_TRACE's file.
 std::string import_name(uint32_t index);
+// The program's bytes from a guest address to the end of its segment there, or 0: outside it (machine.cpp).
+uint64_t program_room(uint32_t address);
 // Whether report_faults has run: from then on a fault on a page made unreadable with guest_protect goes to renderer_fault.
 bool faults_handled();
 // The host's page size, and guest pages [from, to) (page-aligned) made unreadable, or readable and writable again.
@@ -221,6 +235,7 @@ void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> op
 // The sound's loudness, 0 to 100%, or silent (the settings' volume, and mute_unfocused): any thread; the mixer takes it
 // up before its next block.
 void set_audio_volume(unsigned percent, bool muted);
+bool audio_muted();
 // Both sides to both ears, loud moments quieter and quiet ones louder, and the sides' balance, -100 (left) to 100.
 void set_audio_shape(bool mono, bool night, int balance);
 // Sound kept queued for the device beyond the usual, 0 to 100 ms (the settings' extra_latency): any thread, at any time.
@@ -242,6 +257,17 @@ int32_t console_summer_time_minutes();
 // is waiting to be shown (its text, and its buttons: 1 yes and no, 2 OK); and the player's answer (1 yes or OK, 2 no, 3 escaped).
 uint64_t take_dialog(std::string& text, uint32_t& buttons);
 void answer_dialog(uint64_t id, int32_t button);
+// The same for a window that draws it over the game's picture, where a controller answers it too. system_dialog_drawn(true)
+// once it can (take_dialog then has none to give; not with RR7_ANSWER, whose answers are take_dialog's caller's), false as
+// it no longer can. system_dialog: whether one waits for the player, and which; false once it is answered or the game has
+// taken it away. answer_dialog answers it.
+struct SystemDialog {
+    uint64_t id = 0;
+    std::string text;
+    bool yes_no = false;  // else OK alone
+};
+void system_dialog_drawn(bool can);
+bool system_dialog(SystemDialog& shown);
 // The screen for deleting saves (savedata.cpp: the game's Delete Data), for the window's thread to show: whether the game
 // waits at one, and what is on it, `shown` changed only when that did (a save deleted: another id). Answered with the name of
 // the save to delete, once the player has said yes to it, or "" to go back to the game.
@@ -319,6 +345,9 @@ std::filesystem::path savedata_folder(const std::filesystem::path& hdd);
 // time ("": nothing); from any thread. savedata.cpp.
 std::string take_save_note();
 [[noreturn]] void exit_process(int code);
+// The program has begun to end (the window goes now): from here on it may take twenty seconds in all, or four and a half where
+// the system ends it by itself soon (exit_limit.hpp). exit_process calls it too, for the ends with nothing before it.
+void begin_end(int code = 0);
 // The system ends the program itself in a few seconds (an app closed in the background): exit_process waits less.
 void little_time_left();
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.

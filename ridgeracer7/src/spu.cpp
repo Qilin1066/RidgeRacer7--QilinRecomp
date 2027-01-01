@@ -72,8 +72,11 @@
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
+#include "pause.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "qilin/rt/spu.hpp"
 #include "qilin/rt/spu_fp.hpp"
 #include "spu_image.hpp"
@@ -646,7 +649,9 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
         if (!t.inbox_count) {
             let_go(t);
             waiting(t);
+            thread_waits_in("its mailbox, which the game writes");
             wait_marked(t.arrived, lock, [&] { return t.inbox_count != 0; });
+            thread_waits_in(nullptr);
             woken(t);
         }
         return t.pop_incoming();
@@ -713,7 +718,9 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
         Event event;
         let_go(t);
         waiting(t);
+        thread_waits_in("an event queue");
         const uint64_t result = queue ? receive_event(queue, event) : kEinval;
+        thread_waits_in(nullptr);
         woken(t);
         const std::lock_guard lock(t.mutex);
         t.inbox_count = 0;
@@ -740,7 +747,9 @@ void native_call(Spu& s, uint32_t target, uint32_t pc) {
     case 0: end_program(t, false, 0);
     case 2:
         let_go(t);
+        thread_waits_in("its SPURS signal");
         spurs_task_wait_signal(t.setup);
+        thread_waits_in(nullptr);
         s.r[3] = SpuReg{};
         return;
     default: fatal("SPURS task %s calls the kernel with %u, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), call, pc);
@@ -794,7 +803,7 @@ void run_program(Thread& t) {
 #endif
 
 void run_thread(Thread& t) {
-    set_current_thread(t.id);
+    set_current_thread(t.id, t.name.c_str());
     if (t.task) {
         // A task's program is loaded here, on the thread that runs it, as an SPU loads its own after the game has gone on:
         // the game's thread that started it needn't copy it, and the copy is in this processor's caches.
@@ -885,8 +894,61 @@ private:
             // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
             wake.host->work.notify_one();
         } else if (wake.make) {
+            make_host();
+        }
+    }
+    // One more thread. The system refuses it where it is short of memory or threads for a while: then those there are take the
+    // task as they end theirs, and the keeper asks again. (The first, and the keeper's: without them the game stops.)
+    void make_host() {
+        const bool first = made_.load(std::memory_order_relaxed) == 0;
+        if (first) qilin::rt::needed_thread("the SPU's tasks", [this] { return std::thread([this] { keep(); }); }).detach();
+        int error = 0;
+        GuestThread thread = first ? GuestThread([this] { host(); }) : GuestThread::if_given([this] { host(); }, 1, &error);
+        if (thread.joinable()) {
+            thread.detach();
+            made_.fetch_add(1, std::memory_order_relaxed);
             g_task_hosts.fetch_add(1, std::memory_order_relaxed);
-            GuestThread([this] { host(); }).detach();
+            return;
+        }
+        refusal_.store(error, std::memory_order_relaxed);
+        if (!refused_.exchange(true, std::memory_order_relaxed))
+            qilin::rt::log("the system gives no more threads for the SPU's tasks (%s): they go on with the %u there are, and it is asked again (close other programs)",
+                           std::strerror(error), made_.load(std::memory_order_relaxed));
+        Wake wake;
+        {
+            const std::lock_guard lock(mutex_);
+            waking_ = false;
+            short_ = true;
+            if (!idle_.empty()) wake = next_to_wake();  // (one that had no task while this one was asked for)
+        }
+        keeper_.notify_one();
+        rouse(wake);
+    }
+    // After a refusal, for as long as a task has no thread: asks ten times a second. The threads there are may all wait for
+    // what that very task is to send: nobody would have asked again, and the game stood still without a word. So with none of
+    // them taking a task for five seconds either, it stops and says why. (Not while the game is paused.)
+    void keep() {
+        qilin::rt::name_this_thread("SPU tasks' keeper");
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            keeper_.wait(lock, [&] { return short_; });
+            uint64_t taken = taken_;
+            for (int in_vain = 0; !tasks_.empty();) {
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                const bool paused = pause_requested();
+                lock.lock();
+                if (tasks_.empty()) break;
+                if (taken_ != taken || paused) in_vain = 0, taken = taken_;
+                else if (++in_vain >= 50)
+                    fatal("the host won't start a thread with a %zu-byte stack: %s (%zu SPU tasks wait for one)", kGuestStackBytes,
+                          std::strerror(refusal_.load(std::memory_order_relaxed)), tasks_.size());
+                const Wake wake = next_to_wake();
+                lock.unlock();
+                rouse(wake);
+                lock.lock();
+            }
+            short_ = false;
         }
     }
     // The next task, waited for if there is none; `woken`: this thread was woken (or made) for one.
@@ -908,6 +970,7 @@ private:
             }
             task = std::move(tasks_.front());
             tasks_.pop_front();
+            ++taken_;
             wake = next_to_wake();
         }
         rouse(wake);
@@ -915,6 +978,7 @@ private:
     }
     void host() {
         Host& self = *new Host;  // (its thread never ends)
+        qilin::rt::name_this_thread("SPU tasks");
         const bool profiled = profile_asked();
         if (profiled) profile_work_thread(self.program);
         for (bool woken = true;; woken = false) {
@@ -931,8 +995,14 @@ private:
         }
     }
 
+    std::atomic<unsigned> made_{0};    // the threads there are
+    std::atomic<bool> refused_{false};  // one wasn't had: said once
+    std::atomic<int> refusal_{0};       // why
     std::mutex mutex_;
     std::deque<std::shared_ptr<Thread>> tasks_;  // started, and no thread's yet
+    uint64_t taken_ = 0;                         // tasks a thread has had
+    std::condition_variable keeper_;
+    bool short_ = false;                         // the keeper is to ask
     std::vector<Host*> idle_;                    // the threads waiting, the last to wait last
     bool waking_ = false;                        // a thread is on its way for a task: true whenever there is one in tasks_
 };

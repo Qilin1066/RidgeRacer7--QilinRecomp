@@ -33,6 +33,7 @@
 #include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
 #endif
 
+#include "blit_down.hpp"
 #include "computer.hpp"
 #include "fault_retry.hpp"
 #include "texture_forms.hpp"
@@ -49,6 +50,7 @@
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
 #include "rsx_state.hpp"
+#include "spare_memory.hpp"
 #include "texture_packs.hpp"
 #include "turns.hpp"
 #include "fsr3/fsr3_fg.hpp"
@@ -551,7 +553,8 @@ constexpr uint32_t kBatchesInFlight = 3;               // submitted and not wait
 // integrated GPU's, or a discrete GPU's whole memory open to the CPU); else in the CPU's, which the GPU reads across the bus.
 // Never read by the CPU (it may be write-combined). Either way written in place: nothing is staged and copied.
 bool g_arenas_shared = false;  // (the arenas are in memory the GPU and the CPU share: arena_buffer)
-host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
+// (`or_not`: none, its `buffer` null, where there is no memory for it: for what can be done without.)
+host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size, bool or_not = false) {
     constexpr VkBufferUsageFlags usage =
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     constexpr VkMemoryPropertyFlags shared = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -571,6 +574,11 @@ host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     };
     const auto in_cpu_memory = [&](VkBuffer made) {
         if (made) vkDestroyBuffer(gpu.device, made, nullptr);
+        if (or_not) {
+            const host::Buffer b = spare_buffer(gpu, size, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (b.buffer) tell(false);
+            return b;
+        }
         tell(false);
         return host::Buffer::host_visible(gpu, size, usage);
     };
@@ -672,21 +680,6 @@ struct RunKeyHash {
         return static_cast<size_t>(h ^ (h >> 33));
     }
 };
-// A buffer in the GPU's own memory, for vertices copied into it (the CPU never writes it).
-host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
-    host::Buffer b;
-    b.size = size;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = size, bci.usage = usage;
-    host::check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    host::check(host::when_memory_is_short([&] { return vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory); }), "vkAllocateMemory");
-    host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
-    return b;
-}
 // Their places, in blocks (at most kMostBlocks): where the arenas are in memory the GPU and the CPU share, of that memory,
 // a run converted straight into its place; else in the GPU's own memory, a run converted into the arena as before and
 // copied from there into its place ahead of the batch's draws, once. (In the CPU's memory, which a discrete GPU without a
@@ -709,27 +702,47 @@ public:
     };
     std::optional<Place> take(const host::Gpu& gpu, VkDeviceSize size) {
         if (size > kBlockBytes / 4) return std::nullopt;  // (a run that large is left to the arena)
-        for (size_t i = 0; i <= blocks_.size(); ++i) {
-            if (i == blocks_.size()) {
-                if (blocks_.size() >= kMostBlocks) return std::nullopt;
-                blocks_.push_back(Block{g_arenas_shared ? arena_buffer(gpu, kBlockBytes)
-                                                   : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
-                                        BlockSpace(kBlockBytes)});
-            }
-            if (const auto at = blocks_[i].space.take(whole(size), kAlign)) return Place{static_cast<int32_t>(i), *at};
+        size_t without = blocks_.size();  // (the first with no memory: one let go of, or not to be had before)
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            if (!blocks_[i].memory.buffer) without = std::min(without, i);
+            else if (const auto at = blocks_[i].space.take(whole(size), kAlign)) return Place{static_cast<int32_t>(i), *at};
         }
-        return std::nullopt;
+        if (without == kMostBlocks) return std::nullopt;
+        if (without == blocks_.size()) blocks_.emplace_back();
+        if (!make(gpu, blocks_[without])) return std::nullopt;
+        const auto at = blocks_[without].space.take(whole(size), kAlign);
+        return at ? std::optional<Place>(Place{static_cast<int32_t>(without), *at}) : std::nullopt;
     }
     void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, whole(size)); }
+    // The blocks nothing is in, back to the system (a place is given back only once no batch in flight reads it).
+    void let_go(const host::Gpu& gpu) {
+        for (Block& b : blocks_)
+            if (b.memory.buffer && b.space.empty()) b.memory.destroy(gpu), b.memory = {};
+    }
     VkBuffer buffer(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.buffer; }
     uint8_t* at(int32_t block, VkDeviceSize offset) const { return static_cast<uint8_t*>(blocks_[static_cast<size_t>(block)].memory.mapped) + offset; }
 
 private:
     struct Block {
         host::Buffer memory;
-        BlockSpace space;
+        BlockSpace space{kBlockBytes};
     };
-    std::vector<Block> blocks_;  // (never freed: the runs come and go within them)
+    // (What is kept here is only kept so as not to be converted again: where there is no memory for it, the game ended, for want of
+    // what it does without when all the blocks are full. And it isn't asked for again at every draw.)
+    bool make(const host::Gpu& gpu, Block& b) {
+        if (wait_) return --wait_, false;
+        b.memory = g_arenas_shared ? arena_buffer(gpu, kBlockBytes, true)
+                                   : spare_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (b.memory.buffer) return true;
+        wait_ = kWaitTakes;
+        static bool said = false;
+        if (!std::exchange(said, true)) qilin::rt::log("the graphics memory is full: some vertices aren't kept there between frames, and are converted for each (slower, drawn the same)");
+        return false;
+    }
+    static constexpr uint32_t kWaitTakes = 20000;  // the runs that find no room before memory for a block is asked for again
+    uint32_t wait_ = 0;
+    std::vector<Block> blocks_;  // (the runs come and go within them; let go only where memory is short)
 };
 
 // The guest pages (4 KiB, by number) that the textures and kept runs found unchanged in a batch cover, a bit each: a
@@ -794,6 +807,9 @@ struct Fsr3State {
     using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // a surface's (Renderer::surfaces)
     int ready = -1;     // the upscaler and its inputs: -1 not tried yet, 0 not on this GPU, 1 made
     int fg_ready = -1;  // frame generation, likewise
+    // A scene it failed on (the graphics memory short for a moment, as the picture's size changed): its memory given back at the
+    // next flip and, once, tried again some flips later (fsr3_turn); failing again it is off for the run.
+    uint32_t failures = 0, retry_in = 0, good_since = 0;
     fsr3::Inputs inputs;
     // The settings, taken at each flip.
     float ratio = 0.0f, sharpness = 0.8f;
@@ -980,6 +996,7 @@ struct Renderer {
         VkImageView opaque = VK_NULL_HANDLE;  // alpha 1: a display buffer's X8R8G8B8 has no alpha
         float aspect = 16.0f / 9.0f;
         uint32_t lines = 0;  // raster height at the console's resolution
+        uint64_t flip = 0;   // the last it was one of (Renderer::flips)
     };
     std::array<FrameImage, 12> frames;  // Keep three flips with up to four pictures each.
     InterpolationCadence interpolation;
@@ -988,6 +1005,10 @@ struct Renderer {
     bool split_told = false;
     std::vector<SurfaceEntry*> screen_copies;  // (those with images)
     uint32_t next_frame = 0;
+    bool no_between = false;      // no memory for the pictures between the game's (no_pictures_between): none until they may be tried again
+    bool between_back = false;    // ...and what they had given back since (between_turn)
+    uint64_t frames_back = 0;     // the flip at which the window's pictures past the game's own are looked at once more (0: not)
+    OffFor between_off;           // those turned off: what they have is given back after a while (between_turn)
     VkCommandPool flip_pool = VK_NULL_HANDLE;
     VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
     VkFence flip_fence = VK_NULL_HANDLE;
@@ -1151,6 +1172,7 @@ struct Renderer {
     };
     std::array<FragmentBlock, 64> fragment_blocks;
     std::vector<uint32_t> fragment_words;
+    PackRoom pack_room;  // the replacements gone up in this flip's frame
     TexturePacks packs;  // replacements and dumps (texture_packs.hpp)
     // Texture images let go (a replacement of another size, or the original again), with the descriptor sets that held
     // them: freed once the batch that let them go is no longer in flight.
@@ -1161,6 +1183,8 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<RetiredTexture> retired_textures;
+    BlitDown stretch_aside;  // the picture a scene FSR 3 couldn't finish is stretched through (its own: without memory for it the blits by halves go on)
+    BlitDown blit_down;  // the pictures between a surface's and a texture much smaller (blit_down.hpp)
     // Textures' images let go as long unused (in no batch in flight, nor any set), destroyed a few at a flush.
     struct EvictedImage {
         host::Image image;
@@ -1254,10 +1278,12 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<Freed> kept_freed;
+    uint64_t most_texture_bytes = UINT64_MAX;     // what their images may take, past which those long unused go (most_texture_bytes)
     size_t most_textures = kMostTextures;         // less once the system has run out of memory (renderer_low_memory)
     unsigned giving_back = 0;                     // and until they are that few, and a look more, the memory they leave goes back to the system
     uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
     size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
+    uint32_t runs_back = 0;  // flushes for which the runs long unused are still let go of, the system having run out of memory
     bool kept_full = false;  // a run found no room in the batch being recorded
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     std::vector<SurfaceEntry*> relaid;      // the surfaces whose layout it changes (SurfaceEntry::layout)
@@ -1329,6 +1355,7 @@ struct Renderer {
     float wide_asked = 1.0f;   // (renderer_set_widescreen)
     PictureExtras extras;      // what else took of the graphics memory as scale_most was reckoned
     uint32_t scale_most = 4;   // the most the GPU's memory holds, as reckoned or found, since the settings were last changed
+    float wide_found = 4.0f;   // (and the widest picture)
     uint32_t scale_found = 4;  // ...as found while drawing: only the player's own choice asks for more again
     uint32_t memory_turn = 0, memory_over = 0;  // flips since the memory was last looked at, and how often it was too much in a row
     bool scale_short = false;  // an image at `scale` found no memory: one step less from the next flip
@@ -1802,6 +1829,7 @@ bool lazy_writeback() {
 // and not yet in guest memory. Threads that only touch guest memory wait for nothing: write_back_pages.
 std::atomic<int> g_inside{0};
 std::atomic<bool> g_low_memory{false};  // (renderer_low_memory)
+constexpr uint32_t kRunsBackFlushes = 1024;  // (Renderer::runs_back)
 thread_local bool t_inside = false;
 std::atomic<uint32_t> g_let_go{0};  // Renderers let go of
 uint32_t g_kept_of = 0;             // ...when renderer_kept_indices last gave a draw a list, which is one's own
@@ -2063,6 +2091,48 @@ VkFormat texel_format(const TextureLayout& t) {
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+// The textures no batch has had for long (none in flight has), the longest unused first, let go of until the cache is down by
+// `over_number` of them and by `over_bytes`, at most `most`: their images to be destroyed (evicted_images), and the kept sets that
+// held them freed. How many.
+size_t let_go_of_unused_textures(Renderer& r, size_t over_number, uint64_t over_bytes, size_t most) {
+    using Entry = std::pair<uint64_t, decltype(r.textures)::iterator>;  // (batches unused, the texture)
+    static std::vector<Entry> unused;  // (kept between: the RSX's thread)
+    unused.clear();
+    for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
+        if (r.flushes - it->second.used > kLongUnused) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
+    const size_t looked = std::min(unused.size(), most);
+    std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(looked), std::ranges::greater{}, &Entry::first);
+    static std::vector<UnusedTexture> longest;
+    longest.clear();
+    for (size_t i = 0; i < looked; ++i) longest.push_back({unused[i].first, unused[i].second->second.slot.bytes});
+    const size_t n = textures_to_let_go(longest, over_number, over_bytes);
+    static std::vector<VkImageView> gone;
+    gone.clear();
+    for (size_t i = 0; i < n; ++i) {
+        CachedTexture& t = unused[i].second->second;
+        unwatch(t, false);
+        if (t.image.view) gone.push_back(t.image.view);
+        r.evicted_images.push_back({std::move(t.image), t.slot});
+        r.textures.erase(unused[i].second);  // (the others' iterators stay good)
+    }
+    if (!n) return 0;
+    r.last_textures = {};
+    // (The kept texture sets that held them go too: unbound as long, so in no batch in flight.)
+    std::ranges::sort(gone);
+    if (!gone.empty())
+        std::erase_if(r.lasting_sets, [&](const auto& entry) {
+            const TextureSetKey& k = entry.first;
+            for (uint32_t i = 0; i < k.count; ++i)
+                if (std::ranges::binary_search(gone, k.views[i])) {
+                    vkFreeDescriptorSets(r.gpu->device, r.lasting_pool, 1, &entry.second.set);
+                    return true;
+                }
+            return false;
+        });
+    g_stats.evicted += n;
+    return n;
+}
+
 // The images of textures let go, at most `most` of them, destroyed and their places free again.
 void destroy_evicted(Renderer& r, size_t most) {
     for (; most && !r.evicted_images.empty(); --most) {
@@ -2073,11 +2143,27 @@ void destroy_evicted(Renderer& r, size_t most) {
     }
 }
 
+// Whether a texture pack's picture, read by now, goes up in this frame.
+bool pack_room(Renderer& r, const PackName& name) { return r.pack_room.holds(r.flips, r.packs.ready_bytes(name)); }
+static_assert(PackRoom::kMost <= TexturePacks::kLeastHeld);  // (a draw's pictures are all still held as they are copied)
+bool pack_ready(Renderer& r, const PackName& name) { return r.packs.ready(name) && pack_room(r, name); }
+
+// The pictures for a blit in these steps, there or made now (those too small let go of once no batch in flight uses them).
+bool blit_by_halves(Renderer& r, const HalfSteps& steps, BlitDown& through) {
+    return through.ready(*r.gpu, steps, [&](const host::Image& small) { r.retired_textures.push_back({small, {}, {}, r.flushes}); });
+}
+
 // The pools' blocks nothing is in, let go where memory is short (the RSX's thread only).
-void let_go_of_spares(Renderer& r) {
-    destroy_evicted(r, SIZE_MAX);
+// (`textures`: those long unused too, all of them: something else needs the memory now.)
+void let_go_of_empty_blocks(Renderer& r) {
+    r.vertex_keep.let_go(*r.gpu);
     r.texture_pool.let_go(*r.gpu);
     r.surface_pool.let_go(*r.gpu);
+}
+void let_go_of_spares(Renderer& r, bool textures = false) {
+    if (textures) let_go_of_unused_textures(r, SIZE_MAX, UINT64_MAX, SIZE_MAX);
+    destroy_evicted(r, SIZE_MAX);
+    let_go_of_empty_blocks(r);
 }
 
 host::Image texture_image(Renderer& r, const TextureLayout& t, TexturePool::Slot& slot) {
@@ -2093,7 +2179,7 @@ host::Image texture_image(Renderer& r, const TextureLayout& t, TexturePool::Slot
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    slot = r.texture_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    slot = r.texture_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r, true); });
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = im.format;
     if (t.float32) {
@@ -2226,10 +2312,19 @@ std::string renderer_vulkan_calls(double flips) {
 
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
+// The graphics driver stopped again and again (host::Gpu::care 2): what is drawn is the least there is, whatever the settings say. The
+// render resolution alone went down, and the pictures between, FSR 3's compute work, the wide picture and the sharper filtering went on,
+// each a load of its own on a driver at its end.
+std::atomic<bool> g_careful{false};
+static double interpolation_hz() { return g_careful.load(std::memory_order_relaxed) ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed); }
+// The same for what is drawn: none where there is no memory for them, so no draw is recorded for them either, and the index lists are kept.
+static double between_hz(const Renderer& r) { return r.no_between ? 0.0 : interpolation_hz(); }
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<uint32_t> g_scale_now{1};     // ...and as it is drawn (Renderer::scale, for any thread)
 std::atomic<float> g_wide_now{1.0f};       // the width as it is drawn (Renderer::wide, for any thread)
 std::atomic<uint32_t> g_scale_lowered{0};  // renderer_take_lowered_scale
+std::atomic<bool> g_width_lowered{false};  // renderer_take_lowered_width
+std::atomic<bool> g_fsr3_given_up{false};  // renderer_take_fsr3_given_up
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) {
     if (g_renderer) g_renderer->copy_sampled_surfaces = copy;
@@ -2261,8 +2356,9 @@ void renderer_expect_interpolation(double hz) { g_between_expected.store(hz > 12
 std::atomic<bool> g_in_front{true};
 void renderer_set_in_front(bool in_front) { g_in_front.store(in_front, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
+static uint64_t fsr3_options_now() { return g_careful.load(std::memory_order_relaxed) ? fsr3_options(0.0f, 0.8f, false) : g_fsr3_options.load(std::memory_order_relaxed); }
 static PictureExtras picture_extras() {
-    const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
+    const uint64_t options = fsr3_options_now();
     const bool generated = (options & kFsr3RatioMask) && (options & kFsr3FrameGeneration);
     return {(options & kFsr3RatioMask) != 0, generated, generated ? uint8_t{0} : g_between_expected.load(std::memory_order_relaxed)};
 }
@@ -2320,6 +2416,8 @@ static void say_scale_refused(const host::Gpu& gpu, uint32_t asked, uint32_t dra
     g_scale_refused.store(drawn, std::memory_order_relaxed);
 }
 uint32_t renderer_take_refused_scale() { return g_scale_refused.exchange(0, std::memory_order_relaxed); }
+bool renderer_take_fsr3_given_up() { return g_fsr3_given_up.exchange(false, std::memory_order_relaxed); }
+bool renderer_take_lowered_width() { return g_width_lowered.exchange(false, std::memory_order_relaxed); }
 uint32_t renderer_take_lowered_scale() { return g_scale_lowered.exchange(0, std::memory_order_relaxed); }
 std::atomic<bool> g_motion_blur{true};
 void renderer_set_motion_blur(bool on) { g_motion_blur.store(on, std::memory_order_relaxed); }
@@ -2399,10 +2497,13 @@ namespace {
 // A batch's arena made (again), `bytes` large, and its set 0 written on it: the arena's vertex constants (468 vec4) and a
 // fragment program's inline constants, each block at the draw's dynamic offset (the arena keeps room past each for the range:
 // renderer_draw). No batch in flight may be using it.
-void give_arena(Renderer& r, Renderer::Batch& b, VkDeviceSize bytes) {
+// (`or_not`: false where there is no memory for it, and the batch keeps the one it has.)
+bool give_arena(Renderer& r, Renderer::Batch& b, VkDeviceSize bytes, bool or_not = false) {
+    host::Buffer more;
+    if (or_not && !(more = arena_buffer(*r.gpu, bytes, true)).buffer) return false;
     const host::Gpu& gpu = *r.gpu;
     if (b.arena.buffer) b.arena.destroy(gpu);
-    b.arena = arena_buffer(gpu, bytes);
+    b.arena = or_not ? more : arena_buffer(gpu, bytes);
     b.small_batches = 0;
     // (Its first part touched now, a byte a page: the system gives such memory as it is first written, and a scene's first three
     // frames, each the first to fill an arena of its own, took 4,000 page faults a frame for it.)
@@ -2416,6 +2517,7 @@ void give_arena(Renderer& r, Renderer::Batch& b, VkDeviceSize bytes) {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, writes[i].pBufferInfo = &infos[i];
     }
     vkUpdateDescriptorSets(gpu.device, 2, writes, 0, nullptr);
+    return true;
 }
 // The pool of texture sets of the batch being recorded, made at its first.
 VkDescriptorPool batch_sets_pool(Renderer& r) {
@@ -2444,7 +2546,8 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     if (r->care) {
         r->marks = host::Buffer::host_visible(gpu, 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         std::memset(r->marks.mapped, 0, 8);
-        qilin::rt::log("renderer: drawing carefully, step %u of 2, as this graphics driver stopped before", r->care);
+        qilin::rt::log("renderer: drawing carefully, step %u of 2, as this graphics driver stopped before%s", r->care,
+                       r->care > 1 ? ": at the game's own resolution and 16:9, with no pictures in between, no FSR 3 and no extra texture filtering, whatever the settings say" : "");
     }
     const char* copy_surfaces = std::getenv("RR7_COPY_SURFACES");
     r->copy_sampled_surfaces = r->care || (copy_surfaces && *copy_surfaces && *copy_surfaces != '0');
@@ -2538,7 +2641,9 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         give_arena(*r, b, kArenaBytes);
     }
     uint32_t asked = r->scale_asked = g_render_scale.load(std::memory_order_relaxed);
-    const float wide = r->wide_asked = g_widescreen.load(std::memory_order_relaxed);
+    g_careful.store(gpu.care > 1, std::memory_order_relaxed);
+    r->wide_asked = g_widescreen.load(std::memory_order_relaxed);
+    const float wide = gpu.care > 1 ? 1.0f : r->wide_asked;
     const uint32_t max_image_side = std::min(gpu.properties.limits.maxImageDimension2D, gpu.properties.limits.maxFramebufferWidth);
     const auto features = [&](VkFormat format) {
         VkFormatProperties p{};
@@ -2548,7 +2653,10 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     // (Every Vulkan device blits the two colour formats, R8G8B8A8_UNORM and R32_SFLOAT, and filters the first. A depth format
     // needn't be blitted: AMD's drivers don't blit to one, and the render resolution and widescreen were refused there, #53.)
     // (A card that lost the device twice within two minutes draws the game's own size: the least work at a time.)
-    if (gpu.care > 1 && asked > 1) qilin::rt::log("the render resolution is 1x for now, as this graphics driver stopped again and again"), asked = 1;
+    if (gpu.care > 1) {
+        qilin::rt::log("the picture is the game's own for now, as this graphics driver stopped again and again: 1x, 16:9, no pictures between the game's, no FSR 3, the game's own filtering");
+        asked = 1;
+    }
     PictureSize fits = asked > 1 || wide > 1.0f ? fitting_picture(asked, wide, max_image_side) : PictureSize{};
     r->extras = picture_extras();
     if (fits.scale > 1) {
@@ -2590,6 +2698,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         const bool cpu = decode && *decode && *decode != '0';
         r->native_texels = cpu ? 0 : kNativeR8 | kNativeArgb | (gpu.texture_bc1 ? kNativeBc1 : 0) | (gpu.texture_bc2 ? kNativeBc2 : 0) | (gpu.texture_bc3 ? kNativeBc3 : 0);
         const uint32_t blocks = r->native_texels & kNativeBc;
+        r->most_texture_bytes = most_texture_bytes(graphics_memory(gpu), !blocks);
         qilin::rt::log("renderer: textures uploaded %s", cpu ? "decoded to RGBA8 (RR7_DECODE_TEXTURES)"
                        : blocks == kNativeBc ? "B8 as R8, linear A8R8G8B8 as stored, DXT1/3/5 as BC1/2/3 blocks, the rest decoded to RGBA8"
                        : blocks ? "B8 as R8, linear A8R8G8B8 as stored, those of DXT1/3/5 the GPU samples as BC1/2/3 blocks, the rest decoded to RGBA8"
@@ -2611,12 +2720,13 @@ void renderer_low_memory() { g_low_memory.store(true); }
 
 void renderer_note_loss() {
     for (unsigned waited = 0; g_inside.load() != 0 && waited < 1000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (!g_renderer || g_inside.load() != 0) return;
+    if (!g_renderer) return;
     const Renderer& r = *g_renderer;
     if (const std::string fault = host::device_fault(*r.gpu); !fault.empty()) qilin::rt::log("the graphics driver's own report of its fault: %s", fault.c_str());
-    if (!r.marks.mapped) return;
-    uint32_t begun = 0, ended = 0;
-    std::memcpy(&begun, r.marks.mapped, 4), std::memcpy(&ended, static_cast<const uint8_t*>(r.marks.mapped) + 4, 4);
+    if (g_inside.load() != 0) {  // (what it was drawing is still being written down)
+        qilin::rt::log("what was being drawn as the graphics device was lost can't be said: the game's drawing hasn't come back from the driver in a second");
+        return;
+    }
     const auto tell = [&](uint32_t number, const char* what) {
         if (!number || number > r.passes_begun || r.passes_begun - number >= r.passes.size()) return;
         const Renderer::Pass& p = r.passes[number % r.passes.size()];
@@ -2625,6 +2735,13 @@ void renderer_note_loss() {
                        static_cast<unsigned long long>(p.vertex_first), static_cast<unsigned long long>(p.fragment_first),
                        static_cast<unsigned long long>(p.vertex_last), static_cast<unsigned long long>(p.fragment_last));
     };
+    if (!r.marks.mapped) {
+        // (Which of them the GPU was at isn't known: that is asked of it only after a first loss.)
+        for (uint32_t back = std::min<uint32_t>(r.passes_begun, 6); back--;) tell(r.passes_begun - back, "among the last given to the GPU");
+        return;
+    }
+    uint32_t begun = 0, ended = 0;
+    std::memcpy(&begun, r.marks.mapped, 4), std::memcpy(&ended, static_cast<const uint8_t*>(r.marks.mapped) + 4, 4);
     if (begun != ended) tell(begun, "the GPU stopped inside");
     else tell(ended, "the GPU stopped outside any pass, after");
     qilin::rt::log("(%u passes were recorded in all; the GPU began %u and ended %u)", r.passes_begun, begun, ended);
@@ -2739,7 +2856,7 @@ void mark(Renderer& r, uint32_t word, uint32_t number) {
 void end_rendering(Renderer& r) {
     if (!r.rendering && !r.rendering_depth) return;
     vkCmdEndRendering(r.cmd), r.rendering = nullptr, r.rendering_depth = nullptr;
-    if (std::exchange(r.pass_marked, false)) mark(r, 1, r.passes_begun);
+    if (std::exchange(r.pass_marked, false) && r.marks.buffer) mark(r, 1, r.passes_begun);
     if (r.pass_key) note_pass(r);
     r.pass_key = 0, r.pass_unstored = r.pass_written = 0;
 }
@@ -3120,6 +3237,27 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard, Barr
     // image cleared to it on the GPU, with no staging buffer, conversion or copy.
     VkClearColorValue one_colour{};
     s.one_colour = !s.depth && one_colour_surface(s.desc, s.colour_word, one_colour);
+    // (A depth surface's likewise, where it is all at the nearest or the farthest, which a clear gives exactly. New ones are: through
+    // the staging buffer one took 80 MB at 4x, five bytes a pixel written by this thread, where depth isn't blitted.)
+    if (s.depth) {
+        std::memcpy(&s.colour_word, guest_memory() + s.desc.address, 4);
+        uint32_t host_word = 0;
+        uint8_t stencil = 0;
+        depth_row_to_host(guest_memory() + s.desc.address, &host_word, &stencil, 1, true);
+        host_word &= 0xffffffu;
+        if ((host_word == 0 || host_word == 0xffffffu) && all_of_word(s.desc, s.colour_word)) {
+            s.one_colour = true;
+            const VkClearDepthStencilValue value{host_word ? 1.0f : 0.0f, stencil};
+            const VkImageSubresourceRange whole{aspects(s), 0, 1, 0, 1};
+            move_surface(r, now, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false), now.give();
+            vkCmdClearDepthStencilImage(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &whole);
+            move_surface(r, ready_to_draw, s, ready);
+            const uint64_t read_ns = since(read_start);
+            ++g_stats.surface_reads, g_stats.surface_read_ns += read_ns, ++g_stats.one_colour_reads;
+            if (fresh) ++g_stats.fresh_reads, g_stats.fresh_read_ns += read_ns;
+            return;
+        }
+    }
     if (s.one_colour) {
         const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, s.layer, 1};
         move_surface(r, now, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false), now.give();
@@ -3203,6 +3341,26 @@ void surface_to_staging(VkCommandBuffer cmd, SurfaceEntry& s, uint32_t y0, uint3
     g_stats.copied_bytes += s.staging_bytes / s.desc.height * (y1 - y0);
 }
 
+void destroy_surface_image(Renderer& r, host::Image& im);
+// No memory for the pictures between the game's: none are drawn until the setting has been off (between_turn, which gives what they
+// have back at this very flip).
+void no_pictures_between(Renderer& r) {
+    if (std::exchange(r.no_between, true)) return;
+    r.between_back = false;
+    qilin::rt::log("renderer: no pictures between the game's from here on: no graphics memory for them");
+}
+// A surface's second image (its native one), and where there is no memory for it its first let go of too: without the other,
+// what is drawn there would go to guest memory at the wrong size.
+template <typename Make>
+void make_native(Renderer& r, SurfaceEntry& e, Make&& make) {
+    try {
+        e.native = make();
+    } catch (const LeftOut&) {
+        destroy_surface_image(r, e.image);
+        throw;
+    }
+}
+
 // A surface's image, as host::Image::create makes one but its memory from the surfaces' pool (Renderer::surface_pool):
 // its own if it is drawn into, else in a block (or its own, larger than a block's quarter). `cube`: six layers, its view
 // the cube.
@@ -3219,14 +3377,27 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
     if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         // (At a larger render resolution than the game's there is always a smaller one: the draw is left out, and the next frame
         // drawn a step smaller. The game ended here, and only its next start asked for less.)
-        const bool can_shrink = r.scale > 1;
-        if ((can_shrink && r.scale_short) || !r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); }, can_shrink)) {
+        // (Nor does the game need the pictures between its own, nor the reflections' six faces in one image.)
+        // (At the game's own resolution those go before the wide picture does.)
+        const bool can_shrink = r.scale > 1 || (r.wide > 1.0f && !r.replaying);
+        if ((can_shrink && r.scale_short) || !r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r, true); }, can_shrink || r.replaying || cube)) {
             im.destroy(gpu);
+            if (cube) return {};
+            if (!can_shrink) no_pictures_between(r), leave_out("no graphics memory for the pictures between the game's");
             r.scale_short = true;
             leave_out("no graphics memory for a %ux%u picture at %ux the game's resolution", width, height, r.scale);
         }
-    } else
-        r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    } else {
+        // (The smaller picture beside a larger one, for guest memory: without it the larger is of no use either.)
+        const auto slot = r.surface_pool.try_bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r, true); });
+        if (!slot) {
+            im.destroy(gpu);
+            if (r.scale == 1 && r.replaying) no_pictures_between(r);
+            else r.scale_short = true;
+            leave_out("no graphics memory for a %ux%u picture beside the one %ux the game's resolution", width, height, r.scale);
+        }
+        r.surface_slots[im.image] = *slot;
+    }
     // (One only copied to and from, SurfaceEntry::native, has no view: Vulkan allows none.)
     if (!(usage & ~VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT})) return im;
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3299,6 +3470,7 @@ void group_cube(Renderer& r) {
     auto cube = std::make_unique<SurfaceCube>();
     cube->image = surface_image(r, side, side, format,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, true);
+    if (!cube->image.image) return;  // (no memory for it: its faces go on being copied)
     std::array<host::Image, 6> layers;
     for (uint32_t k = 0; k < 6; ++k) {
         layers[k] = cube->image, layers[k].memory = VK_NULL_HANDLE;
@@ -3378,7 +3550,7 @@ void take_size(Renderer& r) {
         // (More is asked for: does the memory hold it? Where it doesn't, less from the start, and not after the game crawled.
         // What was found not to fit while it was drawn stays so until the player asks: what else takes memory comes and goes by itself,
         // on a phone that is hot for one, and the picture would go up and down with it.)
-        if (players) r.scale_found = 4;
+        if (players) r.scale_found = 4, r.wide_found = 4.0f;
         r.scale_asked = asked, r.wide_asked = asked_wide, r.scale_most = r.scale_found;
         const PictureSize wish = fitting_picture(std::min(asked, r.scale_most), asked_wide, r.image_most);
         if (wish.scale > 1 && r.care < 2 && picture_bytes(wish.scale, wish.wide, extras) > picture_bytes(r.scale, r.wide, r.extras)) {
@@ -3388,24 +3560,37 @@ void take_size(Renderer& r) {
         r.extras = extras, r.memory_turn = r.memory_over = 0;
     }
     // Every two seconds or so: more in use than the card has for this program (another took it meanwhile), and the driver moves
-    // the pictures to and fro between its memory and the computer's. A step less where that goes on for ten. (Not while
+    // the pictures to and fro between its memory and the computer's. Textures long unused are let go of first; a step less where
+    // it goes on for ten (memory_step). (Not while
     // another program is in front: the system then gives this one less, for as long.)
-    if (constexpr uint32_t kTurn = 120, kOver = 5; ++r.memory_turn % kTurn == 0) {
+    if (constexpr uint32_t kTurn = 120; ++r.memory_turn % kTurn == 0) {
         const GraphicsMemory m = graphics_memory(*r.gpu);
         if (r.memory_turn == kTurn && (r.scale > 1 || r.wide > 1.0f))
             qilin::rt::log("renderer: %llu MB of graphics memory in use at %ux, of the %llu this program may have", static_cast<unsigned long long>(m.used >> 20), r.scale,
                            static_cast<unsigned long long>(m.may >> 20));
-        r.memory_over = r.scale > 1 && m.told && m.used > m.may && g_in_front.load(std::memory_order_relaxed) ? r.memory_over + 1 : 0;
-        if (r.memory_over >= kOver) {
-            qilin::rt::log("renderer: %llu MB of graphics memory in use, and this program may have %llu", static_cast<unsigned long long>(m.used >> 20),
-                           static_cast<unsigned long long>(m.may >> 20));
-            r.scale_short = true, r.memory_over = 0;
+        r.memory_over = m.told && m.used > m.may && g_in_front.load(std::memory_order_relaxed) ? r.memory_over + 1 : 0;
+        r.most_texture_bytes = most_texture_bytes(m, !(r.native_texels & kNativeBc));
+        const auto in_use = [&](const char* then) {
+            qilin::rt::log("renderer: %llu MB of graphics memory in use, and this program may have %llu%s", static_cast<unsigned long long>(m.used >> 20),
+                           static_cast<unsigned long long>(m.may >> 20), then);
+        };
+        // (A few textures a look, their images destroyed a few a flush and the blocks they leave at the next look: nothing has failed for
+        // want of memory, and hundreds at once were a flush of 232 ms.)
+        if (r.memory_over) let_go_of_empty_blocks(r);
+        switch (memory_step(r.memory_over, r.scale > 1)) {
+        case MemoryStep::none: break;
+        case MemoryStep::textures: let_go_of_unused_textures(r, SIZE_MAX, UINT64_MAX, kEvictedPerLook); break;
+        case MemoryStep::smaller: in_use(""), r.scale_short = true, r.memory_over = 0; break;
+        case MemoryStep::say: in_use(": the driver keeps the rest in the computer's, which is slower (another program closed needs less)"); break;
         }
     }
+    // (At the game's own resolution, a wide picture is what can still be smaller.)
+    const bool narrower = r.scale_short && r.scale == 1;
+    if (narrower) r.wide_found = 1.0f;
     if (r.scale_short) r.scale_most = r.scale_found = std::max(r.scale - 1, 1u);
     g_scale_answered.store(asked, std::memory_order_relaxed);
     // (A driver that stopped again and again is drawn for as carefully as can be: renderer_start.)
-    const PictureSize fits = fitting_picture(r.care > 1 ? 1 : std::min(asked, r.scale_most), asked_wide, r.image_most);
+    const PictureSize fits = fitting_picture(r.care > 1 ? 1 : std::min(asked, r.scale_most), r.care > 1 ? 1.0f : std::min(asked_wide, r.wide_found), r.image_most);
     const uint32_t wanted = fits.scale;
     if (wanted == r.scale && fits.wide == r.wide) {
         r.scale_short = false;
@@ -3425,13 +3610,15 @@ void take_size(Renderer& r) {
         for (auto& [key, e] : r.shadows) drop_images(r, e), e.shadow_replay = 0;
         r.cube_wanted = {}, r.cubes_made.clear();
         r.surface_pool.let_go(*r.gpu);
+        r.blit_down.let_go(*r.gpu), r.stretch_aside.let_go(*r.gpu);
         if ((fits.wide > 1.0f) != (r.wide > 1.0f)) {  // (each made for a wide picture, or for one never wide)
             for (const auto& [key, pipeline] : r.fsr3.motion_pipelines) vkDestroyPipeline(r.gpu->device, pipeline, nullptr);
             r.fsr3.motion_pipelines.clear();
         }
     }
     r.replay_matched = false;
-    if (r.scale_short) g_scale_lowered.store(wanted, std::memory_order_relaxed);
+    if (narrower) g_width_lowered.store(true, std::memory_order_relaxed);
+    else if (r.scale_short) g_scale_lowered.store(wanted, std::memory_order_relaxed);
     if (fits.wide != r.wide) qilin::rt::log("renderer: the picture %.4g times as wide as the game's 16:9 from here on, %.4g before", static_cast<double>(fits.wide), static_cast<double>(r.wide));
     qilin::rt::log("renderer: %ux the game's resolution from here on, %ux before (asked: %ux%s; %.1f ms)", wanted, r.scale, asked,
                    r.scale_short ? ", which the graphics memory doesn't hold" : "", static_cast<double>(since(start)) / 1e6);
@@ -3522,7 +3709,7 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
         const Clock::time_point made_start = Clock::now();
         e.image = surface_image(r, e.hx(width), height * r.scale, format,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);  // (the game's size: it finds room, or nothing does)
+        if (r.scale > 1 || e.wide) make_native(r, e, [&] { return surface_image(r, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT); });
         e.staging_bytes = VkDeviceSize{width} * height * 4, e.fresh = true;
         note_surface_made(e, "colour", made_start);
     }
@@ -3546,7 +3733,7 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
                                     (sampled ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : VkImageUsageFlags{0}));
         e.by_buffer = (r.scale > 1 || e.wide) && !r.depth_blits;
         if ((r.scale > 1 || e.wide) && r.depth_blits)
-            e.native = surface_image(r, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            make_native(r, e, [&] { return surface_image(r, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT); });
         e.staging_bytes = VkDeviceSize{e.staged_width()} * height * e.staged_rows() * 5, e.fresh = true;
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = e.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = r.depth_format;
@@ -3656,12 +3843,15 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         depth_attachment.clearValue = stencil_attachment.clearValue = clear->depth_value;
     }
     if (depth) rendering.pDepthAttachment = &depth_attachment, rendering.pStencilAttachment = &stencil_attachment;
-    if (r.marks.buffer) {
+    {
+        // (Noted whether or not the GPU marks them: the first loss of the device is the one most players report, and its log said
+        // nothing of what was drawn.)
         Renderer::Pass& pass = r.passes[++r.passes_begun % r.passes.size()];
         pass = {};
         pass.batch = r.flushes, pass.width = host_width, pass.height = area_height * r.scale;
         pass.colour = target ? target->desc.address : 0, pass.depth = depth ? depth->desc.address : 0;
-        mark(r, 0, r.passes_begun), r.pass_marked = true;
+        if (r.marks.buffer) mark(r, 0, r.passes_begun);
+        r.pass_marked = true;
     }
     vkCmdBeginRendering(cmd, &rendering);
     r.rendering = target;
@@ -4097,7 +4287,7 @@ static bool kept_indices_now(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
-    if (r.replaying || g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) return false;  // (a recorded draw is given its indices)
+    if (r.replaying || between_hz(r) > 60.5) return false;  // (a recorded draw is given its indices)
     // (As the last batch had it, in turn, nothing watched written since: its record isn't looked at.)
     const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     if (r.lists_cursor < r.lists_before.size())
@@ -4145,6 +4335,11 @@ static void say_what_is_kept(const Renderer& r) {
     qilin::rt::log("kept after %llu batches: %zu textures (%zu sets), %zu surfaces, %zu runs of vertices, %zu lists, %zu programs; the program has %llu MB of memory",
                    static_cast<unsigned long long>(r.flushes), r.textures.size(), r.lasting_sets.size(), r.surfaces.size(), r.kept_runs.size(), r.kept_lists.size(),
                    r.vertex_programs.size(), static_cast<unsigned long long>(program_memory() >> 20));
+    const GraphicsMemory m = graphics_memory(*r.gpu);
+    qilin::rt::log("graphics memory: %llu MB in use of the %llu this program may have%s, %llu MB of it the textures', %llu MB the surfaces' smaller pictures'; %zu MB of texture packs' pictures read",
+                   static_cast<unsigned long long>(m.used >> 20), static_cast<unsigned long long>(m.may >> 20), m.told ? "" : " (a guess: this driver doesn't say)",
+                   static_cast<unsigned long long>(r.texture_pool.bytes() >> 20), static_cast<unsigned long long>(r.surface_pool.bytes() >> 20), r.packs.held_bytes() >> 20);
+    for (const auto& [times, what] : left_out_counts(6)) qilin::rt::log("left out %llu times since the start: %s", static_cast<unsigned long long>(times), what.c_str());
 }
 
 static void flush_now(const char* why) {
@@ -4290,41 +4485,18 @@ static void flush_now(const char* why) {
     }
     if (g_low_memory.exchange(false)) {
         r.most_textures = std::max(kFewestTextures, std::min(r.most_textures, r.textures.size()) / 2), r.next_evict = 0, r.giving_back = 2;
+        r.runs_back = kRunsBackFlushes;  // (the runs of vertices long unused too, a few a flush, and then the blocks they leave empty)
+        r.packs.give_back();
         qilin::rt::log("the system runs out of memory: %zu textures are kept, at most %zu from now on", r.textures.size(), r.most_textures);
     }
-    if (r.textures.size() > r.most_textures && r.flushes >= r.next_evict) {
+    // (And by their bytes: a texture pack's pictures are few and large, and filled any card before there were too many.)
+    const uint64_t texture_bytes = r.texture_pool.bytes();
+    if ((r.textures.size() > r.most_textures || texture_bytes > r.most_texture_bytes) && r.flushes >= r.next_evict) {
         const Clock::time_point evict_start = Clock::now();
-        using Entry = std::pair<uint64_t, decltype(r.textures)::iterator>;  // (batches unused, the texture)
-        static std::vector<Entry> unused;  // (kept between flushes: the RSX's thread)
-        unused.clear();
-        for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
-            if (r.flushes - it->second.used > kLongUnused) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
-        const size_t n = std::min({unused.size(), r.textures.size() - r.most_textures, kEvictedPerLook});
-        std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
-        static std::vector<VkImageView> gone;
-        gone.clear();
-        for (size_t i = 0; i < n; ++i) {
-            CachedTexture& t = unused[i].second->second;
-            unwatch(t, false);
-            if (t.image.view) gone.push_back(t.image.view);
-            r.evicted_images.push_back({std::move(t.image), t.slot});
-            r.textures.erase(unused[i].second);  // (the others' iterators stay good)
-        }
+        const size_t n = let_go_of_unused_textures(r, r.textures.size() > r.most_textures ? r.textures.size() - r.most_textures : 0,
+                                                   texture_bytes > r.most_texture_bytes ? texture_bytes - r.most_texture_bytes : 0, kEvictedPerLook);
         r.next_evict = r.flushes + (n < kEvictedPerLook ? kScanFlushes : kLookFlushes);
-        r.last_textures = {};
-        // (The kept texture sets that held them go too: unbound as long, so in no batch in flight.)
-        std::ranges::sort(gone);
-        if (!gone.empty())
-            std::erase_if(r.lasting_sets, [&](const auto& entry) {
-                const TextureSetKey& k = entry.first;
-                for (uint32_t i = 0; i < k.count; ++i)
-                    if (std::ranges::binary_search(gone, k.views[i])) {
-                        vkFreeDescriptorSets(gpu.device, r.lasting_pool, 1, &entry.second.set);
-                        return true;
-                    }
-                return false;
-            });
-        g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
+        g_stats.evict_ns += since(evict_start);
     }
     // (The textures let go leave room in the pools' blocks, which are kept: the system has none of it back until a block nothing
     // is in is let go too.)
@@ -4356,7 +4528,8 @@ static void flush_now(const char* why) {
     r.runs_now.clear(), r.runs_cursor = 0;
     std::swap(r.lists_before, r.lists_now);
     r.lists_now.clear(), r.lists_cursor = 0, r.list_found = nullptr;
-    const bool full = r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
+    if (r.runs_back && --r.runs_back % 128 == 0) let_go_of_spares(r);
+    const bool full = r.kept_full || r.runs_back || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
     forget_runs(r, r.kept_runs, r.runs_hand, full), forget_runs(r, r.kept_lists, r.lists_hand, full);
     r.kept_full = false;
     r.recording = false;
@@ -4885,7 +5058,7 @@ void replay_frame(Renderer& r, float phase) {
     static std::array<float, kVertexConstants * 4> halfway;
     static uint64_t versions = 0;
     int64_t last_ours = -1, last_theirs = -2;
-    for (uint32_t i = 0; i < now.count; ++i) {
+    for (uint32_t i = 0; i < now.count && !r.no_between; ++i) {
         FrameRecord::Item& item = now.items[i];
         if (item.clear) {
             renderer_clear(item.cleared);
@@ -4999,6 +5172,7 @@ bool fsr3_ready(Renderer& r) {
 // memory at 4K. Given back once it has stayed off this many flips (not at once: a player trying it on and off doesn't wait
 // for them made again each time); made again when it is turned on, as the first time.
 inline constexpr uint32_t kFsr3OffFlips = 300;
+inline constexpr uint32_t kFsr3RetryFlips = 120;  // (fsr3_failed)
 
 void fsr3_release(Renderer& r, bool upscaler) {
     Fsr3State& f = r.fsr3;
@@ -5014,6 +5188,7 @@ void fsr3_release(Renderer& r, bool upscaler) {
     if (upscaler) {
         fsr3_upscale_release();
         f.inputs.release_images();
+        r.stretch_aside.let_go(gpu);
         f.reset = true;
     }
     qilin::rt::log("FSR 3%s is off: its GPU memory is given back", upscaler ? "" : "'s frame generation");
@@ -5025,7 +5200,7 @@ void fsr3_turn(Renderer& r) {
     Fsr3State& f = r.fsr3;
     const bool was = f.active && f.ran;
     if (!was) f.fg_reset = true;
-    const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
+    const uint64_t options = fsr3_options_now();
     f.ratio = std::bit_cast<float>(static_cast<uint32_t>((options & kFsr3RatioMask) >> 32));
     f.sharpness = std::bit_cast<float>(static_cast<uint32_t>(options));
     f.fg = (options & kFsr3FrameGeneration) != 0;
@@ -5041,6 +5216,10 @@ void fsr3_turn(Renderer& r) {
     f.known = most > 0;
     f.last_counted_scene = nullptr;
     f.counts.clear();
+    if (f.retry_in && f.ready == 0) {
+        if (f.retry_in == kFsr3RetryFlips) fsr3_release(r, true);
+        if (!--f.retry_in && f.failures < 2) f.ready = 1;  // (made again as it is next used)
+    }
     if (f.ready == 1) {  // (turned off long enough: its images given back, once)
         const bool off = f.ratio <= 0.0f;
         f.off_flips = off ? std::min(f.off_flips + 1, kFsr3OffFlips + 1) : 0;
@@ -5360,20 +5539,47 @@ bool fsr3_camera(const Fsr3State& f, std::array<float, 16>& rows) {
 
 // The scene's end: FSR 3 run on it (its colour, depth and motion) into the image of its surface's size, which replaces
 // the surface's picture; what is drawn on it after (the 2D) is drawn as it is, whole.
+// The scene, drawn smaller in its surface's corner and not to be made larger by FSR 3 after all, stretched over it (its image in
+// this layout, and left ready to draw to): the frame was shown with the race small in a corner of it.
+void fsr3_stretch_scene(Renderer& r, SurfaceEntry& colour, VkImageLayout is) {
+    const Fsr3State& f = r.fsr3;
+    VkImageLayout now = is;
+    const HalfSteps aside{1, {{{f.render_w, f.render_h}}}};
+    if ((f.render_w != f.out_w || f.render_h != f.out_h) && blit_by_halves(r, aside, r.stretch_aside)) {
+        host::transition(r.cmd, colour.image.image, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        r.stretch_aside.stretch(r.cmd, colour.image.image, f.render_w, f.render_h, f.out_w, f.out_h);
+        now = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        colour.written = true, ++colour.version;
+        colour.add_drawn(0, 0, colour.desc.width, colour.desc.height);
+    }
+    if (now != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) host::transition(r.cmd, colour.image.image, now, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    r.bound = {};
+}
+
+void fsr3_failed(Fsr3State& f, const char* why) {
+    f.ready = 0, f.retry_in = kFsr3RetryFlips, f.good_since = 0;
+    const bool again = ++f.failures < 2;
+    qilin::rt::log("FSR 3 is off%s: %s", again ? " for two seconds" : "", why);
+    if (!again) g_fsr3_given_up = true;
+}
+
 void fsr3_end_scene(Renderer& r) {
     Fsr3State& f = r.fsr3;
     if (!f.active || f.ended) return;
     f.ended = true;
     const auto colour_it = r.surfaces.find(f.colour), depth_it = r.surfaces.find(f.depth);
-    if (!f.drawn || colour_it == r.surfaces.end() || depth_it == r.surfaces.end()) return;
+    if (!f.drawn || colour_it == r.surfaces.end()) return;
     SurfaceEntry& colour = colour_it->second;
-    SurfaceEntry& depth = depth_it->second;
     if (colour.cube) return;  // (a cube map's face: no picture for the screen)
-    if (!colour.image.image || !depth.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h || depth.image.width < f.render_w ||
-        depth.image.height < f.render_h)
-        return;
+    if (!colour.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h) return;
     const host::Gpu& gpu = *r.gpu;
     begin_batch(r);
+    if (depth_it == r.surfaces.end() || !depth_it->second.image.image || depth_it->second.image.width < f.render_w || depth_it->second.image.height < f.render_h) {
+        open_rendering(r, &colour, nullptr, false, false, 0);
+        end_rendering(r);
+        return fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+    SurfaceEntry& depth = depth_it->second;
     open_rendering(r, &colour, &depth, false, false, 0);  // (both as the batch has them: brought from guest memory or a batch before)
     end_rendering(r);
     if (f.inputs.needs_images(f.render_w, f.render_h, f.out_w, f.out_h)) {
@@ -5382,9 +5588,8 @@ void fsr3_end_scene(Renderer& r) {
             host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");  // (the old images may be in use)
         }
         if (!f.inputs.make_images(r.cmd, f.render_w, f.render_h, f.out_w, f.out_h)) {
-            qilin::rt::log("FSR 3 is off: its images couldn't be made");
-            f.ready = 0;
-            return;
+            fsr3_failed(f, "its images couldn't be made");
+            return fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
         f.reset = true;
     }
@@ -5426,6 +5631,7 @@ void fsr3_end_scene(Renderer& r) {
     const bool ran = fsr3_upscale_record(cmd, in);
     if (ran) {
         f.reset = false, f.ran = true, ++f.scenes;
+        if (f.failures && ++f.good_since > 3600) f.failures = 0;  // (a minute's scenes right since: the next is a first one again)
         // The output (RGBA8, GENERAL) into the surface, one to one.
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -5445,10 +5651,9 @@ void fsr3_end_scene(Renderer& r) {
         colour.written = true, ++colour.version;
         colour.add_drawn(0, 0, colour.desc.width, colour.desc.height);
     } else {
-        // Off from the next frame (this one's scene stays as it was drawn).
-        qilin::rt::log("FSR 3 is off: the upscaler failed");
-        f.ready = 0;
-        host::transition(cmd, colour.image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        // Off from the next frame (this one's scene as it was drawn, as large as its surface).
+        fsr3_failed(f, "the upscaler failed");
+        fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_GENERAL);
     }
     host::transition(cmd, depth.image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, aspects(depth));
     r.bound = {};
@@ -5591,11 +5796,11 @@ static void draw_now(const Draw& d) {
         ((vs.key == kLightTrails && (d.blend_dst & 0xffff) == kBlendOne) || fs.key == kBlurredPicture || fs.key == kBlurredPictureToo))
         return;
     check_vertices(d, vs.inputs & 0xffffu);
-    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
+    if (!r.replaying && between_hz(r) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
-    if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
+    if (!r.replaying && (fsr3_options_now() & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
         const Fsr3State::Key draw_colour = colour_key(d.color);
         // (Only a picture the size of the screen: the shadows are drawn with the scene's depth surface too, in a corner of the
@@ -5817,7 +6022,7 @@ static void draw_now(const Draw& d) {
         const PackImage* replacement = nullptr;  // texture packs: drawn in the texture's place (`texels` its layout)
         CopyReason why = kCopyAsked;             // with copy: what kept its surfaces from being sampled as they are
         bool dump = false;                       // ...or the texture, as decoded, to dump under this name
-        PackName dump_name;
+        PackName dump_name;  // (the replacement's too)
         bool changed = false;  // decoded because its bytes hashed differently (else new, or the packs': decode_census)
         bool packs = false;
         std::array<uint32_t, 6> key{};
@@ -5851,7 +6056,7 @@ static void draw_now(const Draw& d) {
     const uint32_t sharper = fsr3_scene(r, d.color) && r.fsr3.render_w < r.fsr3.out_w
                                  ? static_cast<uint32_t>(std::lround(64.0f * std::log2(static_cast<float>(r.fsr3.out_w) / static_cast<float>(r.fsr3.render_w))))
                                  : 0;
-    const uint32_t least_anisotropy = g_anisotropy.load(std::memory_order_relaxed);
+    const uint32_t least_anisotropy = r.care > 1 ? 1u : g_anisotropy.load(std::memory_order_relaxed);
     const uint32_t texture_units = fs.textures & 0xffffu, anisotropy = least_anisotropy | sharper << 8;
     const auto same_as_before = [&] {
         if (!r.recording || before.batch != r.flushes || before.units != texture_units || before.cubes != fs.cube_textures || before.anisotropy != anisotropy ||
@@ -5881,7 +6086,7 @@ static void draw_now(const Draw& d) {
     };
     static_assert(std::tuple_size_v<decltype(r.units_seen)> == size_t{1} << 8);
     const auto note_unit = [&](const Upload& up, const TextureUnit& t) {
-        if (up.faces || r.packs.active() || up.cached->pack_replaced || up.cached->pack_waiting) return;
+        if (up.faces || r.packs.dumping()) return;
         seen_at(t, up.unit) = {r.flushes, r.textures_written, r.touched.size(), (fs.cube_textures >> up.unit) & 1, anisotropy, up.unit, up.cached, up.sampler, t};
     };
     for (int pass = 0; pass < 2 && !reused; ++pass) {
@@ -5890,7 +6095,7 @@ static void draw_now(const Draw& d) {
         for (uint32_t remaining = texture_units; remaining; remaining &= remaining - 1) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = (*textures)[u];
-            if (const Renderer::UnitSeen& seen = seen_at(t, u); r.recording && !r.packs.active() && seen.batch == r.flushes && seen.surfaces == r.touched.size() && seen.written == r.textures_written && seen.unit == u &&
+            if (const Renderer::UnitSeen& seen = seen_at(t, u); r.recording && !r.packs.dumping() && seen.batch == r.flushes && seen.surfaces == r.touched.size() && seen.written == r.textures_written && seen.unit == u &&
                 seen.cube == ((fs.cube_textures >> u) & 1) && seen.anisotropy == anisotropy && std::memcmp(&seen.state, &t, sizeof t) == 0) {
                 Upload& up = upload_room[upload_count++];
                 up.unit = u, up.cached = seen.cached, up.sampler = seen.sampler, up.faces = 0, up.replacement = nullptr;
@@ -6029,7 +6234,7 @@ static void draw_now(const Draw& d) {
                 if (up.cached->pack_generation != r.packs.generation())
                     up.cached->pack_generation = r.packs.generation(), up.decode = true;
                 else if (up.cached->pack_waiting &&
-                         r.packs.ready(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
+                         pack_ready(r, pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
                     up.decode = true;
                 else if (r.packs.dumps_dropped() &&
                          r.packs.retry_dump(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
@@ -6082,7 +6287,8 @@ static void draw_now(const Draw& d) {
     const std::span<Upload> uploads(upload_room.data(), upload_count);
     if (texture_units && !reused) {
         const bool all_from_memory = std::ranges::all_of(uploads, [](const Upload& up) { return up.faces == 0; });
-        before.batch = all_from_memory && !r.packs.active() ? r.flushes : UINT64_MAX;
+        // (What a texture pack has read is taken only as a batch begins, packs.update: in one, a texture looked at stays as it is.)
+        before.batch = all_from_memory && !r.packs.dumping() ? r.flushes : UINT64_MAX;
         before.surfaces = r.touched.size(), before.units = texture_units, before.cubes = fs.cube_textures, before.anisotropy = anisotropy, before.count = upload_count;
         before.bound = false, before.version = d.textures_version, before.written = r.textures_written;
         for (uint32_t n = 0; n < upload_count; ++n) before.state[n] = (*textures)[uploads[n].unit];
@@ -6090,16 +6296,20 @@ static void draw_now(const Draw& d) {
     for (Upload& up : uploads) {
         if (!up.decode) continue;
         const TextureUnit& t = (*textures)[up.unit];
-        // (In a native form where the GPU takes it; RGBA8 with the texture packs on, which hash, dump and replace RGBA8.)
-        const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes), r.packs.active() ? 0 : r.native_texels);
-        if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
-        up.texels = *layout;
+        // (In a native form where the GPU takes it. With a texture pack on, all were decoded to RGBA8, four to eight times the
+        // memory, for the few that are replaced or dumped: RGBA8 only for those.)
+        const auto lay_out = [&](uint32_t native) {
+            const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes), native);
+            if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
+            up.texels = *layout;
+        };
+        lay_out(r.native_texels);
         up.replacement = nullptr, up.dump = false;
         up.cached->pack_waiting = false;
         if (r.packs.active() && !up.texels.float32 && up.texels.faces == 1 && up.cached->hash) {
             const PackName name = pack_name(up.texels.width, up.texels.height, pack_key(up.cached->hash, t.format, t.remap));
             up.cached->pack_waiting = r.packs.has(name);
-            if (const PackImage* p = up.cached->pack_waiting ? r.packs.replacement(name, up.texels.levels > 1) : nullptr) {
+            if (const PackImage* p = up.cached->pack_waiting && pack_room(r, name) ? r.packs.replacement(name, up.texels.levels > 1) : nullptr) {
                 // (Its replacement, ready: every level, one after the other, as decode_texels lays them out.)
                 up.replacement = p, up.cached->pack_waiting = false;
                 TextureLayout l;
@@ -6109,7 +6319,9 @@ static void draw_now(const Draw& d) {
                     l.level_offset[level] = offset, offset += size_t{std::max(1u, l.width >> level)} * std::max(1u, l.height >> level) * 4;
                 l.bytes = offset, l.guest_bytes = up.texels.guest_bytes;
                 up.texels = l;
+                r.pack_room.add(offset), up.dump_name = name;
             } else if (up.cached->quick_dumps < kMostQuickDumps && r.packs.want_dump(name)) {
+                lay_out(0);
                 up.dump = true, up.dump_name = name;
                 const auto now = std::chrono::steady_clock::now();
                 const bool quick = up.cached->last_dump != std::chrono::steady_clock::time_point{} && now - up.cached->last_dump < std::chrono::seconds(1);
@@ -6206,7 +6418,18 @@ static void draw_now(const Draw& d) {
         while (size < needed) size *= 2;
         if (size > UINT32_MAX) fatal("a draw of %llu MB, past what set 0's dynamic offsets reach", static_cast<unsigned long long>(needed >> 20));
         Renderer::Batch& b = r.batches[r.flushes % kBatchesInFlight];
-        give_arena(r, b, size);  // (nothing in the batch has used it yet)
+        if (!give_arena(r, b, size, true)) {  // (nothing in the batch has used it yet)
+            // (Its textures, taken as read above, are to be read at the next draw with them: nothing was uploaded.)
+            for (Upload& up : uploads)
+                if (up.decode) {
+                    unwatch(*up.cached);
+                    up.cached->hash = 0, up.cached->unchanged = 0, up.cached->checked = UINT64_MAX, up.cached->pack_generation = UINT64_MAX;
+                    up.cached->shadow.clear();
+                    if (up.replacement) r.packs.refuse(up.dump_name);  // (the texture as the game has it is drawn from the next on)
+                }
+            before.batch = UINT64_MAX;
+            leave_out("a draw that needs %llu MB at once, which there is no memory for", static_cast<unsigned long long>(needed >> 20));
+        }
         r.arena = b.arena;
         size_t texels = 0;
         for (const Upload& up : uploads) texels += up.decode ? (up.from_shadow ? up.part.bytes : up.texels.bytes) : 0;
@@ -6285,7 +6508,7 @@ static void draw_now(const Draw& d) {
         add_draw_stat(g_stats.kept_lists, 1);
     } else if (!index_list.empty()) {
         if (d.index_array.count >= kFewestKeptIndices && provoking == Provoking::any && !d.logged && !r.replaying && keep_vertices() &&
-            g_interpolation_hz.load(std::memory_order_relaxed) <= 60.5)
+            between_hz(r) <= 60.5)
             list = keep_list(r, d, *assembly, index_list, index_type);
         if (!list) {
             index_at = arena_take_indices(r, index_list.size() * index_bytes);
@@ -6447,8 +6670,12 @@ static void draw_now(const Draw& d) {
                         blit.srcOffsets[0] = {static_cast<int32_t>(from.hx(up.from_x)), static_cast<int32_t>(up.from_y * r.scale), 0};
                         blit.srcOffsets[1] = {static_cast<int32_t>(from.hx(up.from_x + up.texels.width)), static_cast<int32_t>((up.from_y + up.texels.height) * r.scale), 1};
                         blit.dstOffsets[1] = {static_cast<int32_t>(up.texels.width), static_cast<int32_t>(up.texels.height), 1};
-                        vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                                       VK_FILTER_LINEAR);
+                        const HalfSteps steps = half_steps(static_cast<uint32_t>(blit.srcOffsets[1].x - blit.srcOffsets[0].x),
+                                                           static_cast<uint32_t>(blit.srcOffsets[1].y - blit.srcOffsets[0].y), up.texels.width, up.texels.height);
+                        if (steps.count && blit_by_halves(r, steps, r.blit_down)) r.blit_down.record(cmd, from.image.image, image.image, blit, steps);
+                        else
+                            vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                                           VK_FILTER_LINEAR);
                     } else {
                         VkImageCopy copy{};
                         copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, from.layer, 1};
@@ -6852,7 +7079,7 @@ static void clear_now(const Clear& c) {
         return clear_now(colour);
     }
     Renderer& r = *g_renderer;
-    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) record_clear(c);
+    if (!r.replaying && between_hz(r) > 60.5) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;
     SurfaceEntry* depth = c.depth || c.stencil ? &depth_entry(r, c.depth_surface) : nullptr;
     if ((target && touched_overlap(r, c.color_surface.address, surface_bytes(c.color_surface), target)) ||
@@ -6950,9 +7177,10 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     width = std::max(1u, width / decimate);
     height = std::max(1u, height / decimate);
     const host::Gpu& gpu = *r.gpu;
+    const double hz = between_hz(r);
+    const unsigned slots = r.no_between ? 3 : hz > 120.5 ? 12 : hz > 60.5 || r.fsr3.fg ? 6 : 3;
+    if (r.next_frame >= slots) r.next_frame = 0;
     const int index = static_cast<int>(r.next_frame);
-    const double hz = g_interpolation_hz.load(std::memory_order_relaxed);
-    const unsigned slots = hz > 120.5 ? 12 : hz > 60.5 || r.fsr3.fg ? 6 : 3;
     r.next_frame = (r.next_frame + 1) % slots;
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
     const bool resize = f.image.image && (f.image.width != width || f.image.height != height);
@@ -6970,8 +7198,14 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     }
     if (!f.image.image) {
         constexpr VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (r.scale == 1) {
+        if (r.scale == 1 && index < 3) {
             f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use);
+        } else if (r.scale == 1) {
+            // (Those past the three the game's own pictures take turns in are for the pictures between: done without.)
+            if (!host::Image::try_create(f.image, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) {
+                no_pictures_between(r), r.fsr3.fg_no_memory = true, r.next_frame = 0;
+                return -1;
+            }
         } else if (!host::Image::try_create(f.image, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) {
             r.scale_short = true;
             return -1;
@@ -6983,6 +7217,7 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
         host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
     }
     if (resize || geometry_changed) f.aspect = aspect, f.lines = lines;
+    f.flip = r.flips;
     // (Every pixel replaced, so what it held isn't kept. The window samples it in a fragment or a compute shader, or it is
     // copied from: those before it is written over, and after. No vertex waits for it: the game's next frame is drawn
     // beside this copy.)
@@ -7019,6 +7254,47 @@ void renderer_clear(const Clear& c) {
     });
 }
 
+// What the pictures between the game's had given back, as FSR 3's is: surfaces as large as the game's own, up to nine pictures for
+// the window, and two frames' draws and constants stayed for the rest of the run, though the render resolution was reckoned without.
+// Where there was no memory for them, at that flip; the player's setting off, five seconds later; and where only this computer is late with
+// them or hot, after minutes: they come and go then, and were all made again each time.
+static void between_turn(Renderer& r) {
+    const bool off = !(interpolation_hz() > 60.5), players = g_between_expected.load(std::memory_order_relaxed) == 0;
+    const bool let_go = r.between_off.turn(off, players ? OffFor::kFlips : OffFor::kFlipsEased) || (r.no_between && !std::exchange(r.between_back, true));
+    // (Tried again when they are next turned on, now that there may be memory.)
+    if (off && (players || let_go)) r.no_between = false;
+    // (The window shows one of the last few flips', so those pictures go a second later.)
+    constexpr uint64_t kShownNoMore = 60;
+    if (!let_go && (!r.frames_back || r.flips < r.frames_back)) return;
+    renderer_flush("the pictures between the game's let go of");
+    for (Renderer::Batch& b : r.batches) finish_batch(r, b);
+    bool waiting = false;
+    {
+        const std::lock_guard pending_lock(g_pending_mutex);
+        const std::lock_guard frames_lock(g_frames_mutex);
+        const std::lock_guard queue_lock(*r.queue);
+        host::check(vkQueueWaitIdle(r.gpu->queue), "vkQueueWaitIdle");
+        if (let_go)
+            for (auto& [key, e] : r.shadows) drop_images(r, e), e.shadow_replay = 0;
+        for (size_t i = 0; i < r.frames.size(); ++i) {
+            Renderer::FrameImage& f = r.frames[i];
+            if (!f.image.image) continue;
+            if (r.flips - f.flip < kShownNoMore) {
+                waiting = waiting || i >= 3;
+                continue;
+            }
+            vkDestroyImageView(r.gpu->device, f.opaque, nullptr);
+            f.image.destroy(*r.gpu);
+            f = {};
+        }
+    }
+    r.frames_back = let_go && waiting ? r.flips + kShownNoMore + 1 : 0;
+    if (!let_go) return;
+    r.replay_matched = false;
+    g_records[0] = {}, g_records[1] = {};
+    qilin::rt::log("the pictures between the game's are off: their memory is given back");
+}
+
 static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
     if (!g_renderer) return false;
     g_hud.turn();  // (the HUD's groups: this frame's 2D places the next frame's)
@@ -7037,6 +7313,8 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
                 let_go_of_screen_copies(r);
                 take_size(r);
                 fsr3_turn(r);
+                between_turn(r);
+                r.cache.keep_keys(kKeysQuiet);
             } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
             }
         }
@@ -7066,7 +7344,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const bool original = g_original_display.load(std::memory_order_relaxed);
     const uint32_t decimate = original ? r.scale : 1;
     const bool generating = !original && r.fsr3.fg && r.fsr3.ran;
-    const double cadence_hz = original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed);
+    const double cadence_hz = original || generating ? 0.0 : between_hz(r);
     const auto samples = r.interpolation.next(cadence_hz);
     const float lead = InterpolationCadence::lead(cadence_hz);
     std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
@@ -7077,6 +7355,10 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];
         replay_frame(r, phase);
+        if (r.no_between || r.scale_short) {  // (a part of it found no memory: never shown)
+            r.replay_matched = false;
+            break;
+        }
         const auto shadow = r.shadows.find({address, 8u, pitch, 0u});
         if (shadow == r.shadows.end() || shadow->second.shadow_replay != r.replays ||
             shadow->second.image.width < width || shadow->second.image.height < height) break;

@@ -1,6 +1,7 @@
 // The host layer's small rules, with no window and no GPU: names told apart, Linux's list of input devices, the watch over
 // frames that don't reach the window, a turned phone screen's size, and what FSR 3's passes need of a device.
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -12,6 +13,9 @@
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "pause.hpp"
+#include "phone.hpp"
+#include "qilin/host/window_place.hpp"
 #include "swapchain.hpp"
 
 namespace {
@@ -39,6 +43,9 @@ int main() {
             "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
         check(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7", "the controller, and neither keyboard nor mouse");
         check(listed_pads("").empty(), "an empty list");
+        check(pads[0].vendor == 0x045e && pads[0].product == 0x028e, "its maker's numbers");
+        check(!read_another_way(pads[0], {{0x046d, 0xc24f}}), "a wheel SDL reads says nothing of the controller it may not");
+        check(read_another_way(pads[0], {{0x045e, 0x028e}}) && read_another_way(pads[0], {{0x28de, 0x11ff}}), "read through another device, or given by Steam: it is there");
     }
     {
         // AMD's list: its types for finding faults have the properties asked for too, and may not be used without a feature.
@@ -147,6 +154,105 @@ int main() {
         check(places[3].block == 2 && places[3].offset == 0 && blocks[0].size == 266, "a full block: the next");
         check(places[4].block == 3 && blocks[3].size == 5000, "a larger image: a block of its own");
         check(blocks[places[5].block].type == 0, "no device-local memory allowed: the first there is");
+    }
+    {
+        // Where a window opens: a laptop's screen with a larger one to its right (the usable areas, without the taskbar).
+        const std::vector<WindowArea> screens = {{0, 0, 1366, 720}, {1366, 0, 2560, 1400}};
+        using Corner = std::optional<std::pair<int, int>>;
+        const auto opens = [&](size_t wanted, bool named, Corner corner, int w, int h, bool players) { return open_window(screens, {}, wanted, named, corner, w, h, players); };
+        auto o = opens(0, false, {}, 1280, 720, false);
+        check(o.display == 0 && !o.at_corner && o.height == 648 && o.width == 1152, "the program's own size: nine tenths of a small screen");
+        o = opens(0, false, Corner({1400, 40}), 2400, 1350, true);
+        check(o.display == 1 && o.at_corner && o.width == 2400 && o.height == 1350, "left large on the second screen: as large there, not fitted to the first");
+        o = opens(0, false, Corner({20, 35}), 1200, 675, true);
+        check(o.at_corner && o.width == 1200 && o.height == 675, "the player's size, nearly the screen's: kept");
+        o = opens(0, false, Corner({-8, 31}), 960, 540, true);
+        check(o.display == 0 && o.at_corner, "a corner a few pixels off the screen: kept");
+        o = opens(0, false, Corner({1000, 31}), 1280, 680, true);
+        check(o.display == 1 && o.at_corner, "over both screens: kept");
+        check(!opens(0, false, Corner({5000, 31}), 960, 540, true).at_corner && !opens(0, false, Corner({-900, 31}), 960, 540, true).at_corner &&
+                  !opens(0, false, Corner({100, -400}), 960, 540, true).at_corner && !opens(0, false, Corner({100, 715}), 960, 540, true).at_corner,
+              "its title bar out of reach: centred");
+        o = opens(0, true, Corner({1400, 40}), 2400, 1350, true);
+        check(o.display == 0 && !o.at_corner && o.width <= 1366 && o.height <= 680, "the settings name another display: centred on it, and fitted");
+        check(!opens(2, false, {}, 1280, 720, false).at_corner, "no display at all");
+    }
+    {
+        const auto at = [](int ms) { return WindowNormal::Time{} + std::chrono::hours(1) + std::chrono::milliseconds(ms); };
+        const WindowArea own{100, 100, 1280, 720}, all{0, 0, 2560, 1400};
+        WindowNormal n;
+        n.look(at(0), true, own), n.look(at(200), true, own);
+        check(!n.kept(), "a place counts once it has settled");
+        n.look(at(600), true, own);
+        check(n.kept() == own, "the window's own place");
+        n.look(at(800), true, all), n.look(at(1000), false, all), n.look(at(9000), false, all);
+        check(n.kept() == own, "maximised: the size on the way there isn't its own");
+        n.look(at(9200), true, own), n.look(at(9400), true, {300, 100, 1280, 720}), n.look(at(9800), true, {300, 100, 1280, 720});
+        check(n.kept()->x == 300, "moved: the new place");
+    }
+    {
+        const auto at = [](int s) { return ScreenReturn::Time{} + std::chrono::hours(1) + std::chrono::seconds(s); };
+        ScreenReturn s;
+        s.on(7, "TV", at(0), true);
+        check(!s.back("TV"), "full screen where it was put");
+        s.gone(7, at(100)), s.on(3, "Laptop", at(101), false);
+        check(!s.back("Other") && s.back("TV"), "its display went and came back");
+        s.on(8, "TV", at(200), true);
+        check(!s.back("TV"), "there again: once");
+        s.on(3, "Laptop", at(300), false), s.gone(8, at(301));
+        check(s.back("TV"), "moved off it before its going was told");
+        s.on(3, "Laptop", at(302), true);
+        check(!s.back("TV"), "the player chose another meanwhile");
+        s.on(8, "TV", at(400), false), s.gone(3, at(500));
+        check(!s.back("Laptop"), "moved by the player long before the other went");
+        s.gone(8, at(501)), s.left();
+        check(!s.back("TV"), "full screen left");
+    }
+    {
+        // The first window on scaled displays (the usable areas of a 4K screen and a 1080p one to its right, in pixels).
+        const std::vector<WindowArea> screens = {{0, 0, 3840, 2064}, {3840, 0, 1920, 1040}};
+        const auto first = [&](const char* system, double scale, size_t wanted, bool players) {
+            return open_window(screens, std::vector<double>{window_units(system, scale), window_units(system, 1.0)}, wanted, false, {}, 1280, 720, players);
+        };
+        const auto is = [](const WindowOpening& o, int w, int h) { return o.width == w && o.height == h; };
+        check(is(first("windows", 2.0, 0, false), 2560, 1440) && is(first("x11", 2.0, 0, false), 2560, 1440), "4K at 200%: as large to the eye as 1280 by 720 at 100%");
+        check(is(first("windows", 1.0, 0, false), 1280, 720) && is(first("windows", 2.0, 1, false), 1280, 720), "at 100% as ever, also beside a scaled display");
+        const auto large = first("windows", 3.0, 0, false);
+        check(large.height == 1857 && large.width <= 3456 && large.width > 3290, "at 300%: fitted to nine tenths of the screen, its shape kept");
+        check(is(first("windows", 2.0, 0, true), 1280, 720), "the size the player left: untouched");
+        for (const char* points : {"cocoa", "wayland", "android", "uikit", ""})
+            check(is(first(points, 2.0, 0, false), 1280, 720), "a window system that counts in points: not scaled twice");
+        check(window_units("windows", 0.0) == 1.0 && window_units("x11", NAN) == 1.0, "a scale that can't be told");
+    }
+    {
+        // Closed maximised: where the window opens once it isn't, with what is known of its place.
+        const WindowArea first{0, 0, 1920, 1040}, second{1920, 0, 2560, 1400};
+        constexpr int kNone = INT32_MIN;
+        int x = kNone, y = kNone;
+        centre_on_other(first, x, y, 0, 0);
+        check(x == kNone && y == kNone, "maximised from the first start on: no corner made up, the next window is centred");
+        x = 100, y = 120, centre_on_other(first, x, y, 1280, 720);
+        check(x == 100 && y == 120, "maximised where it was: its place stays");
+        centre_on_other(second, x, y, 1280, 720);
+        check(x == 2560 && y == 340, "maximised on another display: the middle of that one");
+        centre_on_other({}, x, y, 1280, 720);
+        check(x == 2560 && y == 340, "a display that can't be asked");
+    }
+    {
+        using namespace rr7::phone;
+        check(computer_spares(true, true) && !computer_spares(true, false) && !computer_spares(false, true), "a computer spares with its saver on, on the battery");
+    }
+    {
+        bool left = false;
+        check(!rr7::pause_for_it(left, true, false, false), "nothing happened");
+        left = true;
+        check(rr7::pause_for_it(left, true, false, false) && !left && !rr7::pause_for_it(left, true, false, false), "locked in a race: paused, once");
+        left = true;
+        check(!rr7::pause_for_it(left, false, false, false) && !left, "the setting is off: nothing, later neither");
+        left = true;
+        check(!rr7::pause_for_it(left, true, true, true) && !left, "the player's own pause is there: no second one");
+        left = true;
+        check(!rr7::pause_for_it(left, true, false, true) && left && rr7::pause_for_it(left, true, false, false), "the graphics device is gone: paused once it is back");
     }
     if (failures) return 1;
     std::puts("host_rules_test: ok");

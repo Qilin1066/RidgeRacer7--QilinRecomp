@@ -36,6 +36,7 @@
 #include "machine.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "renderer.hpp"
 #include "stop_state.hpp"
 
@@ -45,8 +46,15 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
 #include <unistd.h>
+#include <unwind.h>
 #if __has_include(<execinfo.h>)
 #include <execinfo.h>
 #define QILIN_HAS_BACKTRACE 1
@@ -65,6 +73,49 @@ std::vector<HostFunction> g_by_host;  // sorted by host address
 std::vector<uint32_t> g_starts;       // the lifted functions' guest addresses, sorted
 uintptr_t g_guest_base = 0;
 bool g_installed = false;
+bool g_begins_known = false;  // the system says where a function's code begins (function_begin), as the table does
+
+// Where the function begins that a host address is in, by its unwinding data; 0 where it has none (a small function that
+// calls nothing may have none on Windows), or the system can't say (Apple's).
+uintptr_t function_begin(uintptr_t address) {
+#if defined(_WIN32)
+    DWORD64 image = 0;
+    const RUNTIME_FUNCTION* entry = RtlLookupFunctionEntry(address, &image, nullptr);
+#if defined(_M_X64) || defined(__x86_64__)
+    // (A part of a function put elsewhere names the function it is of, behind its own unwinding codes: UNW_FLAG_CHAININFO.)
+    for (int i = 0; entry && i < 8; ++i) {
+        const auto* info = reinterpret_cast<const uint8_t*>(image + entry->UnwindData);
+        if (!((info[0] >> 3) & 4)) break;
+        entry = reinterpret_cast<const RUNTIME_FUNCTION*>(info + 4 + 2 * ((info[2] + 1u) & ~1u));
+    }
+#endif
+    return entry ? static_cast<uintptr_t>(image + entry->BeginAddress) : 0;
+#elif defined(__APPLE__)
+    // (Its linker folds neighbouring functions with the same unwinding into one entry: it would name the first of them.)
+    (void)address;
+    return 0;
+#else
+    // (One further on: GCC's looks a byte before, for return addresses; LLVM's, of Android, at the address itself.)
+    return reinterpret_cast<uintptr_t>(_Unwind_FindEnclosingFunction(reinterpret_cast<void*>(address + 1)));
+#endif
+}
+
+// Whether another function begins after the one at `begin` and up to `address`, which has no unwinding data: the small
+// functions behind the game's last one in a file (the runtime's own) were taken for it.
+bool another_begins([[maybe_unused]] uintptr_t begin, [[maybe_unused]] uintptr_t address) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    if (!g_begins_known) return false;
+    if (address - begin > 0x40000) return true;  // (no function that calls nothing is that long)
+    DWORD64 image = 0;
+    for (uintptr_t at = (begin | 15) + 1; at <= address; at += 16) {
+        // (Each begins at a multiple of 16, the bytes before it filled with int3.)
+        const auto* code = reinterpret_cast<const uint8_t*>(at);
+        if (code[-1] == 0xCC && (code[-2] == 0xCC || code[-2] == 0xC3)) return true;
+        if (RtlLookupFunctionEntry(at, &image, nullptr)) return true;
+    }
+#endif
+    return false;
+}
 
 // RR7_WATCH_WRITES=<guest address, hex> (a development aid): the page holding it is made read-only; each write there
 // faults, is remembered (the guest thread, and the last of its instructions to touch memory) and let through, and a
@@ -137,10 +188,21 @@ bool to_guest(uintptr_t address, uint32_t& guest) {
     return true;
 }
 
-std::string module_place(uintptr_t address);  // (below: "game.exe+0x1234")
+struct ModulePlace {
+    char text[384];
+};
+ModulePlace module_place(uintptr_t address);  // (below: "game.exe+0x1234")
+std::atomic<bool> g_heap_damaged{false};      // the stop is the heap's own: nothing may be asked of it
+
+// One frame of the runtime's, by its place in the program and, where the program has symbols for it, its name.
+void print_host_frame(uintptr_t frame, bool innermost) {
+    const std::string name = g_heap_damaged ? std::string() : host_place(frame);
+    qilin::rt::crash_line("  %s %s%s%s", innermost ? "in" : "called from", module_place(frame).text, name.empty() ? "" : ": ", name.c_str());
+}
 // Prints the lifted functions these host addresses are in, innermost first (each line to the console and the log:
-// report.hpp's crash_line).
-void print_guest_stack(const uintptr_t* frames, size_t count) {
+// report.hpp's crash_line). `fault`: the first is where it went wrong, so the runtime's functions the game's called to get
+// there are said before them; else those are the way into the report itself.
+void print_guest_stack(const uintptr_t* frames, size_t count, bool fault = false) {
     if (const Cpu* cpu = current_cpu(); cpu && cpu->pc) {
         qilin::rt::crash_line("  the last of the game's instructions to touch memory was at %08x", cpu->pc);
         // (The registers are as the lifted code last wrote them back: current only in code lifted with --registers.)
@@ -171,24 +233,42 @@ void print_guest_stack(const uintptr_t* frames, size_t count) {
         else qilin::rt::crash_line("  %s system call %u (at %08x)", i ? "before that" : "its last call to the system:", past[i].number, past[i].from);
     }
     // (Before the game's code is known, report_uncaught's case, only the runtime's own functions can be named.)
-    const uintptr_t first = g_by_host.empty() ? 0 : g_by_host.front().host, last = g_by_host.empty() ? 0 : g_by_host.back().host + 0x100000;
-    size_t shown = 0;
-    for (size_t i = 0; i < count && shown < 24; ++i) {
-        if (frames[i] < first || frames[i] >= last) continue;
-        auto it = std::upper_bound(g_by_host.begin(), g_by_host.end(), frames[i], [](uintptr_t a, const HostFunction& f) { return a < f.host; });
-        if (it == g_by_host.begin()) continue;
-        --it;
-        qilin::rt::crash_line("  %s the game's function %08x", shown == 0 ? "in" : "called from", it->guest);
-        ++shown;
-    }
-    if (shown == 0) {
+    // (A return address is past its call, which may be its function's last instruction.)
+    const auto game_function = [&](size_t i) { return lifted_function_of_host(frames[i] - (i ? 1 : 0)); };
+    size_t own = 0;  // the runtime's frames before the first of the game's
+    while (own < count && !game_function(own)) ++own;
+    if (own == count) {
         qilin::rt::crash_line("  (not in the game's code: in the runtime's own)");
-        // (Its functions, where the program has symbols for them.)
-        for (size_t i = 0; i < count && i < 12; ++i)
-        {
-            const std::string place = host_place(frames[i]);
-            qilin::rt::crash_line("  %s %s%s%s", i ? "called from" : "in", module_place(frames[i]).c_str(), place.empty() ? "" : ": ", place.c_str());
+        for (size_t i = 0; i < count && i < 12; ++i) print_host_frame(frames[i], i == 0);
+        return;
+    }
+    size_t shown = 0;
+    if (fault && own) {
+        qilin::rt::crash_line("  (in the runtime's own code, called by the game's)");
+        for (; shown < own && shown < 12; ++shown) print_host_frame(frames[shown], shown == 0);
+    }
+    for (size_t i = own, most = shown + 24; i < count && shown < most; ++i)
+        if (const uint32_t function = game_function(i)) qilin::rt::crash_line("  %s the game's function %08x", shown++ == 0 ? "in" : "called from", function);
+}
+
+// The host's registers where it went wrong: the values the fault came of, which the game's own registers above aren't (they
+// are kept only by code lifted to). One that is an address of the game's memory is followed by the game's own number for it.
+struct HostRegister {
+    const char* name;
+    uint64_t value;
+};
+void print_host_registers(const HostRegister* registers, size_t count) {
+    for (size_t i = 0; i < count;) {
+        char line[256];
+        size_t used = 0;
+        for (size_t n = 0; n < 4 && i < count; ++n, ++i) {
+            uint32_t guest = 0;
+            char game[24] = "";
+            if (to_guest(static_cast<uintptr_t>(registers[i].value), guest)) std::snprintf(game, sizeof game, " (%08x)", guest);
+            const int wrote = std::snprintf(line + used, sizeof line - used, "  %-3s %016llx%s", registers[i].name, static_cast<unsigned long long>(registers[i].value), game);
+            if (wrote > 0) used = std::min(sizeof line - 1, used + static_cast<size_t>(wrote));
         }
+        qilin::rt::crash_line("  host:%s", line);
     }
 }
 
@@ -217,8 +297,9 @@ char g_stop_reason[512] = "";
 
 // A host code address as module+offset ("ridgeracer7.exe+0x1a2b3c"): the modules load at another base each run, so the bare
 // address was nothing a map file or a debugger could look up.
-std::string module_place(uintptr_t address) {
-    char text[384];
+ModulePlace module_place(uintptr_t address) {
+    ModulePlace place{};
+    char (&text)[sizeof place.text] = place.text;
 #if defined(_WIN32)
     HMODULE module = nullptr;
     char path[MAX_PATH];
@@ -229,7 +310,7 @@ std::string module_place(uintptr_t address) {
         for (const char* p = path; *p; ++p)
             if (*p == '\\' || *p == '/') name = p + 1;
         std::snprintf(text, sizeof text, "%s+0x%llx", name, static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(module)));
-        return text;
+        return place;
     }
 #else
     Dl_info info{};
@@ -237,11 +318,11 @@ std::string module_place(uintptr_t address) {
         const char* const slash = std::strrchr(info.dli_fname, '/');
         std::snprintf(text, sizeof text, "%s+0x%llx", slash ? slash + 1 : info.dli_fname,
                       static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(info.dli_fbase)));
-        return text;
+        return place;
     }
 #endif
     std::snprintf(text, sizeof text, "%p", reinterpret_cast<void*>(address));
-    return text;
+    return place;
 }
 
 // The report's first lines: the build (report.hpp's build_line: a report pasted on its own says what produced it), then
@@ -250,30 +331,39 @@ void describe(const char* what, uintptr_t address, bool has_address) {
     std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.%s", what,
                   stop_state::computer_refused.load(std::memory_order_relaxed) ? " The computer had no memory left to give the game: close other programs, or let the system manage its page file." : "");
     if (const char* build = qilin::rt::build_line(); *build) qilin::rt::crash_line("%s", build);
+    // (By its name too: the RSX's, the sound's and the other threads of the runtime's own are all number 0.)
+    char thread[64];
+    const char* const name = current_thread_name();
+    std::snprintf(thread, sizeof thread, "thread %08x%s%s", current_thread(), *name ? ", " : "", name);
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
-        qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
-                     current_thread());
+        qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (%s)", what, static_cast<uint32_t>(address - g_guest_base),
+                     thread);
     else if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32) + 0x10000)
         // (The guard reserved past the 4 GiB, runtime/src/memory.cpp: an access that ran off the end of guest memory.)
-        qilin::rt::crash_line("stopped: %s at %llu bytes past the end of the guest's 4 GiB of memory (thread %08x)", what,
-                              static_cast<unsigned long long>(address - g_guest_base - (uint64_t{1} << 32)), current_thread());
+        qilin::rt::crash_line("stopped: %s at %llu bytes past the end of the guest's 4 GiB of memory (%s)", what,
+                              static_cast<unsigned long long>(address - g_guest_base - (uint64_t{1} << 32)), thread);
     else if (has_address && g_guest_base && address < g_guest_base && g_guest_base - address <= 0x10000)
         // (The guard below it: an access through a null pointer with a negative displacement.)
-        qilin::rt::crash_line("stopped: %s at %llu bytes before the start of the guest's memory (thread %08x)", what,
-                              static_cast<unsigned long long>(g_guest_base - address), current_thread());
+        qilin::rt::crash_line("stopped: %s at %llu bytes before the start of the guest's memory (%s)", what,
+                              static_cast<unsigned long long>(g_guest_base - address), thread);
     else if (has_address)
-        qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
+        qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (%s)", what, reinterpret_cast<void*>(address), thread);
     else
-        qilin::rt::crash_line("stopped: %s (thread %08x)", what, current_thread());
+        qilin::rt::crash_line("stopped: %s (%s)", what, thread);
 }
 
 #if defined(_WIN32)
+
+constexpr DWORD kHeapDamaged = 0xC0000374u;  // (STATUS_HEAP_CORRUPTION)
+LONG WINAPI on_exception(EXCEPTION_POINTERS* info);
 
 // Before anything else sees an access violation: one on a page the renderer made unreadable (a surface still to be
 // written back) is the renderer's to resolve, and the access is made again.
 LONG WINAPI on_first_chance(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     uint32_t guest = 0;
+    // (The system ends a program whose heap it finds damaged without asking on_exception: this is the one place that hears of it.)
+    if (record.ExceptionCode == kHeapDamaged) return on_exception(info);
     if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[0] == 1 && spu_store_fault(static_cast<uintptr_t>(record.ExceptionInformation[1])))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || !to_guest(static_cast<uintptr_t>(record.ExceptionInformation[1]), guest))
@@ -330,6 +420,10 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     case EXCEPTION_IN_PAGE_ERROR:
         describe("a page that couldn't be read in (the program's file or a mapped one, on a drive that went away?)", 0, false);
         break;
+    case kHeapDamaged:
+        g_heap_damaged = true;
+        describe("the program's own memory (its heap) was found damaged", 0, false);
+        break;
     default: {
         char what[640];
         if (!cxx_exception(record, what, sizeof what)) std::snprintf(what, sizeof what, "the host raised exception %08lx", static_cast<unsigned long>(record.ExceptionCode));
@@ -347,16 +441,51 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
 #else
         const DWORD64 pc = context.Rip;
 #endif
-        if (!pc) break;
+        if (!pc && count) break;  // (0 at first: a call through a null pointer)
         frames[count++] = static_cast<uintptr_t>(pc);
         DWORD64 image = 0;
         const PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &image, nullptr);
-        if (!function) break;
+        if (!function) {
+            // A function that calls nothing and keeps nothing has no unwinding data, and neither has address 0 after a call
+            // there: where it returns to is at the stack's top, or in the link register. (Only the innermost can be one.)
+            if (count > 1) break;
+#if defined(_M_ARM64)
+            context.Pc = context.Lr;
+#else
+            MEMORY_BASIC_INFORMATION stack{};
+            if ((context.Rsp & 7) || !VirtualQuery(reinterpret_cast<const void*>(context.Rsp), &stack, sizeof stack) || stack.State != MEM_COMMIT ||
+                (stack.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                break;
+            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+            context.Rsp += 8;
+#endif
+            continue;
+        }
         void* handler_data = nullptr;
         DWORD64 establisher = 0;
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, pc, function, &context, &handler_data, &establisher, nullptr);
     }
-    print_guest_stack(frames, count);
+    print_guest_stack(frames, count, true);
+    const CONTEXT& at = *info->ContextRecord;
+#if defined(_M_ARM64)
+    HostRegister registers[33];
+    static constexpr char kNames[31][4] = {"x0",  "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",  "x8",  "x9",  "x10", "x11", "x12", "x13", "x14", "x15",
+                                           "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "fp",  "lr"};
+    for (size_t i = 0; i < 31; ++i) registers[i] = {kNames[i], at.X[i]};
+    registers[31] = {"sp", at.Sp}, registers[32] = {"pc", at.Pc};
+#else
+    const HostRegister registers[] = {{"rax", at.Rax}, {"rbx", at.Rbx}, {"rcx", at.Rcx}, {"rdx", at.Rdx}, {"rsi", at.Rsi}, {"rdi", at.Rdi},
+                                      {"rbp", at.Rbp}, {"rsp", at.Rsp}, {"r8", at.R8},   {"r9", at.R9},   {"r10", at.R10}, {"r11", at.R11},
+                                      {"r12", at.R12}, {"r13", at.R13}, {"r14", at.R14}, {"r15", at.R15}, {"rip", at.Rip}};
+#endif
+    print_host_registers(registers, std::size(registers));
+    if (g_heap_damaged) {
+        // No box: making one asks the heap, whose lock this thread may hold, and the program would stand still for ever.
+        say_stop_state();
+        (void)qilin::host::settle_writes();
+        qilin::rt::crash_line("  (no message could be shown: the next start tells of it)");
+        TerminateProcess(GetCurrentProcess(), 70);
+    }
     end_report();
 }
 
@@ -405,7 +534,85 @@ const char* signal_text(int signal, int code) {
     }
 }
 
-void on_signal(int signal, siginfo_t* info, void*) {
+// Where the signal came, by the thread's registers: the instruction's address, the frame pointer, and the registers.
+struct Interrupted {
+    uintptr_t pc = 0, frame = 0;
+    HostRegister registers[33];
+    size_t count = 0;
+};
+void interrupted(const void* raw, Interrupted& out) {
+    if (!raw) return;
+    const auto& context = *static_cast<const ucontext_t*>(raw);
+    [[maybe_unused]] const auto add = [&](const char* name, uint64_t value) {
+        if (out.count < std::size(out.registers)) out.registers[out.count++] = {name, value};
+    };
+#if defined(__aarch64__)
+    static constexpr char kNames[29][4] = {"x0",  "x1",  "x2",  "x3",  "x4",  "x5",  "x6",  "x7",  "x8",  "x9",  "x10", "x11", "x12", "x13", "x14",
+                                           "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"};
+#if defined(__APPLE__)
+    const auto& s = context.uc_mcontext->__ss;
+    for (size_t i = 0; i < 29; ++i) add(kNames[i], s.__x[i]);
+    const uint64_t fp = __darwin_arm_thread_state64_get_fp(s), lr = __darwin_arm_thread_state64_get_lr(s), sp = __darwin_arm_thread_state64_get_sp(s),
+                   pc = __darwin_arm_thread_state64_get_pc(s);
+#else
+    const auto& s = context.uc_mcontext;
+    for (size_t i = 0; i < 29; ++i) add(kNames[i], s.regs[i]);
+    const uint64_t fp = s.regs[29], lr = s.regs[30], sp = s.sp, pc = s.pc;
+#endif
+    add("fp", fp), add("lr", lr), add("sp", sp), add("pc", pc);
+    out.pc = static_cast<uintptr_t>(pc), out.frame = static_cast<uintptr_t>(fp);
+#elif defined(__x86_64__)
+#if defined(__APPLE__)
+    const auto& s = context.uc_mcontext->__ss;
+    add("rax", s.__rax), add("rbx", s.__rbx), add("rcx", s.__rcx), add("rdx", s.__rdx), add("rsi", s.__rsi), add("rdi", s.__rdi);
+    add("rbp", s.__rbp), add("rsp", s.__rsp), add("r8", s.__r8), add("r9", s.__r9), add("r10", s.__r10), add("r11", s.__r11);
+    add("r12", s.__r12), add("r13", s.__r13), add("r14", s.__r14), add("r15", s.__r15), add("rip", s.__rip);
+    out.pc = static_cast<uintptr_t>(s.__rip), out.frame = static_cast<uintptr_t>(s.__rbp);
+#else
+    // (The registers' places in gregs, <sys/ucontext.h>'s order: their names there are macros GNU's extensions bring.)
+    static constexpr struct { const char* name; size_t at; } kPlaces[] = {
+        {"rax", 13}, {"rbx", 11}, {"rcx", 14}, {"rdx", 12}, {"rsi", 9}, {"rdi", 8}, {"rbp", 10}, {"rsp", 15}, {"r8", 0},
+        {"r9", 1},   {"r10", 2},  {"r11", 3},  {"r12", 4},  {"r13", 5}, {"r14", 6}, {"r15", 7},  {"rip", 16}};
+    for (const auto& place : kPlaces) add(place.name, static_cast<uint64_t>(context.uc_mcontext.gregs[place.at]));
+    out.pc = static_cast<uintptr_t>(context.uc_mcontext.gregs[16]), out.frame = static_cast<uintptr_t>(context.uc_mcontext.gregs[10]);
+#endif
+#endif
+}
+
+// The interrupted thread's return addresses, innermost first: where it was interrupted, then those above.
+size_t frames_from(const Interrupted& at, uintptr_t* frames, size_t room) {
+    size_t count = 0;
+    if (at.pc && count < room) frames[count++] = at.pc;
+#if defined(__APPLE__)
+    // (The system's backtrace follows only frames on the thread's own stack, and the handler runs on another: it starts off it
+    // and ends at once. Every frame on the Mac begins with the one before it and the address it returns to.)
+    const auto top = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
+    const uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
+    uintptr_t from = bottom;
+    for (uintptr_t frame = at.frame; count < room && frame >= from && frame % 16 == 0 && frame + 16 <= top;) {
+        const auto* const words = reinterpret_cast<const uintptr_t*>(frame);
+#if defined(__aarch64__)
+        const uintptr_t back = words[1] & 0x0000007FFFFFFFFFull;  // (without a pointer's signature)
+#else
+        const uintptr_t back = words[1];
+#endif
+        if (!back) break;
+        frames[count++] = back;
+        from = frame + 16, frame = words[0];
+    }
+#elif defined(QILIN_HAS_BACKTRACE)
+    // (Its first frames are the handler's: those after the interrupted instruction's are the thread's.)
+    void* raw[256];
+    const int got = backtrace(raw, 256);
+    int own = 0;
+    while (own < got && reinterpret_cast<uintptr_t>(raw[own]) != at.pc) ++own;
+    if (own == got) own = -1, count = 0;  // (not found, as after a jump to no function: all of them, as they are)
+    for (int i = own + 1; i < got && count < room; ++i) frames[count++] = reinterpret_cast<uintptr_t>(raw[i]);
+#endif
+    return count;
+}
+
+void on_signal(int signal, siginfo_t* info, void* context) {
     if ((signal == SIGSEGV || signal == SIGBUS) && spu_store_fault(reinterpret_cast<uintptr_t>(info->si_addr))) return;
     // (A page the renderer made unreadable: its to resolve, and the access is made again when this returns.)
     if (uint32_t guest = 0; (signal == SIGSEGV || signal == SIGBUS) && to_guest(reinterpret_cast<uintptr_t>(info->si_addr), guest) && (watch_fault(guest) || renderer_fault(guest)))
@@ -413,13 +620,11 @@ void on_signal(int signal, siginfo_t* info, void*) {
     begin_report();
     describe(signal_text(signal, info->si_code),
              reinterpret_cast<uintptr_t>(info->si_addr), signal == SIGSEGV || signal == SIGBUS);
-#if defined(QILIN_HAS_BACKTRACE)
-    void* raw[256];
-    const int count = backtrace(raw, 256);
+    Interrupted at;
+    interrupted(context, at);
     uintptr_t frames[256];
-    for (int i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
-    print_guest_stack(frames, static_cast<size_t>(count));
-#endif
+    print_guest_stack(frames, frames_from(at, frames, std::size(frames)), true);
+    print_host_registers(at.registers, at.count);
     end_report();
 }
 
@@ -522,6 +727,9 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions) {
     g_by_host.reserve(functions.size());
     for (const qilin::rt::LiftedFunction& f : functions) g_by_host.push_back({reinterpret_cast<uintptr_t>(f.fn), f.address});
     std::ranges::sort(g_by_host, {}, &HostFunction::host);
+    // (Not where a function's address in the table is a linker's jump to it, as in a build made to be linked again quickly.)
+    g_begins_known = std::any_of(g_by_host.begin(), g_by_host.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(g_by_host.size(), 64)),
+                                 [](const HostFunction& f) { return function_begin(f.host) == f.host; });
     g_starts.reserve(functions.size());
     for (const qilin::rt::LiftedFunction& f : functions) g_starts.push_back(f.address);
     std::ranges::sort(g_starts);
@@ -541,6 +749,71 @@ void say_where_and_state() {
 }
 
 bool faults_handled() { return g_installed; }
+
+uint32_t lifted_function_of_host(uintptr_t address) {
+    const auto after = std::upper_bound(g_by_host.begin(), g_by_host.end(), address, [](uintptr_t a, const HostFunction& f) { return a < f.host; });
+    if (after == g_by_host.begin()) return 0;
+    const HostFunction& found = *std::prev(after);
+    // (What lies behind it may be the runtime's: after the last of them it all is.)
+    if (const uintptr_t begin = g_begins_known ? function_begin(address) : 0) return begin == found.host ? found.guest : 0;
+    if (another_begins(found.host, address)) return 0;
+    return after != g_by_host.end() || address - found.host < 0x10000 ? found.guest : 0;
+}
+
+uint32_t host_thread_id() {
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentThreadId());
+#else
+    return 0;
+#endif
+}
+
+std::string places_in_game([[maybe_unused]] uint32_t host_thread) {
+    std::string text;
+#if defined(_WIN32)
+    if (g_by_host.empty() || !host_thread || host_thread == GetCurrentThreadId()) return text;
+    const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, host_thread);
+    if (!thread) return text;
+    // While it stands still nothing is asked that could wait for it (memory, the unwinder's lock): its registers and the top
+    // of its stack are only copied.
+    static uintptr_t stack[4096];  // (one list at a time: log_guest_threads' lock)
+    size_t words = 0;
+    uintptr_t pc = 0;
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(thread, &context)) {
+#if defined(_M_ARM64)
+            pc = static_cast<uintptr_t>(context.Pc);
+            const auto sp = static_cast<uintptr_t>(context.Sp);
+#else
+            pc = static_cast<uintptr_t>(context.Rip);
+            const auto sp = static_cast<uintptr_t>(context.Rsp);
+#endif
+            MEMORY_BASIC_INFORMATION memory{};
+            if (sp % 8 == 0 && VirtualQuery(reinterpret_cast<const void*>(sp), &memory, sizeof memory) && memory.State == MEM_COMMIT &&
+                !(memory.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+                words = std::min((reinterpret_cast<uintptr_t>(memory.BaseAddress) + memory.RegionSize - sp) / 8, std::size(stack));
+                std::memcpy(stack, reinterpret_cast<const void*>(sp), words * 8);
+            }
+        }
+        ResumeThread(thread);
+    }
+    CloseHandle(thread);
+    char one[24];
+    uint32_t before = lifted_function_of_host(pc);
+    if (before) std::snprintf(one, sizeof one, " at %08x", before), text = one;
+    for (size_t i = 0, shown = 0; i < words && shown < 6; ++i) {
+        // (A return address into the game's code: only those, by where its functions lie, before anything dearer is asked.)
+        if (stack[i] <= g_by_host.front().host || stack[i] >= g_by_host.back().host + 0x100000) continue;
+        const uint32_t function = lifted_function_of_host(stack[i] - 1);
+        if (!function || function == before) continue;
+        std::snprintf(one, sizeof one, "%s%08x", shown++ ? ", " : " under ", function), text += one;
+        before = function;
+    }
+#endif
+    return text;
+}
 
 uint32_t lifted_function_at(uint32_t address) {
     const auto it = std::ranges::upper_bound(g_starts, address);

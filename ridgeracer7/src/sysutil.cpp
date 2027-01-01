@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "computer_time_zone.hpp"
 #include "kernel.hpp"
 #include "renderer.hpp"
 #include "settings.hpp"
@@ -59,8 +61,8 @@ void cellSysutilGetSystemParamInt(Cpu& c) {
     case kEnterButton: value = console_settings().enter_button; break;
     case kDateFormat: value = g_settings.date_format; break;
     case kTimeFormat: value = g_settings.time_format; break;
-    case kTimeZone: value = console_settings().time_zone; break;
-    case kSummerTime: value = g_settings.summer_time; break;
+    case kTimeZone: value = console_time_zone_minutes(); break;
+    case kSummerTime: value = console_summer_time_minutes() ? 1 : 0; break;
     case kParentalLevel: value = g_settings.parental_level; break;
     case kRestrictLevelZero:
     case kHasNetworkAccount: value = 0; break;
@@ -156,8 +158,8 @@ void cellSysutilUnregisterCallback(Cpu& c) {
 // ---- the message dialog (cellMsgDialog...) ----
 // The system's dialog over the game's picture: a message, and perhaps buttons for the player. As in the system, opening one
 // returns at once, and the player's answer reaches the game's function at a later cellSysutilCheckCallback. The dialog is
-// shown by the window's thread (main.cpp: a message box of the host's own); one with no buttons is held open, its text in
-// the log, until the game closes it. *Drawing it over the game's picture, as the console does, comes with the settings menu.*
+// shown by the window's thread: over the game's picture, as the console does, where its menu can draw (system_dialog), else
+// in a message box of the host's own (take_dialog, main.cpp), which takes no controller.
 struct Dialog {
     bool open = false, waiting = false, answered = false;
     uint32_t type = 0, function = 0, user = 0;
@@ -168,6 +170,8 @@ struct Dialog {
 };
 Dialog g_dialog;  // guarded by g_callbacks_mutex
 uint64_t g_dialog_id = 0;
+uint64_t g_dialog_shown = 0;  // the last one system_dialog gave
+bool g_dialog_drawn = false;  // (system_dialog_drawn)
 
 // The dialog's buttons, from its type (bits 4 to 6): 1 yes and no, 2 OK. *0 is taken as OK too, a stated reading of this first
 // version of the call (cellMsgDialogOpen, before Open2): the game opens its notice at start-up with 0 and then waits for the
@@ -365,17 +369,24 @@ constexpr NativeImport kImports[] = {
 
 }  // namespace
 
-int32_t console_time_zone_minutes() { return console_settings().time_zone; }
+int32_t console_time_zone_minutes() {
+    const int32_t set = console_settings().time_zone;
+    return set == kComputerTimeZone ? computer_time_zone().standard : set;
+}
 // (SUMMERTIME is 0 or 1, as cellSysutilGetSystemParamInt gives it: on, the clock is an hour ahead, not a minute.)
-int32_t console_summer_time_minutes() { return g_settings.summer_time ? 60 : 0; }
+int32_t console_summer_time_minutes() {
+    if (console_settings().time_zone == kComputerTimeZone) return computer_time_zone().summer;
+    return g_settings.summer_time ? 60 : 0;
+}
 
 uint64_t take_dialog(std::string& text, uint32_t& buttons) {
     const std::lock_guard lock(g_callbacks_mutex);
     complete_due_dialog();
-    if (!g_dialog.open || !g_dialog.waiting) return 0;
+    if (!g_dialog.open || !g_dialog.waiting || g_dialog_drawn) return 0;
     text = g_dialog.text;
     buttons = dialog_buttons(g_dialog.type);
     g_dialog.waiting = false;
+    g_dialog_shown = 0;
     return g_dialog.id;
 }
 void answer_dialog(uint64_t id, int32_t button) {
@@ -385,6 +396,23 @@ void answer_dialog(uint64_t id, int32_t button) {
     g_dialog.answered = true;
     g_dialog.answer = button;
     qilin::rt::log("the player answers the dialog: %d", button);
+}
+
+void system_dialog_drawn(bool can) {
+    const std::lock_guard lock(g_callbacks_mutex);
+    const bool drawn = can && !std::getenv("RR7_ANSWER");
+    if (!drawn && g_dialog.open && !g_dialog.answered && g_dialog.id == g_dialog_shown) g_dialog.waiting = true;  // (the message box's after all)
+    g_dialog_drawn = drawn;
+}
+bool system_dialog(SystemDialog& shown) {
+    const std::lock_guard lock(g_callbacks_mutex);
+    complete_due_dialog();
+    // (One that a message box has already is that one's.)
+    if (!g_dialog_drawn || !g_dialog.open || g_dialog.answered || (!g_dialog.waiting && g_dialog.id != g_dialog_shown)) return false;
+    g_dialog.waiting = false;
+    g_dialog_shown = g_dialog.id;
+    if (shown.id != g_dialog.id) shown = {g_dialog.id, g_dialog.text, dialog_buttons(g_dialog.type) == 1};
+    return true;
 }
 
 void system_event(uint64_t status, uint64_t parameter) {

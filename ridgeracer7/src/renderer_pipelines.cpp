@@ -23,6 +23,7 @@
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as the runs made while making this build left it (tools/make_pipeline_seed.py)
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "qilin/rt/thread.hpp"
 
 namespace rr7 {
@@ -34,7 +35,7 @@ namespace host = qilin::host;
 
 }  // namespace
 
-VkShaderModule PipelineCache::module_of(const qilin::rt::TranslatedShader& s, unsigned form) {
+VkResult PipelineCache::module_of(const qilin::rt::TranslatedShader& s, unsigned form, VkShaderModule& module) {
     const std::lock_guard lock(modules_mutex_);
     auto& m = modules_[&s][form];
     if (!m) {
@@ -42,9 +43,10 @@ VkShaderModule PipelineCache::module_of(const qilin::rt::TranslatedShader& s, un
         info.codeSize = (form ? s.variant_words[form] : s.spirv_words) * 4;
         info.pCode = form ? s.variant_spirv[form] : s.spirv;
         if (!info.pCode) fatal("the %s program at %08x has no form %u", s.vertex ? "vertex" : "fragment", s.address, form);
-        host::check(vkCreateShaderModule(gpu_->device, &info, nullptr, &m), "vkCreateShaderModule");
+        if (const VkResult made = vkCreateShaderModule(gpu_->device, &info, nullptr, &m); made != VK_SUCCESS) return m = VK_NULL_HANDLE, made;
     }
-    return m;
+    module = m;
+    return VK_SUCCESS;
 }
 
 namespace {
@@ -131,7 +133,7 @@ std::array<float, 4> blend_constant_colour(uint32_t color, uint32_t color2, uint
 
 VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     const float bias_limit = gpu_->properties.limits.maxSamplerLodBias;
-    const float bias = std::clamp(s.bias, -bias_limit, bias_limit);
+    const float bias = gpu_->sampler_lod_bias ? std::clamp(s.bias, -bias_limit, bias_limit) : 0.0f;  // (a Mac's driver may have none)
     const float min_lod = s.mip ? s.min_lod : 0.0f;
     const float max_lod = s.mip ? std::max(s.min_lod, s.max_lod) : 0.25f;
     const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
@@ -502,7 +504,7 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
             if (const uint8_t f = static_cast<uint8_t>(k[12 + a / 4] >> (8 * (a % 4))); f && !vertex_format_usable(f)) return VK_NULL_HANDLE;
     }
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = module_of(*vs, vertex_form), stages[0].pName = "main";
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].pName = "main";
     // The vertex program's specialisation constants (rsx_spirv.hpp): the clip form's planes' tests, 0 to 5, 6, whether the
     // picture may be wider than the game's, and 7, the points form's size. A constant the program doesn't have is passed over.
     std::array<uint32_t, 8> vertex_constants{};
@@ -519,7 +521,7 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     const VkSpecializationMapEntry fragment_entry{0, 0, sizeof alpha_tested};
     const VkSpecializationInfo fragment_info{1, &fragment_entry, sizeof alpha_tested, &alpha_tested};
     stages[1].pSpecializationInfo = &fragment_info;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = module_of(*fs, fragment_form), stages[1].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].pName = "main";
     std::array<VkVertexInputBindingDescription, 16> bindings{};
     std::array<VkVertexInputAttributeDescription, 16> attributes{};
     uint32_t inputs = 0;
@@ -583,7 +585,13 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     info.pDepthStencilState = &depth;
     info.layout = layout_;
     VkPipeline p = VK_NULL_HANDLE;
-    const auto create = [&] { return vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p); };
+    // (Its programs given to the driver first: one it won't have, or has no memory for, is as the pipeline refused. The game ended for
+    // it, even where no draw had asked for that program yet.)
+    const auto create = [&] {
+        VkResult r = module_of(*vs, vertex_form, stages[0].module);
+        if (r == VK_SUCCESS) r = module_of(*fs, fragment_form, stages[1].module);
+        return r == VK_SUCCESS ? vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p) : r;
+    };
     const VkResult made = recorded ? create() : host::when_memory_is_short(create);
     if (made == VK_SUCCESS) return p;
     // (One made ahead for which there is no memory just now is left: the game ended for it, though no draw may ever ask for
@@ -813,6 +821,7 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
 }
 
 void PipelineCache::worker() {
+    qilin::rt::name_this_thread("pipelines");
     try {
         make_pipelines();
     } catch (const host::DeviceLost&) {
@@ -875,9 +884,14 @@ void PipelineCache::make_pipelines() {
     ahead_done_ = true;
     made_.notify_all();
     for (;;) {
-        work_.wait(lock, [&] { return save_asked_ || stopping_ || !special_.empty(); });
+        work_.wait(lock, [&] { return save_asked_ || keys_asked_ || stopping_ || !special_.empty(); });
         if (stopping_) return;
         make_asked();
+        if (std::exchange(keys_asked_, false)) {
+            lock.unlock();
+            write_keys();
+            lock.lock();
+        }
         if (!save_asked_) continue;
         save_asked_ = false;
         lock.unlock();
@@ -915,6 +929,48 @@ void PipelineCache::save(bool now) {
     work_.notify_one();
 }
 
+void PipelineCache::keep_keys(std::chrono::nanoseconds quiet) {
+    const uint64_t made = made_drawing_.load(std::memory_order_relaxed) + made_special_.load(std::memory_order_relaxed);
+    if (made == keys_kept_ || folder_.empty()) return;
+    const auto time = std::chrono::steady_clock::now();
+    if (made != keys_seen_) keys_seen_ = made, keys_quiet_from_ = time;
+    if (time - keys_quiet_from_ < quiet) return;
+    const std::lock_guard lock(mutex_);
+    if (!working_ || time < retry_after_) return;
+    keys_kept_ = made, keys_asked_ = true;
+    work_.notify_one();
+}
+
+std::vector<uint8_t> PipelineCache::keys_file(std::vector<PipelineKey> keys, uint64_t& hash) {
+    std::ranges::sort(keys);  // (the same pipelines, the same file)
+    std::vector<uint8_t> out;
+    KeysHeader kh{};
+    std::memcpy(kh.magic, kKeysMagic, sizeof kh.magic);
+    kh.version = kPipelineKeyVersion, kh.count = static_cast<uint32_t>(keys.size());
+    hash = kh.hash = fnv64(keys.data(), keys.size() * sizeof(PipelineKey));
+    append(out, kh);
+    out.insert(out.end(), reinterpret_cast<const uint8_t*>(keys.data()), reinterpret_cast<const uint8_t*>(keys.data() + keys.size()));
+    return out;
+}
+
+// (What was made stays to be saved: the driver's own cache goes to disk with it at a quiet time, as before. A failure is said then.)
+void PipelineCache::write_keys() {
+    const std::lock_guard files(files_mutex_);
+    std::vector<PipelineKey> keys;
+    {
+        const std::lock_guard lock(mutex_);
+        for (const auto& [key, p] : pipelines_)
+            if (p) keys.push_back(key);
+    }
+    uint64_t hash = 0;
+    const std::vector<uint8_t> out = keys_file(std::move(keys), hash);
+    const OnDisk now{out.size(), hash};
+    if (now == keys_on_disk_) return;
+    std::error_code e;
+    std::filesystem::create_directories(folder_, e);
+    if (write_file(folder_ / kKeysFile, out)) keys_on_disk_ = now;
+}
+
 void PipelineCache::write_files(bool now) {
     const std::lock_guard files(files_mutex_);
     uint64_t pending;
@@ -928,19 +984,13 @@ void PipelineCache::write_files(bool now) {
         for (const auto& [key, p] : pipelines_)
             if (p) keys.push_back(key);
     }
-    std::ranges::sort(keys);  // (the same pipelines, the same file)
-    std::vector<uint8_t> out;
-    KeysHeader kh{};
-    std::memcpy(kh.magic, kKeysMagic, sizeof kh.magic);
-    kh.version = kPipelineKeyVersion, kh.count = static_cast<uint32_t>(keys.size());
-    kh.hash = fnv64(keys.data(), keys.size() * sizeof(PipelineKey));
-    append(out, kh);
-    out.insert(out.end(), reinterpret_cast<const uint8_t*>(keys.data()), reinterpret_cast<const uint8_t*>(keys.data() + keys.size()));
+    uint64_t keys_hash = 0;
+    const std::vector<uint8_t> out = keys_file(std::move(keys), keys_hash);
     CacheHeader ch{};
     const std::vector<uint8_t> cache = driver_cache_file(*gpu_, vk_cache_, ch);
     // Only a file whose bytes would differ is written: a pipeline a draw made before the worker came to it counts as made, though
     // an earlier run recorded it, and both files were written again as they were.
-    const OnDisk new_keys{out.size(), kh.hash}, new_cache{ch.bytes, ch.hash};
+    const OnDisk new_keys{out.size(), keys_hash}, new_cache{ch.bytes, ch.hash};
     bool keys_written = new_keys == keys_on_disk_, cache_written = !cache.empty() && new_cache == cache_on_disk_;
     const auto write = [&] {
         std::error_code e;

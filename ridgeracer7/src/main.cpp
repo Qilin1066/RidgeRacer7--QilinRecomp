@@ -41,6 +41,8 @@
 
 #include "computer.hpp"
 #include "disturb.hpp"
+#include "documents_game.hpp"
+#include "freeze_watch.hpp"
 #include "gcm.hpp"
 #include "graphics_care.hpp"
 #include "guest_thread.hpp"
@@ -52,11 +54,14 @@
 #include "test_driver.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
+#include "pad_words_said.hpp"
 #include "pause.hpp"
 #include "phone.hpp"
 #include "read_ahead.hpp"
 #include "save_files.hpp"
+#include "save_screens.hpp"
 #include "settings.hpp"
+#include "sound_calls.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/capture.hpp"
@@ -198,6 +203,8 @@ void finish_saves() {
         saves.swap(g_saves);
     }
     for (std::thread& t : saves) t.join();
+    // (A save the disk refused, tried a last time: what was played since the one before goes with the program else.)
+    if (!rr7::write_refused_saves()) qilin::rt::log("a save the disk refused still can't be written: the one before it is kept");
 }
 
 // Whether a file can be made in `folder` (written, then deleted): empty if so, else why not.
@@ -546,6 +553,58 @@ bool park_in_background(qilin::host::Display& display, std::atomic<uint64_t>& pa
 }
 #endif
 
+#if !defined(QILIN_IOS)
+namespace {
+// What is there to see while the last run still writes its files (rr7::take_over): a small window that says so. Closed, the
+// start is given up. (Not on Android, where the game's own window is the only one.)
+class LastRunWindow {
+public:
+    LastRunWindow() = default;
+    LastRunWindow(const LastRunWindow&) = delete;
+    LastRunWindow& operator=(const LastRunWindow&) = delete;
+    ~LastRunWindow() {
+        if (!begun_) return;
+        SDL_DestroyRenderer(renderer_), SDL_DestroyWindow(window_);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+    // Called each second: false once the player has closed it.
+    bool show() {
+#if !defined(__ANDROID__)
+        if (!tried_) {
+            tried_ = true;
+            std::fputs("ridgeracer7: the last run is still writing its saves and settings: waiting for it\n", stderr);
+            if (std::getenv("RR7_QUIET") || !SDL_InitSubSystem(SDL_INIT_VIDEO)) return true;
+            begun_ = true;
+            window_ = SDL_CreateWindow("Ridge Racer 7", 640, 120, 0);
+            if (window_) renderer_ = SDL_CreateRenderer(window_, "software");
+        }
+        if (!window_) return true;
+        for (SDL_Event event; SDL_PollEvent(&event);)
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
+        if (renderer_) {
+            SDL_SetRenderDrawColor(renderer_, 20, 20, 24, 255), SDL_RenderClear(renderer_);
+            SDL_SetRenderDrawColor(renderer_, 235, 235, 235, 255), SDL_SetRenderScale(renderer_, 1.5f, 1.5f);
+            SDL_RenderDebugText(renderer_, 16, 24, "The last run is still writing its files.");
+            SDL_RenderDebugText(renderer_, 16, 42, "The game starts as soon as it is done.");
+            SDL_RenderPresent(renderer_);
+        }
+#endif
+        return true;
+    }
+
+private:
+    bool tried_ = false, begun_ = false;
+    SDL_Window* window_ = nullptr;
+    SDL_Renderer* renderer_ = nullptr;
+};
+int stay_out(const std::string& text) {
+    std::fprintf(stderr, "ridgeracer7: %s\n", text.c_str());
+    if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
+    return 3;
+}
+}  // namespace
+#endif
+
 #if defined(QILIN_IOS)
 // iPadOS and iOS: started by main at the end of this file, which finds the game's folder in the app's Documents.
 static int run_game(int argc, char** argv) {
@@ -610,10 +669,9 @@ int main(int argc, char** argv) {
     qilin::rt::set_after_fatal(rr7::say_where_and_state);
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
-    // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
+    // The program (read, hashed and its tables read) on a thread of its own, while this one looks for the
     // fonts: the two waits for the disk side by side, each error said in the order it always was.
     auto loading = std::async([&files] { return qilin::load_game_elf(*files); });
-    const std::string disc_problems = files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir);
     const std::filesystem::path flash_found = flash_arg ? std::filesystem::path() : qilin::find_flash(*files);
     const auto elf = loading.get();
     if (!elf) fatal("%s", elf.error().c_str());
@@ -630,11 +688,16 @@ int main(int argc, char** argv) {
               named(qilin::rt::kLiftedFrom).c_str(), qilin::utf8_path(files->elf).c_str(), named(elf->sha256()).c_str(), elf->sha256().c_str(),
               qilin::rt::kLiftedFrom);
     }
-    // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
+    // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2), and for an RR7.DAT of
+    // another length than its program's too.
+    const std::string disc_problems =
+        files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir, qilin::known_disc_file_size(elf->sha256(), "RR7.DAT"));
     if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
+    // (The log names it where its drive goes; F9 packs the log for others to read.)
+    qilin::host::hide_from_reports(files->usrdir.empty() ? files->elf.parent_path() : files->usrdir.parent_path().parent_path(), "<game folder>");
     if (flash_arg) {
         info.flash = qilin::native_path(flash_arg);
         // (The fonts the game opens, as the launcher's check looks for them: a data/font folder without them passed, and the
@@ -652,12 +715,18 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)  // (an iPad runs one copy of an app, in a folder of its own)
     // One copy of the game to a data folder (paths.hpp; Billy Hatcher's), taken before the log is turned over. (Test runs
     // side by side give each its own folder: RIDGERACER7_SAVE_DIR.)
-    if (!qilin::host::lock_user_folder(3000)) {
-        const std::string text = "Ridge Racer 7 is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
-                                 ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "ridgeracer7: %s\n", text.c_str());
-        if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
-        return 3;
+    // (The window of a run just closed is gone before its last files are written: started again at once, there was nothing to
+    // close. Its log says that it is at them; it has twenty seconds and some for a save, begin_end.)
+    {
+        LastRunWindow window;
+        switch (rr7::take_over([] { return qilin::host::lock_user_folder(1000); }, [] { return rr7::log_end(qilin::host::user_folder() / "ridgeracer7.log"); },
+                               [&] { return window.show(); })) {
+        case rr7::Restart::had: break;
+        case rr7::Restart::leave: std::fputs("ridgeracer7: another start was first, or the wait was given up\n", stderr); return 0;
+        case rr7::Restart::running: return stay_out("Ridge Racer 7 is already running with the data folder " + qilin::shown_path(qilin::host::user_folder()) +
+                                                    ". Close it first: two copies would overwrite each other's saves and settings.");
+        case rr7::Restart::still_ending: return stay_out("Ridge Racer 7 was closed a moment ago and is still writing its last files. Wait a little, then start it again.");
+        }
     }
 #endif
     info.hdd = qilin::host::user_folder() / "dev_hdd0";
@@ -669,19 +738,34 @@ int main(int argc, char** argv) {
     // The settings file (ridgeracer7.ini), in the data folder with the saves; the console's settings the game reads from it.
     const std::filesystem::path data_folder = qilin::host::user_folder();
     std::string last_stop;  // what stopped the run before this one, if it didn't end as asked
+    bool last_cut = false;  // it ended without a word
     // The log, beside the console's: ridgeracer7.log in the data folder for this run (F9's capture takes it), and
     // ridgeracer7.old.log the run before, so that starting the game again after a crash doesn't lose what the crash said.
     {
         const std::filesystem::path log = data_folder / "ridgeracer7.log";
         std::error_code ec;
         std::filesystem::rename(log, data_folder / "ridgeracer7.old.log", ec);
-#if !defined(_WIN32) && !defined(QILIN_IOS) && !defined(__ANDROID__)
-        // (Windows has a message box for it, the iPad and Android their own. Told once: the log is turned over each start.)
-        if (!ec) last_stop = rr7::stop_in_log(data_folder / "ridgeracer7.old.log");
+        const std::filesystem::path old_log = data_folder / "ridgeracer7.old.log", crash_log = data_folder / "ridgeracer7.crash.log";
+#if defined(QILIN_IOS)
+        // (The iPad shows the stops the runtime decides on as they come, and no fault of the game's: that one is told now.)
+        if (!ec && !rr7::stop_was_shown(old_log)) last_stop = rr7::stop_in_log(old_log);
+#elif defined(_WIN32)
+        if (!ec && rr7::stop_was_unseen(old_log)) last_stop = rr7::stop_in_log(old_log);
+#elif !defined(__ANDROID__)
+        // (Windows has a message box for it, and Android its own. Told once: the log is turned over each start.)
+        if (!ec) last_stop = rr7::stop_in_log(old_log);
 #endif
+        // A run that ended without a word, which nobody was told of and whose log was gone a start later. (A phone's or an
+        // iPad's system ends an app in the background, which is no fault.)
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+        constexpr bool kTellsCut = false;
+#else
+        constexpr bool kTellsCut = true;
+#endif
+        last_cut = kTellsCut && !ec && rr7::log_end(old_log) == rr7::LogEnd::cut;
         // The last log that ended with a stop is kept as ridgeracer7.crash.log, however many starts come after it: started
         // twice more, what a crash said was gone before anybody asked for it.
-        if (!ec) rr7::keep_stop_log(data_folder / "ridgeracer7.old.log", data_folder / "ridgeracer7.crash.log");
+        if (!ec) rr7::keep_stop_log(old_log, crash_log, kTellsCut);
         const bool append = ec && ec != std::errc::no_such_file_or_directory;
         if (append) {
             std::fprintf(stderr, "ridgeracer7: can't rotate %s (%s), appending this session\n",
@@ -699,6 +783,10 @@ int main(int argc, char** argv) {
             qilin::rt::log("an earlier run stopped by itself (%s; its log is ridgeracer7.crash.log):", rr7::log_time(data_folder / "ridgeracer7.crash.log").c_str());
             for (const std::string& line : earlier) qilin::rt::log("  | %s", line.c_str());
         }
+        if (last_cut) {
+            qilin::rt::log("the last run ended without a word, neither closed nor stopped by an error (its log is ridgeracer7.old.log). Its last lines:");
+            for (const std::string& line : rr7::last_lines(old_log)) qilin::rt::log("  | %s", line.c_str());
+        }
     }
     // The host layer's notes (a wait for the GPU that goes on and on) into the log too.
     qilin::host::set_log_handler([](const char* line) { qilin::rt::log("%s", line); });
@@ -706,7 +794,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
     if (!last_stop.empty()) {
         settings_problems.push_back("The game stopped by itself the last time: " + last_stop);
-        settings_problems.push_back("  To report it, send " + qilin::utf8_path(data_folder / "ridgeracer7.old.log"));
+        settings_problems.push_back("  To report it, send " + qilin::shown_path(data_folder / "ridgeracer7.old.log"));
+    }
+    if (last_cut && !std::getenv("RR7_QUIET")) {
+        settings_problems.push_back("The game ended the last time without being closed (it vanished, it was ended from outside, or the computer went off).");
+        settings_problems.push_back("  If it vanished or stood still by itself, report it with " + qilin::shown_path(data_folder / "ridgeracer7.old.log"));
     }
     // A data folder that can't be written (full, read-only, or kept from the game by a virus scanner's folder guard) keeps
     // nothing past this run: saves, settings, the log, the pipelines made (so each start makes them again). It was only
@@ -714,7 +806,7 @@ int main(int argc, char** argv) {
     if (const std::string why = writable(data_folder); !why.empty()) {
         qilin::rt::log("the data folder %s can't be written (%s): this run's saves, settings, log and pipelines won't be kept",
                        qilin::utf8_path(data_folder).c_str(), why.c_str());
-        settings_problems.push_back("The data folder " + qilin::utf8_path(data_folder) + " can't be written (" + why + "):");
+        settings_problems.push_back("The data folder " + qilin::shown_path(data_folder) + " can't be written (" + why + "):");
         settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made). Free some space, or make sure the");
         settings_problems.push_back("  folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
     }
@@ -758,23 +850,42 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (const std::string names = files->usrdir.empty() ? std::string() : qilin::short_disc_files(files->usrdir, elf->sha256()); !names.empty()) {
+        qilin::rt::log("shorter than on the disc: %s", names.c_str());
+        settings_problems.push_back("The copy of the disc is cut short: " + names + ".");
+        settings_problems.push_back("  Its music or films stop before their end. Copy PS3_GAME from your disc again, whole.");
+    }
     // An older copy of a save the player asked back (the settings menu's Save recovery), before the game reads its saves.
     for (const std::string& said : rr7::apply_save_restores(rr7::savedata_folder(info.hdd), data_folder / "save-history")) {
         qilin::rt::log("%s", said.c_str());
         settings_problems.push_back(said);
     }
+    // No save of this game here, and one in the RPCS3 the program and the fonts came from: offered in Save recovery. (That folder
+    // is only read.)
+    for (const std::filesystem::path& flash : qilin::flash_candidates(*files)) {
+        const std::filesystem::path theirs = flash.parent_path() / "dev_hdd0";
+        std::error_code error;
+        if (std::filesystem::equivalent(theirs, info.hdd, error) || !std::filesystem::is_directory(theirs / "home", error)) continue;
+        if (!rr7::offer_found_save(rr7::savedata_folder(info.hdd), data_folder / "save-history", theirs / "home", "BLJS10001GAME", "GAME", 0x77)) continue;
+        qilin::host::hide_from_reports(flash.parent_path(), "<RPCS3 folder>");
+        qilin::rt::log("a save of the game was found in %s and copied for Save recovery", qilin::utf8_path(theirs).c_str());
+        settings_problems.push_back("A save of this game was found in RPCS3. To go on with it: in the menu, Save recovery, Previous saves,");
+        settings_problems.push_back("  Restore at the next start; then quit the game and start it again.");
+        break;
+    }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     {
+        const std::string kinds = rr7::processor_kinds();
         int percent = -1;
         const SDL_PowerState power = SDL_GetPowerInfo(nullptr, &percent);
-        qilin::rt::log("computer: %s, %s, %d threads, %d MB of memory%s", rr7::system_name().c_str(), rr7::processor_name().c_str(),
-                       SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM(), power == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
+        qilin::rt::log("computer: %s, %s, %d threads%s, %d MB of memory%s%s", rr7::system_name().c_str(), rr7::processor_name().c_str(),
+                       SDL_GetNumLogicalCPUCores(), kinds.c_str(), SDL_GetSystemRAM(), rr7::power_mode().c_str(), power == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
         std::string changed;
         for (const std::string& line : rr7::settings_changed(settings)) changed += (changed.empty() ? "" : ", ") + line;
         qilin::rt::log("settings not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
         const qilin::KnownBuild* const known = qilin::known_build(elf->sha256());
         rr7::stop_state::game.set("the disc: " + info.title_id + ", " + (known ? std::string(known->name) : std::string("a program not known")));
-        rr7::stop_state::computer.set("the computer: " + rr7::system_name() + ", " + rr7::processor_name() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads, " +
+        rr7::stop_state::computer.set("the computer: " + rr7::system_name() + ", " + rr7::processor_name() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " threads" + kinds + ", " +
                                       std::to_string(SDL_GetSystemRAM()) + " MB");
         rr7::stop_state::settings.set("settings not at their defaults: " + (changed.empty() ? std::string("none") : changed));
     }
@@ -831,6 +942,7 @@ int main(int argc, char** argv) {
     o.x = settings.window_x == rr7::kWindowCentered ? o.kCentered : settings.window_x;
     o.y = settings.window_y == rr7::kWindowCentered ? o.kCentered : settings.window_y;
     o.maximized = settings.window_maximized;
+    o.remembered = settings.window_width >= 320 && settings.window_height >= 200;
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would;
     // ,<w>x<h>@<flip> after it: another size from that flip on, as a window dragged to it), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
@@ -861,7 +973,7 @@ int main(int argc, char** argv) {
         care_kept = rr7::care_from_text({text.data(), bytes});
         if (care_kept) host::Gpu::careful_with(care_kept->vendor, care_kept->device, care_kept->driver, care_kept->level);
     }
-    if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
+    if (!quiet && host::use_controller_db(qilin::utf8_path(data_folder / "").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
     g_start.settings = std::chrono::steady_clock::now();
     // While the window and the graphics device come up, the disc's drive has nothing to do: what the start and the menus load
@@ -997,8 +1109,7 @@ int main(int argc, char** argv) {
     static std::array<rr7::Frame, rr7::InterpolationCadence::kMaxExtraFrames> between_frames{};
     static size_t between_count = 0;
     static rr7::PictureSchedule<rr7::Frame> due_frames;
-    static FrameClock::time_point last_flip{};
-    static FrameClock::duration flip_period = std::chrono::microseconds(16683);
+    static rr7::FlipPeriod flip_period;
     // frame_mutex is held. A stalled window needs only the newest due picture.
     const auto publish_due = [](FrameClock::time_point now) {
         due_frames.take_due(now, [](const rr7::Frame& image) {
@@ -1025,16 +1136,12 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            if (last_flip != FrameClock::time_point{}) {
-                const auto measured = std::clamp<FrameClock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
-                flip_period += (measured - flip_period) / 8;
-            }
-            last_flip = now;
+            flip_period.flip(now);
             publish_due(now);
             if (f.paced && !f.rgba) {
                 for (size_t i = 0; i < between_count; ++i)
-                    due_frames.add(between_frames[i], now, flip_period, double{between_frames[i].phase}, double{between_frames[i].lead});
-                if (!f.between_samples) due_frames.add(f, now, flip_period, 1.0, double{f.lead});
+                    due_frames.add(between_frames[i], now, flip_period.period(), double{between_frames[i].phase}, double{between_frames[i].lead});
+                if (!f.between_samples) due_frames.add(f, now, flip_period.period(), 1.0, double{f.lead});
                 publish_due(now);
             } else {
                 due_frames.clear();  // (nothing between: shown at once)
@@ -1128,10 +1235,12 @@ int main(int argc, char** argv) {
     // threads is, and on screen, which stayed black with nothing said (GitHub issue 2). A dialog of the system's left
     // unanswered for 20 s is said in the log too: it is a window of its own, which another may hide.
     static std::atomic<bool> no_picture{false};
+    static std::atomic<bool> stands_still{false};  // no new frame for half a minute, in the middle of the game
     static std::atomic<bool> slept{false};  // (it woke more than ten seconds late: the computer slept)
     const auto watch = [] {
         uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
-        unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0, still_logged = 0;
+        unsigned main_still = 0, waiting = 0, dialog_open = 0;
+        rr7::FreezeWatch freeze;
         for (;;) {
             const double before = clock_with_sleep();
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -1146,16 +1255,23 @@ int main(int argc, char** argv) {
             }
             if (flips.load() == 0 && !rr7::pause_requested() && !in_dialog.load() && ++waiting == 20) {
                 qilin::rt::log("watchdog: no picture from the game 20 s after its start; where its threads are:");
-                rr7::log_guest_threads();
+                rr7::log_where_all_are();
                 no_picture = true;
             }
             const bool held = rr7::pause_requested() || in_dialog.load();
-            if (const uint64_t f = flips.load(); f != seen_flips || held) {
-                if (game_still >= 10) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", game_still);
-                seen_flips = f, game_still = 0;
-            } else if (++game_still == 10) {
-                qilin::rt::log("watchdog: the game has shown no new frame for 10 s (stuck, or a long load), at flip %llu", static_cast<unsigned long long>(f));
-                if (++still_logged <= 3) rr7::log_guest_threads();  // (where they are: what a stuck game waits for)
+            {
+                const uint64_t f = flips.load();
+                const rr7::FreezeWatch::Say say = freeze.look(f != seen_flips, held, f != 0);
+                seen_flips = f;
+                if (say.again_after) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", say.again_after);
+                if (say.still)
+                    qilin::rt::log("watchdog: the game has shown no new frame for 10 s (stuck, or a long load), at flip %llu", static_cast<unsigned long long>(f));
+                if (say.list) rr7::log_where_all_are();
+                if (say.player) {
+                    qilin::rt::log("watchdog: no new frame for 30 s: the player is told");
+                    stands_still = true;
+                }
+                if (say.player_again) stands_still = false;
             }
             if (const uint64_t p = main_passes.load(); p != seen_passes || in_dialog.load()) {
                 if (main_still >= 5) qilin::rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
@@ -1187,6 +1303,8 @@ int main(int argc, char** argv) {
     };
     // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
     const auto hide_window = [&] {
+        rr7::begin_end();  // (the sound goes with the window)
+        qilin::rt::log("%.*s", static_cast<int>(rr7::kEnding.size()), rr7::kEnding.data());  // (the next start looks for it)
         display.stop_wheel_force_test();
         display.use_wheel_forces(false);  // (no push goes on while the last things are written)
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
@@ -1201,7 +1319,7 @@ int main(int argc, char** argv) {
             display.resize_headless(w, h), o.width = static_cast<int>(w), o.height = static_cast<int>(h);
             shown_sizes.erase(shown_sizes.begin());
         }
-        if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
+        if (rr7::pause_requested()) display.pause_frame_times();  // the pause (the menu's, another window's) isn't a frame time
         {
             const std::lock_guard lock(frame_mutex);
             publish_due(FrameClock::now());
@@ -1221,7 +1339,7 @@ int main(int argc, char** argv) {
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
-            menu.frame_shown();  // (F9: a capture takes it)
+            menu.frame_shown(flips);  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
             // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
             if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
@@ -1269,7 +1387,7 @@ int main(int argc, char** argv) {
             gpu_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
             due_frames.clear();
             between_count = 0;
-            last_flip = {};
+            flip_period.forget_last();
         }
         shown_gpu_frame = -1;
         menu.graphics_gone();
@@ -1329,6 +1447,19 @@ int main(int argc, char** argv) {
         if (quiet && now - gone_since > std::chrono::seconds(90)) qilin::rt::fatal("no graphics device came back within 90 seconds (%s)", why.c_str());
         return false;
     };
+    // A picture that is in the window already isn't presented again: the loop waits for the game's next one, or until the next
+    // of those between is due. (It looked for one every millisecond: up to that much late, and a thousand wakes a second, also
+    // where none are made.)
+    if (!quiet)
+        display.set_idle_wait([](std::chrono::nanoseconds most) {
+            std::optional<FrameClock::time_point> due;
+            {
+                const std::lock_guard lock(frame_mutex);
+                due = due_frames.next_due();
+            }
+            if (due) most = std::clamp<std::chrono::nanoseconds>(*due - FrameClock::now(), std::chrono::nanoseconds(0), most);
+            rr7::wait_for_flip(most);
+        });
     if (!quiet)
         display.set_live_resize([&] {
             main_passes.fetch_add(1, std::memory_order_relaxed);
@@ -1351,12 +1482,21 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)
     bool away = false;                          // (pause_unfocused holds the game)
 #endif
-    unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
+    bool was_split = false;                     // two play
     while (display.poll() && !qilin::host::quit_requested()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         rr7::clock_beat();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
-        if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
+        if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu to go on.");
+#endif
+#if defined(_WIN32)
+        {
+            // (A turn of the loop later: the window may have lost the focus with it, which is a pause of its own.)
+            static bool left = false;
+            if (rr7::pause_for_it(left, !quiet && settings.pause_asleep, menu.is_open() || away, rr7::pause_requested()))
+                menu.pause_for("Paused: the computer was locked. Close this menu to go on.");
+            left |= qilin::host::take_session_left();
+        }
 #endif
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
         if (const bool gone = !quiet && settings.pause_unfocused && !display.focused() && (away || flips > 0); gone != away) {
@@ -1371,10 +1511,11 @@ int main(int argc, char** argv) {
 #endif
         }
 #endif
-        if (const unsigned pads = display.pad_count(); pads != pads_there) {
-            if (pads < pads_there && !quiet && settings.pause_on_disconnect)
-                menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
-            pads_there = pads;
+        for (const qilin::host::PadNews& news : display.take_pad_news()) {
+            const rr7::PadWords said = rr7::pad_words(news, settings.pause_on_disconnect && !quiet, was_split);
+            if (said.text.empty() || quiet) continue;
+            if (said.pauses) menu.pause_for(said.text);
+            else menu.notify(said.text, 8000);
         }
 #if defined(QILIN_IOS) || defined(__ANDROID__)
         if (display.take_low_memory()) rr7::renderer_low_memory();
@@ -1389,17 +1530,25 @@ int main(int argc, char** argv) {
         if (host::device_lost() && !draw_again()) continue;
         {
             // (The watchdog's word, above: shown until the first picture comes.)
-            static bool told = false;
+            static const std::string no_picture_text =
+                "Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" + qilin::shown_path(data_folder) +
+                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
+                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.";
+            static const std::string still_text =
+                "The game has stood still for half a minute. If it doesn't go on, close it and start it again: what was saved is safe.\n"
+                "To report it, send ridgeracer7.old.log, which is there after that start, from\n" + qilin::shown_path(data_folder) + ".";
+            static bool told = false, told_still = false;
             if (no_picture && !told) {
                 told = true;
-                menu.notify("Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" +
-                                qilin::utf8_path(data_folder) +
-                                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
-                                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.",
-                            600000);
+                menu.notify(no_picture_text, 600000);
             } else if (told && flips > 0) {
                 told = false, no_picture = false;
-                menu.notify("", 0);
+                menu.unsay(no_picture_text);
+            }
+            if (const bool still = stands_still; still != told_still) {
+                told_still = still;
+                if (still) menu.notify(still_text, 600000);
+                else menu.unsay(still_text);
             }
         }
         if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
@@ -1407,7 +1556,7 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS)
         qilin::host::rest_screen(menu.is_open());  // (the game and its sound wait: the screen may go off)
 #else
-        qilin::host::rest_screen(menu.is_open() || away);
+        qilin::host::rest_screen(menu.is_open() || away || display.minimized());  // (minimised, it is another program's screen)
 #endif
         // The pipelines made since the last time, to disk while the game waits (asked once a second: most find nothing to do).
 #if defined(QILIN_IOS)
@@ -1451,7 +1600,9 @@ int main(int argc, char** argv) {
             published_volume = volume;
         }
         rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
+        rr7::set_audio_device(settings.sound_device);
         display.set_stick_deadzone(settings.stick_deadzone);
+        display.set_wheel(settings.wheel_pedals, settings.wheel_turn);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
@@ -1460,6 +1611,8 @@ int main(int argc, char** argv) {
         // setting stays the player's: another program may have taken the memory, and is gone at the next start.
         if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) menu.notify(no_memory_for_it(lowered));
         if (const uint32_t instead = rr7::renderer_take_refused_scale()) menu.notify(no_memory_for_it(instead));
+        if (rr7::renderer_take_lowered_width()) menu.notify("The graphics card's memory doesn't hold the wide picture. The game draws 16:9 now.");
+        if (rr7::renderer_take_fsr3_given_up()) menu.notify("FSR 3 is off until the next start: the graphics card couldn't run it.");
         rr7::renderer_set_in_front(quiet || display.focused());
         // Another shape of the picture, by the setting or as the window goes to another monitor: the renderer's from its next
         // flip, and the game's cameras' as soon as it is so.
@@ -1491,7 +1644,15 @@ int main(int argc, char** argv) {
         // Headless replay runs can exercise the same cadence without a high-refresh monitor.
         static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
         const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
-        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? std::min(240.0, display_hz) : 120.0;
+        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? rr7::InterpolationCadence::for_display(display_hz, settings.vsync && !settings.variable_refresh) : 120.0;
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        // (Only to a player who loses pictures by it: a 60 Hz display has none in between.)
+        static bool told = false;
+        if (sparing && settings.interpolate && interpolation_hz > 60.5 && !std::exchange(told, true))
+            menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in.", 8000);
+#endif
+        // Minimised, or wholly behind other windows, the game goes on but draws nothing between its own pictures.
+        const bool unseen = !quiet && display.out_of_sight();
         // Fewer where drawing them all makes the game itself late (a second of play at a time: none while it is paused).
         static rr7::InterpolationEase ease;
         static double eased_hz = 0;
@@ -1500,7 +1661,7 @@ int main(int argc, char** argv) {
         const double wanted_hz = settings.interpolate && !sparing ? interpolation_hz : 0.0;
         static double eased_from = -1;
         rr7::renderer_expect_interpolation(wanted_hz);
-        if (const auto now = std::chrono::steady_clock::now(); waiting || wanted_hz != eased_from) {
+        if (const auto now = std::chrono::steady_clock::now(); waiting || unseen || wanted_hz != eased_from) {
             if (wanted_hz != eased_from) eased_hz = ease.next(wanted_hz, 0), eased_from = wanted_hz;
             eased_flips = flips, eased_films = rr7::renderer_film_pictures(), eased_at = now;
         } else if (now - eased_at >= std::chrono::seconds(1)) {
@@ -1512,7 +1673,16 @@ int main(int argc, char** argv) {
                                eased_hz < before ? " (the game itself was late with more)" : "");
             eased_flips = made, eased_films = films, eased_at = now;
         }
-        rr7::renderer_set_interpolation(eased_hz > 0, eased_hz);
+        rr7::renderer_set_interpolation(eased_hz > 0 && !unseen, eased_hz);
+        // What F3 and F9 say of the frame times is of the picture as it is set now: it held twenty seconds of the one before.
+        // (Not as the rate is eased: the late frames that did it are what is looked for.)
+        static auto timed = std::tuple<bool, bool, bool, unsigned, bool, std::string, bool, bool, double>{};
+        if (auto now = std::tuple<bool, bool, bool, unsigned, bool, std::string, bool, bool, double>{
+                settings.vsync, settings.variable_refresh, settings.low_latency, settings.render_resolution, settings.interpolate, settings.fsr3, settings.smaa, settings.fsr, display_hz};
+            now != timed) {
+            timed = std::move(now);
+            display.forget_frame_times();
+        }
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
         const bool generated = fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
@@ -1573,11 +1743,11 @@ int main(int argc, char** argv) {
             static rr7::TwoPlay two_play;
             const rr7::TwoPlay::Now players = two_play.look(rr7::two_players_now(), settings.second_player, second_there, first_away);
             const bool split = players.split;
-            static bool was_split = false;
             if (players.changed) let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
             if (split != was_split) {
                 was_split = split;
                 qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
+                if (split) menu.two_play_begin();
             }
             // (The game says nothing of it in a race: that player's car only rolls to a stop.)
             if (players.second_lost) {
@@ -1664,7 +1834,7 @@ int main(int argc, char** argv) {
                 rr7::answer_delete_screen(answered = asked.id, deletes ? asked.saves.front().name : std::string());
             }
         } else {
-            menu.look_for_deletion();
+            menu.look_for_screens();
         }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
         static const uint64_t capture_at = number_asked("RR7_CAPTURE", 0);
@@ -1672,7 +1842,7 @@ int main(int argc, char** argv) {
         if (capture_at && !captured && flips >= capture_at) captured = true, menu.request_capture();
         if (quiet && save_shown.empty()) {
             static uint64_t seen = 0;
-            if (const uint64_t now = flips; now != seen) seen = now, menu.frame_shown();
+            if (const uint64_t now = flips; now != seen) seen = now, menu.frame_shown(now);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
@@ -1729,18 +1899,12 @@ constexpr const char* kNoAddressSpace =
 fs::path game_in_documents() {
     const fs::path folder = ios::documents();
     for (;;) {
-        std::vector<fs::path> found;
-        std::error_code ec;
-        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = qilin::utf8_path(it->path().filename());
-            // (Not "._" files and the like: the Mac's resource forks, made by some copies.)
-            if (name.empty() || name[0] == '.' || name == "qilin" || name == "dev_flash" || !it->is_directory(ec)) continue;
-            if (qilin::find_game(it->path())) found.push_back(it->path());
-        }
-        std::sort(found.begin(), found.end());
+        const auto [found, not_whole] = rr7::games_in(folder);
         if (found.size() == 1) return found[0];
         std::string text;
-        if (found.empty()) {
+        if (found.empty() && !not_whole.empty()) {
+            text = "The game's folder here can't be used yet: " + not_whole + " Then press Check again.";
+        } else if (found.empty()) {
             text = "No game here yet. Ridge Racer 7 is built from your own copy: put your game folder (the one holding PS3_GAME, with "
                    "the EBOOT.elf RPCS3 decrypts beside EBOOT.BIN in PS3_GAME/USRDIR) in this app's folder. The Mac app's \"Play on "
                    "iPad\" copies it there; or use the Files app (On My iPad, Ridge Racer 7). Then press Check again.";

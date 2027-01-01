@@ -150,6 +150,7 @@ qilin_tool(qilin_recomp)
 add_library(qilin_rt STATIC
     runtime/src/memory.cpp
     runtime/src/report.cpp
+    runtime/src/thread_name.cpp
     runtime/src/unwind.cpp
 )
 target_include_directories(qilin_rt PUBLIC runtime/include)
@@ -187,8 +188,28 @@ add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
 target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
 set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
+add_test(NAME ridgeracer7_report_pipes COMMAND ridgeracer7_report_test pipes)
+set_tests_properties(ridgeracer7_report_pipes PROPERTIES TIMEOUT 150)
 add_test(NAME ridgeracer7_report_fatal COMMAND ridgeracer7_report_test fatal)
+add_test(NAME ridgeracer7_report_times COMMAND ridgeracer7_report_test times)
+set_tests_properties(ridgeracer7_report_times PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+    "^The test QilinRecomp 1[^\n]*\n\\[ +0\\.[0-9][0-9][0-9]\\] a line\r?\n  under it\r?\nstopped: as it is\r?\nthe process ended with code 0\r?\nnamed: the test")
 set_tests_properties(ridgeracer7_report_fatal PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "stopped: the reason 7\r?\n  what is known")
+# The limit over the program's end: a last step that hangs, and a file still being written.
+add_executable(ridgeracer7_exit_limit_test ridgeracer7/tests/exit_limit_test.cpp ridgeracer7/src/exit_limit.cpp host/src/writes_under_way.cpp)
+target_include_directories(ridgeracer7_exit_limit_test PRIVATE ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_exit_limit_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_exit_hang COMMAND ridgeracer7_exit_limit_test hang)
+add_test(NAME ridgeracer7_exit_files COMMAND ridgeracer7_exit_limit_test files)
+add_test(NAME ridgeracer7_exit_stop COMMAND ridgeracer7_exit_limit_test stop)
+set_tests_properties(ridgeracer7_exit_hang ridgeracer7_exit_files ridgeracer7_exit_stop PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_exit_stop PROPERTIES PASS_REGULAR_EXPRESSION "the stop was told whole" FAIL_REGULAR_EXPRESSION "the end took longer")
+set_tests_properties(ridgeracer7_exit_hang PROPERTIES PASS_REGULAR_EXPRESSION "the end took longer than 1 s[^\n]*\n[^\n]*the process ended with code 0")
+set_tests_properties(ridgeracer7_exit_files PROPERTIES PASS_REGULAR_EXPRESSION "the save is whole[^\n]*\n[^\n]*the end took longer than 1 s")
+add_executable(ridgeracer7_watch_test ridgeracer7/tests/watch_test.cpp ridgeracer7/src/computer.cpp)
+target_include_directories(ridgeracer7_watch_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_watch_test PRIVATE qilin_game qilin_warnings)
+add_test(NAME ridgeracer7_watch_test COMMAND ridgeracer7_watch_test)
 # The guest's clock: time the computer slept left out of it.
 add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
 target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
@@ -225,7 +246,7 @@ target_include_directories(ridgeracer7_two_players_test PRIVATE recomp/src runti
 target_link_libraries(ridgeracer7_two_players_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_two_players_test COMMAND ridgeracer7_two_players_test)
 add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_test.cpp
-    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/computer.cpp
+    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/computer.cpp
     runtime/src/memory.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
@@ -288,7 +309,7 @@ target_link_libraries(ridgeracer7_fault_retry_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_fault_retry_test COMMAND ridgeracer7_fault_retry_test)
 set_tests_properties(ridgeracer7_fault_retry_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
-    ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
+    ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp runtime/src/thread_name.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_timer_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_timer_test COMMAND ridgeracer7_timer_test)
@@ -323,25 +344,26 @@ add_test(NAME ridgeracer7_test_driver_test COMMAND ridgeracer7_test_driver_test)
 set(QILIN_LAUNCHER_QILIN qilin)
 include(tools/player-kit/launcher/launcher.cmake)
 add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
-    ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/tty.cpp)
-target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+    ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/tty.cpp host/src/cache_file.cpp)
+target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include host/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_game qilin_warnings Threads::Threads)  # (qilin_game: title.hpp's content helpers, for fs.cpp)
-foreach(case open read-close read-other files content disc-retries read-ahead threads stack tty)
+foreach(case open read-close read-other files content disc disc-unreadable disc-retries read-ahead threads stack tty)
     add_test(NAME ridgeracer7_runtime_io_${case} COMMAND ridgeracer7_runtime_io_test ${case})
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 60)
 endforeach()
 # SPU threads and SPURS tasks (spu.cpp) with made-up programs, no game.
 add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp ridgeracer7/src/guest_thread.cpp
-    ridgeracer7/src/host_profile.cpp)
+    ridgeracer7/src/host_profile.cpp runtime/src/thread_name.cpp)
 if(WIN32)
     target_link_libraries(ridgeracer7_spu_test PRIVATE dbghelp)
 endif()
 target_include_directories(ridgeracer7_spu_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spu_test PRIVATE qilin_game qilin_host qilin_warnings Threads::Threads)  # (qilin_host: the sound core's thread priority)
-foreach(case tasks group)
+foreach(case tasks group refused no-threads)
     add_test(NAME ridgeracer7_spu_${case} COMMAND ridgeracer7_spu_test ${case})
     set_tests_properties(ridgeracer7_spu_${case} PROPERTIES TIMEOUT 60)
 endforeach()
+set_tests_properties(ridgeracer7_spu_no-threads PROPERTIES PASS_REGULAR_EXPRESSION "the host won't start a thread[^\n]*1 SPU tasks wait")
 add_executable(ridgeracer7_spurs_test ridgeracer7/tests/spurs_test.cpp ridgeracer7/src/spurs.cpp)
 target_include_directories(ridgeracer7_spurs_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spurs_test PRIVATE qilin_warnings Threads::Threads)
@@ -350,14 +372,15 @@ add_test(NAME ridgeracer7_spurs_marks COMMAND ridgeracer7_spurs_test marks)
 set_tests_properties(ridgeracer7_spurs_capacity ridgeracer7_spurs_marks PROPERTIES TIMEOUT 60)
 # The scheduler and the synchronisation objects' waking orders, with guest memory stood in.
 add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
-    ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
+    ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
 target_include_directories(ridgeracer7_sched_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Threads)
 foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking behind timer-floor free mutex-fifo mutex-priority semaphore-fifo
-        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold wait-spans video)
+        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold stuck poll-loops raised wait-spans video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
     set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 60)
 endforeach()
+set_tests_properties(ridgeracer7_sched_stuck PROPERTIES PASS_REGULAR_EXPRESSION "where the others are\r?\nunexpected fatal: a thread was let go")
 # The sound mixer's pacing against a fake sound card and a fake game, and its ports' blocks: no window, card or game.
 add_executable(ridgeracer7_audio_test ridgeracer7/tests/audio_test.cpp)
 target_include_directories(ridgeracer7_audio_test PRIVATE host/include ridgeracer7/src)
@@ -573,9 +596,13 @@ if(QILIN_HOST)
     # (exit 77) where there's no Vulkan 1.3 device; CI's Linux jobs have Mesa's and
     # set QILIN_REQUIRE_GRAPHICS, which makes a skip a failure.
     add_executable(qilin_vktest host/tests/vktest.cpp)
-    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    # A computer without a graphics driver (the loader is pointed at none): the player is told what to install.
+    add_test(NAME qilin_vktest_no_driver COMMAND qilin_vktest --no-driver)
+    set_tests_properties(qilin_vktest_no_driver PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "VK_DRIVER_FILES=no-such-driver.json;VK_ICD_FILENAMES=no-such-driver.json")
     if(WIN32 OR (UNIX AND NOT APPLE AND NOT ANDROID))
         # A window's surface lost, its device lost, and its screen gone to another device: made again each time. The window is
         # never shown. (Skipped where there is none to be had, or no device that draws to one.)
@@ -667,7 +694,12 @@ add_executable(qilin_player_places_test host/tests/player_places_test.cpp)
 target_include_directories(qilin_player_places_test PRIVATE host/include)
 target_link_libraries(qilin_player_places_test PRIVATE qilin_warnings)
 add_test(NAME qilin_player_places_test COMMAND qilin_player_places_test)
-add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
+# The controllers' other rules (pad_rules.hpp), and the game's words on them.
+add_executable(qilin_pad_rules_test host/tests/pad_rules_test.cpp)
+target_include_directories(qilin_pad_rules_test PRIVATE host/include ridgeracer7/src)
+target_link_libraries(qilin_pad_rules_test PRIVATE qilin_warnings)
+add_test(NAME qilin_pad_rules_test COMMAND qilin_pad_rules_test)
+add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp host/src/png_write.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths Threads::Threads)  # (F9's PNGs made on a thread, as the file worker does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
@@ -736,6 +768,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
     ridgeracer7/src/audio.cpp
     ridgeracer7/src/computer.cpp
+    ridgeracer7/src/exit_limit.cpp
     ridgeracer7/src/fault.cpp
     ridgeracer7/src/font.cpp
     ridgeracer7/src/fs.cpp
@@ -814,11 +847,37 @@ target_link_libraries(ridgeracer7_machine PUBLIC qilin_game qilin_rt qilin_host 
 # are left as a report has them.
 add_executable(ridgeracer7_machine_test ridgeracer7/tests/machine_test.cpp)
 target_link_libraries(ridgeracer7_machine_test PRIVATE ridgeracer7_machine qilin_warnings Threads::Threads)
-foreach(case calls commands lost exit)
+set(RR7_MACHINE_CASES calls commands lost exit list leaf)
+if(WIN32)
+    list(APPEND RR7_MACHINE_CASES null heap)
+endif()
+# (Where the system says which function of the program an address is in, or the code between two shows it: not Apple's, nor
+# Windows on ARM64.)
+if(NOT APPLE AND NOT (WIN32 AND QILIN_ARM64))
+    list(APPEND RR7_MACHINE_CASES native)
+endif()
+foreach(case ${RR7_MACHINE_CASES})
     add_test(NAME ridgeracer7_machine_${case} COMMAND ridgeracer7_machine_test ${case})
     set_tests_properties(ridgeracer7_machine_${case} PROPERTIES TIMEOUT 60 ENVIRONMENT "RR7_QUIET=1")
 endforeach()
 set_tests_properties(ridgeracer7_machine_lost PROPERTIES PASS_REGULAR_EXPRESSION "stopped: The game's list of what to draw was damaged[^\n]*deadbeef")
+# (The second list: nothing has moved since the first. Where a thread is in the game's own code is known on Windows alone.)
+if(WIN32)
+    set(RR7_IN_GAME " at 00010010, under 00010030")
+endif()
+set_tests_properties(ridgeracer7_machine_list PROPERTIES PASS_REGULAR_EXPRESSION
+    "thread 00000077 .waiter., 1 calls to the system .0 since the last list.; inside system call 92 .sys_semaphore_wait. on 96000012, called from 12345678.*thread 00000078 .runner.[^\n]*in the game's own code${RR7_IN_GAME}.*the RSX: get [0-9a-f]+, put [0-9a-f]+")
+set_tests_properties(ridgeracer7_machine_leaf PROPERTIES PASS_REGULAR_EXPRESSION
+    "stopped: a[^\n]*guest address 50000000[^\n]*the first[^\n]*\n(  [^\n]*\n)*  in the game's function 00010020\r?\n  called from the game's function 00010030\r?\n(  [^\n]*\n)*  host:[^\n]*.50000000.")
+if(TEST ridgeracer7_machine_native)
+set_tests_properties(ridgeracer7_machine_native PROPERTIES PASS_REGULAR_EXPRESSION
+    "in the runtime's own code, called by the game's.\r?\n  in ridgeracer7_machine_test[^\n]*\n  called from the game's function 00010030")
+endif()
+if(WIN32)
+    set_tests_properties(ridgeracer7_machine_null PROPERTIES PASS_REGULAR_EXPRESSION "stopped: running code[^\n]*\n(  [^\n]*\n)*  called from the game's function 00010030")
+    set_tests_properties(ridgeracer7_machine_heap PROPERTIES PASS_REGULAR_EXPRESSION
+        "stopped: the program's own memory .its heap. was found damaged(.*)  called from the game's function 00010000(.*)no message could be shown")
+endif()
 set_tests_properties(ridgeracer7_machine_exit PROPERTIES
     PASS_REGULAR_EXPRESSION "stopped: the game ended itself with code 1[^\n]*\n.*  after 0:00:.*the computer had refused the game memory before"
     FAIL_REGULAR_EXPRESSION "stopped: .*stopped: ;refused the game memory.*refused the game memory;after 0:00:.*after 0:00:")
@@ -828,10 +887,11 @@ target_link_libraries(ridgeracer7_audio_import_test PRIVATE qilin_rt qilin_host 
 add_test(NAME ridgeracer7_audio_imports COMMAND ridgeracer7_audio_import_test)
 add_test(NAME ridgeracer7_audio_without_output COMMAND ridgeracer7_audio_import_test failed-output)
 add_test(NAME ridgeracer7_audio_quick_pause COMMAND ridgeracer7_audio_import_test quick-pause)
-set_tests_properties(ridgeracer7_audio_quick_pause PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+add_test(NAME ridgeracer7_audio_long_pause COMMAND ridgeracer7_audio_import_test long-pause)
+set_tests_properties(ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
 # Up to 3.7 s measured (2026-12-17) while a parallel build loaded every core; it waits up to 30 s for the mixer thread
 # (a bound on a hang), so the limit covers that.
-set_tests_properties(ridgeracer7_audio_imports ridgeracer7_audio_without_output ridgeracer7_audio_quick_pause PROPERTIES TIMEOUT 60)
+set_tests_properties(ridgeracer7_audio_imports ridgeracer7_audio_without_output ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause PROPERTIES TIMEOUT 60)
 if(WIN32)
     target_link_libraries(ridgeracer7_machine PRIVATE dbghelp)  # (RR7_PROFILE's host threads' names: host_profile.cpp)
 endif()
@@ -877,6 +937,9 @@ endif()
 add_executable(ridgeracer7_picture_rules_test ridgeracer7/tests/picture_rules_test.cpp)
 target_include_directories(ridgeracer7_picture_rules_test PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_picture_rules_test PRIVATE qilin_recomp qilin_host qilin_rt qilin_warnings)
+if(NOT QILIN_REAL_MSVC)
+    set_source_files_properties(ridgeracer7/tests/picture_rules_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+endif()
 add_test(NAME ridgeracer7_picture_rules_test COMMAND ridgeracer7_picture_rules_test)
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
@@ -913,6 +976,9 @@ add_test(NAME ridgeracer7_rsx_scaled COMMAND ridgeracer7_rsx_bench --scaled)
 add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10
     --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_recovery_cache")
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
+# The first time the device is lost the log says what was drawn last (the GPU is only asked where it was from then on).
+add_test(NAME ridgeracer7_rsx_loss_told COMMAND ridgeracer7_rsx_bench --race --lost --repeat 1)
+set_tests_properties(ridgeracer7_rsx_loss_told PROPERTIES PASS_REGULAR_EXPRESSION "among the last given to the GPU: pass [0-9]+ of batch" TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
 # The same with draws that are left out among the others, before and after the device is made again: what is drawn is the same.
 add_test(NAME ridgeracer7_rsx_lost_left_out COMMAND ridgeracer7_rsx_bench --race --lost --left-out --repeat 3)
@@ -924,6 +990,15 @@ add_test(NAME ridgeracer7_rsx_cold_16k COMMAND ridgeracer7_rsx_bench --cold --pa
 add_test(NAME ridgeracer7_rsx_cold_discrete_16k COMMAND ridgeracer7_rsx_bench --cold --discrete --page-size 16384)
 # The system out of memory: that of textures long unused goes back to it.
 add_test(NAME ridgeracer7_rsx_low_memory COMMAND ridgeracer7_rsx_bench --low-memory --discrete)
+# Memory refused for what the game can go on without: kept vertices' blocks, the pictures between its own.
+add_test(NAME ridgeracer7_rsx_short_memory COMMAND ridgeracer7_rsx_bench --short-memory)
+# Textures let go of by their bytes, and where too much is in use a few at a time; a texture pack's pictures a few a flip.
+add_test(NAME ridgeracer7_rsx_texture_bytes COMMAND ridgeracer7_rsx_bench --texture-bytes --discrete)
+add_test(NAME ridgeracer7_rsx_pack_bytes COMMAND ridgeracer7_rsx_bench --pack-bytes "${CMAKE_CURRENT_BINARY_DIR}/packs-bytes-$<CONFIG>")
+set_tests_properties(ridgeracer7_rsx_texture_bytes ridgeracer7_rsx_pack_bytes PROPERTIES TIMEOUT 60)
+# The pipelines made are on the disk ten seconds later, with the game still running.
+add_test(NAME ridgeracer7_rsx_keys_kept COMMAND ridgeracer7_rsx_bench --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_keys_kept" --keys-kept)
+set_tests_properties(ridgeracer7_rsx_keys_kept PROPERTIES TIMEOUT 60)
 # Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
 add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
 add_test(NAME ridgeracer7_rsx_session_16k COMMAND ridgeracer7_rsx_bench --session --page-size 16384)
@@ -956,7 +1031,8 @@ add_test(NAME ridgeracer7_rsx_bench_pipelines_record COMMAND ridgeracer7_rsx_ben
 add_test(NAME ridgeracer7_rsx_bench_pipelines_ahead COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --expect-ahead)
 # The graphics memory full while they are made ahead: the game goes on, each made when a draw needs it.
 add_test(NAME ridgeracer7_rsx_bench_pipelines_no_memory COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --no-memory-ahead)
-set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
+set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded
+                     DEPENDS ridgeracer7_rsx_bench_pipelines_ahead)  # (it writes the record anew, with those it could make)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_clean PROPERTIES FIXTURES_SETUP rsx_bench_pipelines_clean)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_record PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_clean FIXTURES_SETUP rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
@@ -1017,7 +1093,7 @@ if(NOT QILIN_IOS AND NOT ANDROID)
         add_executable(${test} ridgeracer7/tests/menu_layout_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/save_files.cpp
             ridgeracer7/src/save_zip.cpp)
         target_include_directories(${test} PRIVATE recomp/src runtime/include ridgeracer7/src)
-        target_link_libraries(${test} PRIVATE qilin_host qilin_rt qilin_imgui SDL3::SDL3-static qilin_warnings Threads::Threads)
+        target_link_libraries(${test} PRIVATE qilin_game qilin_host qilin_rt qilin_imgui SDL3::SDL3-static qilin_warnings Threads::Threads)
         add_test(NAME ${test} COMMAND ${test})
         set_tests_properties(${test} PROPERTIES TIMEOUT 60)
     endforeach()
@@ -1030,7 +1106,7 @@ endif()
 add_executable(ridgeracer7_save_files_test ridgeracer7/tests/save_files_test.cpp ridgeracer7/src/save_files.cpp
     ridgeracer7/src/save_zip.cpp host/src/cache_file.cpp host/src/png_read.cpp)
 target_include_directories(ridgeracer7_save_files_test PRIVATE runtime/include ridgeracer7/src host/include)
-target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
+target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_game qilin_warnings)
 add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)
 set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 60)
 add_executable(ridgeracer7_savedata_test ridgeracer7/tests/savedata_test.cpp ridgeracer7/src/savedata.cpp ridgeracer7/src/save_files.cpp

@@ -24,6 +24,26 @@ printf 'package %s;\nfinal class BuildConfig { static final boolean DEBUG = Bool
 find "$work/stubs" "$sdl/android-project/app/src/main/java/org" "$app/src/main/java" "$root/tools/tests/android" -name '*.java' \
     | sed 's/.*/"&"/' > "$work/sources"
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -source 17 -target 17 -nowarn -cp "$android" -d "$work/classes" "@$work/sources"
+# The app's own sources once more, with Android's classes in place of this Java's (as Gradle does it): what only a computer's Java
+# has compiled above, and failed the APK's build.
+core=$(dirname "$android")/core-for-system-modules.jar tools=${JAVA_HOME:+$JAVA_HOME/bin/}
+[ -f "$core" ] || { echo "$0: $core is missing: it comes with Android's platform" >&2; exit 1; }
+mkdir -p "$work/core" "$work/module" "$work/jmods" "$work/app-classes"
+{
+    echo 'module java.base {'
+    "${tools}jar" tf "$core" | tr -d '\r' | sed -nE 's#^(.+)/[^/]+\.class$#\1#p' | sort -u | tr / . | sed 's/.*/ exports &;/'
+    echo '}'
+} > "$work/core/module-info.java"
+"${tools}javac" --system=none --patch-module "java.base=$core" -d "$work/module" "$work/core/module-info.java"
+cp "$core" "$work/core/java.base.jar"
+"${tools}jar" uf "$work/core/java.base.jar" -C "$work/module" module-info.class
+"${tools}jmod" create --module-version "$("${tools}jlink" --version | tr -d '\r')" --target-platform LINUX-OTHER --class-path "$work/core/java.base.jar" "$work/jmods/java.base.jmod"
+"${tools}jlink" --module-path "$work/jmods" --add-modules java.base --output "$work/system" --disable-plugin system-modules
+home=${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}
+mkdir -p "$work/system/lib" && cp "$home/lib/jrt-fs.jar" "$work/system/lib/"
+grep -v '/tools/tests/android/' "$work/sources" > "$work/app-sources"
+"${tools}javac" -encoding UTF-8 -source 17 -target 17 -nowarn -XDstringConcat=inline --system "$work/system" -cp "$android" -d "$work/app-classes" "@$work/app-sources"
+echo "The app's Java compiles with Android's own classes"
 case $(uname -s) in MINGW*|MSYS*) separator=';' ;; *) separator=: ;; esac
 run() { "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Dfile.encoding=UTF-8 -Dqilin.pause=1 -cp "$work/classes$separator$android" "$package.$@"; }
 run LostSourceTest

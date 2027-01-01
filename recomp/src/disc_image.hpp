@@ -51,6 +51,7 @@ public:
 
 private:
     struct Part {
+        std::filesystem::path path;
         std::ifstream in;
         uint64_t start = 0, size = 0;
     };

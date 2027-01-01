@@ -20,6 +20,14 @@ public:
         // it takes a refresh that was the next one's.
         bool native = true;
     };
+    // The pictures a second to make for a display: as many as it shows, 240 at the most. `in_step` (vsync on a fixed refresh):
+    // for a faster one a whole share of its refreshes (360 Hz: 180), where at 240 the pictures stood for one refresh, two, one,
+    // two. Else each is shown as it comes, and the more the better. (244 Hz is meant for 240: a refresh missed now and then.)
+    static double for_display(double hz, bool in_step) {
+        constexpr double kMost = 240.0;
+        if (!std::isfinite(hz) || hz <= kMost || !in_step) return std::min(hz, kMost);
+        return std::min(kMost, hz / std::ceil(hz / kMost - 0.02));
+    }
     // 119.88 Hz is meant for 120: the difference would only drift through the frame.
     static double paced_hz(double hz) {
         hz = std::min(hz, 240.0);

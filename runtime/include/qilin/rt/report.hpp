@@ -2,7 +2,10 @@
 //
 // Everything goes to stderr and, once a log file is set, to it too: on
 // Windows the game's console closes with it, so the file is what is left to
-// read. `fatal` is how the runtime fails loudly: one message saying what
+// read. The file comes first, and a stderr nobody reads (a console in which
+// text is selected, a full pipe) holds nothing up: it gets its lines when it is
+// read again, past 65,536 of them with a word on how many were left out.
+// `fatal` is how the runtime fails loudly: one message saying what
 // was asked of it that it can't do, and the process ends with exit code 70.
 //
 // Runtime code: no std::format here (printf-style, checked by the compiler
@@ -36,7 +39,7 @@ void set_log_file(std::FILE* file, const char* name = nullptr);
 // seconds, and the caller may be the RSX's or the sound's thread): in order, and always before fatal's and crash_line's.
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
 
-// Waits (up to 10 s) until every line logged so far is written: before an exit that runs no atexit handler (_Exit).
+// Waits (up to 10 s, and for a stderr nobody reads one) until every line logged so far is written: before an exit that runs no atexit handler (_Exit).
 void flush_log();
 
 // One line saying what the log's writes cost: the slowest, and how many took over 100 ms (a timed run's report).

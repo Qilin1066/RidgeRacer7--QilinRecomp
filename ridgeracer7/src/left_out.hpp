@@ -7,12 +7,17 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <algorithm>
 #include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "qilin/rt/report.hpp"
 
@@ -29,16 +34,44 @@ struct LeftOut {};  // thrown by leave_out, to whoever does the whole (a draw, a
 
 inline constexpr size_t kSaidOfAKind = 8;
 
+// Every kind left out so far: what was said of it first, and how often it was.
+struct LeftOutKinds {
+    struct Kind {
+        std::set<std::string> said;
+        std::string first;
+        uint64_t times = 0;
+    };
+    std::mutex mutex;
+    std::map<std::string, Kind> kinds;
+};
+inline LeftOutKinds& left_out_kinds() {
+    static LeftOutKinds& all = *new LeftOutKinds;  // (never destroyed: any thread, as the process ends too)
+    return all;
+}
+// How often each kind was left out since the start, most often first, at most `most` of them: in the log a draw left out once and
+// one left out at every frame of a race looked the same.
+inline std::vector<std::pair<uint64_t, std::string>> left_out_counts(size_t most) {
+    std::vector<std::pair<uint64_t, std::string>> all;
+    {
+        LeftOutKinds& k = left_out_kinds();
+        const std::lock_guard lock(k.mutex);
+        for (const auto& [format, kind] : k.kinds) all.emplace_back(kind.times, kind.first);
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    if (all.size() > most) all.resize(most);
+    return all;
+}
+
 // Whether it was said (not said again: a line said before, or one of a kind said often enough).
 RR7_APART inline bool say_left_out(const char* format, std::va_list arguments) {
-    static std::mutex mutex;
-    static std::map<std::string, std::set<std::string>> said;
+    LeftOutKinds& all = left_out_kinds();
     char text[1024];
     std::vsnprintf(text, sizeof text, format, arguments);
     {
-        const std::lock_guard lock(mutex);
-        std::set<std::string>& kind = said[format];
-        if (kind.size() >= kSaidOfAKind || !kind.insert(text).second) return false;
+        const std::lock_guard lock(all.mutex);
+        LeftOutKinds::Kind& kind = all.kinds[format];
+        if (!kind.times++) kind.first = text;
+        if (kind.said.size() >= kSaidOfAKind || !kind.said.insert(text).second) return false;
     }
     qilin::rt::log("left out: %s", text);
     return true;

@@ -13,6 +13,24 @@
 #elif defined(QILIN_IOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
+#elif defined(_WIN32) || defined(__APPLE__)
+#include <atomic>
+#include <chrono>
+#include <system_error>
+#include <thread>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <SDL3/SDL_power.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 
 namespace rr7::phone {
@@ -51,6 +69,40 @@ bool sparing() {
     static bool hot = false;
     hot = hot_after(hot, thermal_status());
     return hot || saving();
+}
+#elif defined(_WIN32) || defined(__APPLE__)
+namespace {
+bool spares_now() {
+#if defined(_WIN32)
+    SYSTEM_POWER_STATUS power{};
+    return GetSystemPowerStatus(&power) && computer_spares(power.SystemStatusFlag == 1, power.ACLineStatus == 0);
+#else
+    // (macOS 12 and later have it: older ones aren't asked.)
+    static const id info = [] {
+        const auto type = objc_getClass("NSProcessInfo");
+        const id it = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
+        return it && class_respondsToSelector(object_getClass(it), sel_registerName("isLowPowerModeEnabled")) ? it : id{};
+    }();
+    return info && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled")) &&
+           computer_spares(true, SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY);
+#endif
+}
+}  // namespace
+
+// The answer of a few seconds ago: a battery's driver may take its time to answer, and the window's thread shows the pictures.
+// (Nothing here ends before the thread does: it may be asking as the program goes.)
+bool sparing() {
+    static std::atomic<bool> spares{false}, asking{false};
+    static std::chrono::steady_clock::time_point next{};
+    if (const auto now = std::chrono::steady_clock::now(); now >= next && !asking.exchange(true)) {
+        next = now + std::chrono::seconds(10);
+        try {
+            std::thread([] { spares = spares_now(), asking = false; }).detach();
+        } catch (const std::system_error&) {
+            asking = false;
+        }
+    }
+    return spares;
 }
 #endif
 

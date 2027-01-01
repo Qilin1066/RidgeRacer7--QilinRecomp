@@ -70,8 +70,8 @@ inline void lines(const std::string& words) {
     if (wrap) ::ImGui::PopTextWrapPos();
 }
 
-// A slider, list or field gives up some of its width to a label whose longest word its place can't hold.
-inline float give_way(const char* label) {
+// How wide the longest word of `label` is.
+inline float longest_word(const char* label) {
     const std::string words = text::say(std::string_view(label).substr(0, std::string_view(label).find("##")));
     float longest = 0.0f;
     for (std::size_t at = 0; at < words.size();) {
@@ -79,9 +79,27 @@ inline float give_way(const char* label) {
         const float width = ::ImGui::CalcTextSize(words.c_str() + at, words.c_str() + end).x;
         longest = width > longest ? width : longest, at = end + 1;
     }
+    return longest;
+}
+// A slider, list or field gives up some of its width to a label whose longest word its place can't hold.
+inline float give_way(const char* label) {
+    const float longest = longest_word(label);
     if (longest > beside_room()) {
         const float least = 6 * ::ImGui::GetFontSize(), left = room_for_label(longest + ::ImGui::GetStyle().ItemInnerSpacing.x);
         ::ImGui::SetNextItemWidth(left > least ? left : least);
+    }
+    return beside_room();
+}
+
+// The same for a list that shows `shown`: as wide as that needs, as far as the label leaves it room (it was cut at the
+// box's edge, with a large menu or on a phone).
+inline float give_way(const char* label, const std::string& shown) {
+    (void)give_way(label);
+    const ImGuiStyle& style = ::ImGui::GetStyle();
+    const float need = ::ImGui::CalcTextSize(shown.c_str()).x + 2 * style.FramePadding.x + ::ImGui::GetFrameHeight() + 1;
+    if (const float now = ::ImGui::CalcItemWidth(); need > now) {
+        const float most = room_for_label(longest_word(label) + style.ItemInnerSpacing.x), width = need < most ? need : most;
+        ::ImGui::SetNextItemWidth(width > now ? width : now);
     }
     return beside_room();
 }
@@ -197,14 +215,16 @@ inline bool InputText(const char* label, char* typed, std::size_t size, ImGuiInp
     return ::ImGui::InputText(named(label, give_way(label)).c_str(), typed, size, flags, callback, data);
 }
 inline bool BeginCombo(const char* label, const char* shown) {
-    return ::ImGui::BeginCombo(named(label, give_way(label)).c_str(), text::say(shown).c_str());
+    const std::string words = text::say(shown);
+    return ::ImGui::BeginCombo(named(label, give_way(label, words)).c_str(), words.c_str());
 }
 inline bool Combo(const char* label, int* value, const char* const* items, int count) {
     std::vector<std::string> words;
     std::vector<const char*> list;
     for (int i = 0; i < count; ++i) words.push_back(text::say(items[i]));
     for (const std::string& each : words) list.push_back(each.c_str());
-    return ::ImGui::Combo(named(label, give_way(label)).c_str(), value, list.data(), count);
+    const std::string shown = *value >= 0 && *value < count ? words[static_cast<std::size_t>(*value)] : std::string();
+    return ::ImGui::Combo(named(label, give_way(label, shown)).c_str(), value, list.data(), count);
 }
 inline bool BeginTabItem(const char* label, bool* open = nullptr, ImGuiTabItemFlags flags = 0) { return ::ImGui::BeginTabItem(named(label).c_str(), open, flags); }
 inline bool CollapsingHeader(const char* label, ImGuiTreeNodeFlags flags = 0) { return ::ImGui::CollapsingHeader(named(label).c_str(), flags); }

@@ -2479,7 +2479,11 @@ int main(int argc, char** argv) {
             job.cache = original_cache;
         }
 #endif
-        const auto record = fs::directory_iterator(job.cache)->path();
+        // (The object, whatever its key begins with: earlier.txt is there too, and comes first for some keys.)
+        fs::path record;
+        for (const auto& entry : fs::directory_iterator(job.cache))
+            if (entry.path().extension() == ".o") record = entry.path();
+        std::printf("the cached object: %s\n", record.filename().string().c_str());
         const auto good_record = read_file(record);
         CHECK(good_record && !good_record->empty());
         if (good_record && !good_record->empty()) {

@@ -29,7 +29,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
-- In races the graphics card has much less to do: on an NVIDIA GeForce GTX 1080 Ti a frame took it 58 to 65% less time at the original resolution and about 73% less at 4x. Other cards weren't measured.
+- In races the graphics card has much less to do: on an NVIDIA GeForce GTX 1080 Ti a frame took it 58 to 65% less time at the original resolution and about 73% less at 4x.
 - With pictures drawn between the game's own, each is shown when it is due, not up to a millisecond late, and a late one of the game's no longer shifts those after it.
 - With vertical sync on a display above 240 Hz (280, 300, 360, 500, 540 Hz), every picture in between is shown for the same time.
 - F3 shows the game's own frame rate beside the one with the pictures in between.

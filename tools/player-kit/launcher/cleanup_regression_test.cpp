@@ -430,6 +430,34 @@ int main(int argc, char** argv) {
             fs::permissions(base, fs::perms::owner_all);
         }
 #endif
+#if defined(_WIN32)
+        {   // A read that fails part-way (a bad sector, a drive taken out; here a range another program holds): a short copy isn't the file.
+            const fs::path large = game.cache() / "large.o";
+            put(large, std::string(std::size_t{3} << 20, 'x'));
+            const HANDLE held = CreateFileW(large.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE && LockFile(held, DWORD{3} << 19, 0, 1, 0), "a range of the file can't be held");
+            check(refused(base, "to its end") && fs::file_size(large) == std::size_t{3} << 20 && !fs::exists(files), "a file that can't be read to its end was moved cut short");
+            check(!sha256_file(large).has_value() && !read_file(large).has_value(), "half a file counts as read");
+            CloseHandle(held);
+            fs::remove(large);
+        }
+#endif
+        {   // A disc's note that is there and can't be read (another program has it, or the account may not): not moved without it.
+            const fs::path note = game.discs() / "used.files.txt";
+#if defined(_WIN32)
+            const HANDLE taken = CreateFileW(note.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(taken != INVALID_HANDLE_VALUE, "a note can't be held");
+            check(refused(base, "used.files.txt") && !fs::exists(files), "a disc was moved without a note that can't be read");
+            CloseHandle(taken);
+#else
+            if (geteuid() != 0) {
+                fs::permissions(note, fs::perms::none);
+                check(refused(base, "used.files.txt") && !fs::exists(files), "a disc was moved without a note that can't be read");
+                fs::permissions(note, fs::perms::owner_read | fs::perms::owner_write);
+            }
+#endif
+            check(read_file(note) == std::string("3\tdisc/default.xbe\n"), "the note of a disc that wasn't moved is gone");
+        }
         FilesProgress progress;
         const auto moved = choose_files_folder(kits, base, &progress);
         if (!moved) std::cerr << moved.error() << '\n';

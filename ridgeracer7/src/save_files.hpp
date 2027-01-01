@@ -42,7 +42,7 @@ public:
     bool commit(const std::filesystem::path& history, std::string* why = nullptr) const;
 
     // A temporary left by a write that never finished (cache_file's ".qilin.tmp.cache.<process>.<serial>", or the
-    // "<name>.tmp.<process>.<serial>" of earlier versions): not part of the save.
+    // "<name>.tmp.<process>.<serial>" of earlier versions), or the mark of a deleted save's copy: not part of the save.
     static bool temporary(const std::filesystem::path& name);
 
 private:
@@ -68,12 +68,23 @@ bool same_files(const std::filesystem::path& a, const std::filesystem::path& b);
 // When a copy was made: its newest file's time.
 std::filesystem::file_time_type copy_time(const std::filesystem::path& copy);
 
+// ---- A save deleted by the player (the game's Delete Data) ----
+// The save `name` of `saves`, kept as its history's newest copy first, then gone as one: its folder is renamed aside before a file
+// of it is deleted, so that none is left that looks like a damaged save. A copy of it asked back for the next start is asked no
+// more. Only the player brings it back (Save recovery): no copy made until now takes the place of a later save found damaged
+// (copy_deleted). False with `why` if it can't be, the save then as it was.
+bool delete_save(const std::filesystem::path& saves, const std::filesystem::path& histories, const std::string& name, std::string* why = nullptr);
+// Whether `copy` (<name>/1 to 5, damaged/1 to 3) is of a save the player deleted; in 1 to 5, the older ones are then too.
+bool copy_deleted(const std::filesystem::path& copy);
+// "2026-12-22 18:04:05", or "at an unknown time".
+std::string time_words(std::filesystem::file_time_type time);
+
 // ---- An older copy of a save put back (the settings menu's Save recovery) ----
 // `histories`: the data folder's save-history, which has a folder for each save (<name>/1 to 5).
 struct SaveCopy {
     std::string save;   // the save's folder's name
     int number = 0;     // 1 the newest
-    std::string label;  // "BLUS30001-SYSTEM, replaced 2026-12-22 18:04:05"
+    std::string label;  // "BLUS30001-SYSTEM, replaced 2026-12-22 18:04:05" (or "deleted")
     std::filesystem::path folder;
 };
 std::vector<SaveCopy> save_copies(const std::filesystem::path& histories);

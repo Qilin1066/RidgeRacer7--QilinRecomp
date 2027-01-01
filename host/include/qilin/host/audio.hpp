@@ -200,6 +200,10 @@ private:
     // sound and dropping it (SDL's zombie device), so its card never stops asking: SDL says so only by an event
     // (audio.cpp's removal_watch). Bit 32 records removal of the ID in the low word.
     std::atomic<uint64_t> device_state_{0};
+    // The devices removed since the last opening began: one removed between its opening and its being played on isn't
+    // device_state_'s yet, and SDL says it only once (adopt).
+    std::mutex removed_mutex_;
+    std::vector<uint32_t> removed_;
     std::mutex stats_mutex_;
     uint64_t sum_us_ = 0;
     uint32_t max_us_ = 0, pushes_ = 0, empty_ = 0, dropped_ = 0;

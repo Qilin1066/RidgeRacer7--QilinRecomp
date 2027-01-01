@@ -192,6 +192,8 @@ void set_depth_bias(VkCommandBuffer cmd, float constant, float slope, const Dept
 // Sets on the command buffer what of `want` differs from `have` (everything when `have` is null: a command buffer begun).
 void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic, const DepthBiasForm& bias_form);
 
+// How long no new pipeline is made before those made are noted on the disk (PipelineCache::keep_keys).
+inline constexpr std::chrono::seconds kKeysQuiet{10};
 class PipelineCache {
 public:
     // `folder`: where the pipeline cache and the keys are kept (empty: nowhere, nothing made ahead). The keys found there
@@ -222,6 +224,10 @@ public:
     // The pipeline cache and the keys to disk, if pipelines were made since they were last written (on the worker thread:
     // `now` false; or before returning). Called by the renderer when the game has made none for a while.
     void save(bool now);
+    // At each of the game's frames (the thread that draws): the keys alone to disk, on the worker, once `quiet` has passed since the last
+    // pipeline a draw asked for. A game that stops in the middle of a race, or that a phone ends, lost all it had learnt of that race,
+    // and each of them was a hitch again the next time.
+    void keep_keys(std::chrono::nanoseconds quiet);
     // The driver's own cache, for pipelines made elsewhere (FSR 3's): they are found in it at the next start. After making some,
     // made_elsewhere() has the files written again, if the driver's cache has grown for them.
     VkPipelineCache driver_cache() const { return vk_cache_; }
@@ -244,12 +250,15 @@ public:
 
 private:
     // A program's module in one of its forms (shaders.hpp: 0 the plain one), made the first time it is drawn with.
-    VkShaderModule module_of(const qilin::rt::TranslatedShader& s, unsigned form);
+    // What the driver says where it can't be.
+    VkResult module_of(const qilin::rt::TranslatedShader& s, unsigned form, VkShaderModule& module);
     // The pipeline a key describes (on whichever thread asks), or null for one this device can't make (a recorded key).
     VkPipeline make(const PipelineKey& key, bool recorded);
     void worker();
     void make_pipelines();  // (the worker's work)
     void write_files(bool now);
+    void write_keys();
+    static std::vector<uint8_t> keys_file(std::vector<PipelineKey> keys, uint64_t& hash);
 
     const qilin::host::Gpu* gpu_ = nullptr;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -289,6 +298,9 @@ private:
     std::chrono::steady_clock::time_point last_special_{};
     bool working_ = false;  // whether there is a worker
     std::atomic<uint64_t> made_special_{0};
+    bool keys_asked_ = false;                                // (keep_keys, under mutex_)
+    uint64_t keys_kept_ = 0, keys_seen_ = 0;                 // how many were made when the keys were last asked to be written, and
+    std::chrono::steady_clock::time_point keys_quiet_from_{};  // when last looked at; and since when no more (the drawing thread alone)
     bool ahead_done_ = false, save_asked_ = false, stopping_ = false;
     static constexpr std::chrono::seconds kFirstRetry{3}, kLongestRetry{300};
     std::chrono::steady_clock::time_point retry_after_{};  // under mutex_, as the next:

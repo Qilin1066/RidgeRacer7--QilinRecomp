@@ -934,6 +934,9 @@ endif()
 add_executable(ridgeracer7_picture_rules_test ridgeracer7/tests/picture_rules_test.cpp)
 target_include_directories(ridgeracer7_picture_rules_test PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_picture_rules_test PRIVATE qilin_recomp qilin_host qilin_rt qilin_warnings)
+if(NOT QILIN_REAL_MSVC)
+    set_source_files_properties(ridgeracer7/tests/picture_rules_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+endif()
 add_test(NAME ridgeracer7_picture_rules_test COMMAND ridgeracer7_picture_rules_test)
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
@@ -970,6 +973,9 @@ add_test(NAME ridgeracer7_rsx_scaled COMMAND ridgeracer7_rsx_bench --scaled)
 add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10
     --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_recovery_cache")
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
+# The first time the device is lost the log says what was drawn last (the GPU is only asked where it was from then on).
+add_test(NAME ridgeracer7_rsx_loss_told COMMAND ridgeracer7_rsx_bench --race --lost --repeat 1)
+set_tests_properties(ridgeracer7_rsx_loss_told PROPERTIES PASS_REGULAR_EXPRESSION "among the last given to the GPU: pass [0-9]+ of batch" TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
 # The same with draws that are left out among the others, before and after the device is made again: what is drawn is the same.
 add_test(NAME ridgeracer7_rsx_lost_left_out COMMAND ridgeracer7_rsx_bench --race --lost --left-out --repeat 3)
@@ -981,6 +987,15 @@ add_test(NAME ridgeracer7_rsx_cold_16k COMMAND ridgeracer7_rsx_bench --cold --pa
 add_test(NAME ridgeracer7_rsx_cold_discrete_16k COMMAND ridgeracer7_rsx_bench --cold --discrete --page-size 16384)
 # The system out of memory: that of textures long unused goes back to it.
 add_test(NAME ridgeracer7_rsx_low_memory COMMAND ridgeracer7_rsx_bench --low-memory --discrete)
+# Memory refused for what the game can go on without: kept vertices' blocks, the pictures between its own.
+add_test(NAME ridgeracer7_rsx_short_memory COMMAND ridgeracer7_rsx_bench --short-memory)
+# Textures let go of by their bytes, and where too much is in use a few at a time; a texture pack's pictures a few a flip.
+add_test(NAME ridgeracer7_rsx_texture_bytes COMMAND ridgeracer7_rsx_bench --texture-bytes --discrete)
+add_test(NAME ridgeracer7_rsx_pack_bytes COMMAND ridgeracer7_rsx_bench --pack-bytes "${CMAKE_CURRENT_BINARY_DIR}/packs-bytes-$<CONFIG>")
+set_tests_properties(ridgeracer7_rsx_texture_bytes ridgeracer7_rsx_pack_bytes PROPERTIES TIMEOUT 60)
+# The pipelines made are on the disk ten seconds later, with the game still running.
+add_test(NAME ridgeracer7_rsx_keys_kept COMMAND ridgeracer7_rsx_bench --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_keys_kept" --keys-kept)
+set_tests_properties(ridgeracer7_rsx_keys_kept PROPERTIES TIMEOUT 60)
 # Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
 add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
 add_test(NAME ridgeracer7_rsx_session_16k COMMAND ridgeracer7_rsx_bench --session --page-size 16384)
@@ -1013,7 +1028,8 @@ add_test(NAME ridgeracer7_rsx_bench_pipelines_record COMMAND ridgeracer7_rsx_ben
 add_test(NAME ridgeracer7_rsx_bench_pipelines_ahead COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --expect-ahead)
 # The graphics memory full while they are made ahead: the game goes on, each made when a draw needs it.
 add_test(NAME ridgeracer7_rsx_bench_pipelines_no_memory COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --no-memory-ahead)
-set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
+set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded
+                     DEPENDS ridgeracer7_rsx_bench_pipelines_ahead)  # (it writes the record anew, with those it could make)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_clean PROPERTIES FIXTURES_SETUP rsx_bench_pipelines_clean)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_record PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_clean FIXTURES_SETUP rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)

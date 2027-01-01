@@ -196,9 +196,13 @@ std::expected<bool, std::string> copy_disc(const fs::path& from, const fs::path&
 #endif
     if (ec) return give_up("can't make " + show(to) + ": " + ec.message());
     for (const std::string_view suffix : kDiscNotes) {
+        // (An earlier launcher's disc has fewer. One that is there and can't be read isn't left out:
+        // the old disc goes with its notes, and the new one would never have it.)
+        std::error_code status;
+        if (fs::symlink_status(long_path(note_of(from, suffix)), status).type() == fs::file_type::not_found) continue;
         const auto text = read_file(note_of(from, suffix), 16 << 20);
-        if (!text) continue;  // (an earlier launcher's disc has fewer)
-        if (const auto written = write_file(note_of(to, suffix), *text); !written) {
+        const auto written = text ? write_file(note_of(to, suffix), *text) : std::unexpected(text.error());
+        if (!written) {
             const std::string why = written.error();
             std::string ignored;
             remove_unpacked_disc(to, ignored);

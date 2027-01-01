@@ -1,6 +1,7 @@
 #include "save_files.hpp"
 #include "file_time.hpp"
 #include "held_save.hpp"
+#include "sfo.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -153,7 +155,173 @@ bool SaveChanges::write(const std::string& file, uint64_t offset, const uint8_t*
     return true;
 }
 
-bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, int copies, std::string* why) {
+namespace {
+// The folder's own files, temporaries left out.
+std::vector<stdfs::path> files_of(const stdfs::path& folder, std::error_code& error) {
+    std::vector<stdfs::path> files;
+    for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (stdfs::is_regular_file(it->symlink_status(kind)) && !SaveChanges::temporary(it->path().filename())) files.push_back(it->path());
+    }
+    return files;
+}
+
+// Beside the copies: a stage a new one is made in (".history-<ticks>-<n>"), with the copy in kMaking until every file of it is
+// on the disk and then, by its name alone, in kWhole; the copy pushed out is in kOldest until the others have moved. Earlier
+// versions made theirs in kIncoming, whole or not.
+constexpr std::string_view kStage = ".history-", kDropped = ".dropped-";
+const char* const kMaking = "making";
+const char* const kWhole = "whole";
+const char* const kOldest = "oldest";
+const char* const kIncoming = "incoming";
+// The last copy of an earlier day, and of an earlier week.
+const char* const kDated[] = {"day", "week"};
+const char* const kFound = "found";
+
+// A name for a folder of our own in `history`, which no other has.
+stdfs::path own_folder(const stdfs::path& history, std::string_view prefix) {
+    static std::atomic<uint64_t> sequence{0};
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    return history / (std::string(prefix) + std::to_string(ticks) + "-" + std::to_string(sequence++));
+}
+std::vector<stdfs::path> folders_named(const stdfs::path& history, std::string_view prefix) {
+    const stdfs::path::string_type begins = stdfs::path(std::string(prefix)).native();
+    std::vector<stdfs::path> found;
+    std::error_code error;
+    for (stdfs::directory_iterator it(history, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (stdfs::is_directory(it->symlink_status(kind)) && it->path().filename().native().starts_with(begins)) found.push_back(it->path());
+    }
+    std::ranges::sort(found);
+    return found;
+}
+bool holds_files(const stdfs::path& folder) {
+    std::error_code error;
+    return stdfs::is_directory(folder, error) && !files_of(folder, error).empty() && !error;
+}
+
+// The days since 1970 of a file's time by the computer's own calendar (nothing if it can't be told).
+std::optional<int64_t> calendar_day(stdfs::file_time_type time) {
+    const auto at = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(qilin::unix_time(time)).count());
+    std::tm local{};
+#if defined(_WIN32)
+    if (localtime_s(&local, &at) != 0) return std::nullopt;
+#else
+    if (!localtime_r(&at, &local)) return std::nullopt;
+#endif
+    const std::chrono::year_month_day date{std::chrono::year(local.tm_year + 1900), std::chrono::month(static_cast<unsigned>(local.tm_mon + 1)),
+                                           std::chrono::day(static_cast<unsigned>(local.tm_mday))};
+    return std::chrono::sys_days(date).time_since_epoch().count();
+}
+int64_t week_of(int64_t day) { return (day + 3) / 7; }  // (from Monday on; 1970 began on a Thursday)
+
+// Five copies may be an hour's play: a player who sees a day later that something is gone had it in none of them. So the save about
+// to be written over, `copy` of it, last written at `saved`, is kept as the last of its day if that isn't today, and of its week if
+// that isn't this one. Made whole beside the one before it. One that can't be made is made the next time; the save doesn't wait for it.
+void keep_dated(const stdfs::path& copy, const stdfs::path& history, stdfs::file_time_type saved) {
+    const auto then = calendar_day(saved), today = calendar_day(stdfs::file_time_type::clock::now());
+    if (!then || !today || saved == stdfs::file_time_type::min()) return;
+    const bool earlier[] = {*then < *today, week_of(*then) < week_of(*today)};
+    for (size_t k = 0; k < std::size(kDated); ++k) {
+        if (!earlier[k]) continue;
+        std::error_code error;
+        const stdfs::path slot = history / kDated[k], made = history / (std::string(".") + kDated[k] + "-new"), old = history / (std::string(".") + kDated[k] + "-old");
+        if (holds_files(slot) && same_files(copy, slot)) continue;
+        stdfs::remove_all(made, error);
+        if (error || !stdfs::create_directory(made, error)) continue;
+        bool whole = true;
+        for (const auto& file : files_of(copy, error)) {
+            const auto bytes = read_whole_file(file);
+            whole = whole && bytes && qilin::host::cache_file::write(made / file.filename(), *bytes);
+            if (!whole) break;
+            std::error_code unstamped;
+            stdfs::last_write_time(made / file.filename(), saved, unstamped);
+        }
+        if (error || !whole) {
+            stdfs::remove_all(made, error);
+            continue;
+        }
+        stdfs::remove_all(old, error);
+        if (stdfs::exists(slot, error) && !rename_folder(slot, old, error)) {
+            stdfs::remove_all(made, error);
+            continue;
+        }
+        if (rename_folder(made, slot, error)) stdfs::remove_all(old, error);
+        else rename_folder(old, slot, error);
+    }
+}
+// What keep_dated left as the program ended in the middle of it: the new one is whole once the one before has gone aside.
+void settle_dated(const stdfs::path& history) {
+    for (const char* const name : kDated) {
+        std::error_code error;
+        const stdfs::path slot = history / name, made = history / (std::string(".") + name + "-new"), old = history / (std::string(".") + name + "-old");
+        if (!stdfs::exists(slot, error) && stdfs::exists(old, error) && !rename_folder(stdfs::exists(made, error) ? made : old, slot, error)) continue;
+        stdfs::remove_all(made, error), stdfs::remove_all(old, error);
+    }
+}
+}  // namespace
+
+bool settle_save_history(const stdfs::path& history, int copies) {
+    const auto slot = [&](size_t i) { return history / std::to_string(i + 1); };
+    const auto count = static_cast<size_t>(std::max(copies, 0));
+    std::error_code error;
+    std::vector<stdfs::path> order;
+    bool gap = false, gaps = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto there = stdfs::symlink_status(slot(i), error);
+        if (!stdfs::exists(there)) {
+            gap = true;
+            continue;
+        }
+        if (!stdfs::is_directory(there)) return false;
+        gaps = gaps || gap;
+        order.push_back(slot(i));
+    }
+    const auto stages = folders_named(history, kStage);
+    if (stages.empty() && !gaps) return true;
+    std::vector<std::pair<stdfs::file_time_type, stdfs::path>> waiting, pushed_out;
+    for (const auto& stage : stages) {
+        const stdfs::path whole = stage / kWhole, oldest = stage / kOldest, incoming = stage / kIncoming;
+        if (holds_files(whole)) waiting.emplace_back(copy_time(whole), whole);
+        // (An earlier version's: whole if the copies had begun to move, and else of a save that wasn't written over.)
+        if (holds_files(incoming) && (stdfs::exists(oldest, error) || !stdfs::exists(slot(0), error))) waiting.emplace_back(copy_time(incoming), incoming);
+        if (holds_files(oldest)) pushed_out.emplace_back(copy_time(oldest), oldest);
+    }
+    std::ranges::stable_sort(waiting, [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [time, copy] : waiting)
+        order.insert(std::ranges::find_if(order, [&](const stdfs::path& other) { return copy_time(other) <= time; }), copy);
+    std::ranges::stable_sort(pushed_out, [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [time, copy] : pushed_out) order.push_back(copy);
+    // (By its name alone first: one half deleted would pass for a copy.)
+    for (; order.size() > count; order.pop_back()) {
+        const auto dropped = own_folder(history, kDropped);
+        if (!rename_folder(order.back(), dropped, error)) return false;
+    }
+    // (Never past another: a move that fails, or the power, may end this anywhere, and what stands then is the order next time.)
+    const auto keeps_order = [&](size_t i) {
+        for (size_t at = 0; at < count; ++at) {
+            const auto standing = std::ranges::find(order, slot(at));
+            if (standing == order.end()) continue;
+            const auto j = static_cast<size_t>(standing - order.begin());
+            if ((j < i && at >= i) || (j > i && at <= i)) return false;
+        }
+        return true;
+    };
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (order[i] == slot(i) || !keeps_order(i) || stdfs::exists(stdfs::symlink_status(slot(i), error))) continue;
+            if (!rename_folder(order[i], slot(i), error)) return false;
+            order[i] = slot(i);
+            moved = true;
+        }
+    }
+    for (const auto& stage : stages) stdfs::remove_all(stage, error);
+    for (const auto& dropped : folders_named(history, kDropped)) stdfs::remove_all(dropped, error);
+    return true;
+}
+
+bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, int copies, std::string* why, bool may_wait) {
     if (copies <= 0) return refuse(why, "no copies of the save to keep");
     std::error_code error;
     std::vector<stdfs::path> files;
@@ -166,27 +334,32 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
     const auto count = static_cast<size_t>(copies);
     std::vector<stdfs::path> slots(count);
     std::vector<bool> present(count), moved(count);
-    for (size_t i = 0; i < count; ++i) {
-        auto& slot = slots[i];
-        slot = history / std::to_string(i + 1);
-        const auto entry = stdfs::symlink_status(slot, error);
-        if (error && error != std::errc::no_such_file_or_directory) return refuse(why, "can't look at " + qilin::utf8_path(slot), error);
-        present[i] = stdfs::exists(entry);
-        if (present[i] && !stdfs::is_directory(entry)) return refuse(why, qilin::utf8_path(slot) + " is not a folder (move it away)");
-    }
-    static std::atomic<uint64_t> sequence{0};
-    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto stage = history / (".history-" + std::to_string(ticks) + "-" + std::to_string(sequence++));
-    const auto made = stage / "incoming", oldest = stage / "oldest";
+    const auto look = [&] {
+        for (size_t i = 0; i < count; ++i) {
+            auto& slot = slots[i];
+            slot = history / std::to_string(i + 1);
+            const auto entry = stdfs::symlink_status(slot, error);
+            if (error && error != std::errc::no_such_file_or_directory) return refuse(why, "can't look at " + qilin::utf8_path(slot), error);
+            present[i] = stdfs::exists(entry);
+            if (present[i] && !stdfs::is_directory(entry)) return refuse(why, qilin::utf8_path(slot) + " is not a folder (move it away)");
+        }
+        error.clear();
+        return true;
+    };
+    if (!look()) return false;
+    const bool settled = settle_save_history(history, copies);
+    if (!look()) return false;
+    const auto stage = own_folder(history, kStage);
+    const auto making = stage / kMaking, made = stage / kWhole, oldest = stage / kOldest;
     if (!stdfs::create_directory(stage, error)) return refuse(why, "can't create " + qilin::utf8_path(stage), error);
-    if (!stdfs::create_directory(made, error)) {
+    if (!stdfs::create_directory(making, error)) {
         const std::error_code made_error = error;
         stdfs::remove(stage, error);
-        return refuse(why, "can't create " + qilin::utf8_path(made), made_error);
+        return refuse(why, "can't create " + qilin::utf8_path(making), made_error);
     }
     for (const stdfs::path& file : files) {
         const auto bytes = read_whole_file(file);
-        if (!bytes || !qilin::host::cache_file::write(made / file.filename(), *bytes)) {
+        if (!bytes || !qilin::host::cache_file::write(making / file.filename(), *bytes)) {
             stdfs::remove_all(stage, error);
             std::string filename;
             try {
@@ -196,6 +369,28 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
             }
             return refuse(why, bytes ? "can't copy " + filename + " into the history (a full disk?)" : "can't read " + filename);
         }
+    }
+    if (!rename_folder(making, made, error)) {
+        const std::error_code held = error;
+        stdfs::remove_all(stage, error);
+        return refuse(why, "can't finish the copy in " + qilin::utf8_path(stage), held);
+    }
+    if (may_wait) keep_dated(made, history, copy_time(folder));
+    // A copy that waits, for an older one another program holds: the next save or start puts it in its place. (No more of them than
+    // there are copies, should that one be held for good.)
+    const auto waits = [&] {
+        std::vector<std::pair<stdfs::file_time_type, stdfs::path>> waiting;
+        for (const auto& other : folders_named(history, kStage))
+            if (holds_files(other / kWhole) && !stdfs::exists(other / kOldest, error)) waiting.emplace_back(copy_time(other / kWhole), other);
+        std::ranges::stable_sort(waiting, [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t i = count; i < waiting.size(); ++i)
+            if (waiting[i].second != stage) stdfs::remove_all(waiting[i].second, error);
+        return true;
+    };
+    if (!settled) {
+        if (may_wait) return waits();
+        stdfs::remove_all(stage, error);
+        return refuse(why, "can't put the older copies in " + qilin::utf8_path(history) + " in order (another program may have one open)");
     }
     // (Each tried again for a while: a save made as a scanner looked at the last one's copy was refused.)
     if (present.back()) rename_folder(slots.back(), oldest, error);
@@ -215,6 +410,7 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
     for (size_t i = 0; i + 1 < count && !restore; ++i)
         if (moved[i]) rename_folder(slots[i + 1], slots[i], restore);
     if (!restore && moved_oldest) rename_folder(oldest, slots.back(), restore);
+    if (may_wait) return waits();
     if (restore) {
         // (Said where it is seen: the log, through the caller, or here.)
         const std::string kept = "the copies couldn't be put back in order either: " + qilin::utf8_path(stage) + " holds them (" + restore.message() + ")";
@@ -225,7 +421,16 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
     return refuse(why, "can't move the older copies in " + qilin::utf8_path(history) + " down (another program may have one open)", rotate);
 }
 
-bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
+namespace {
+// Whether the save as it stands is the newest copy already, or (unless it must be `in_order`) one of those that wait.
+bool kept_already(const stdfs::path& folder, const stdfs::path& history, bool in_order) {
+    const auto same = [&](const stdfs::path& copy) { return holds_files(copy) && !copy_deleted(copy) && same_files(folder, copy); };
+    if (same(history / "1")) return true;
+    return !in_order && std::ranges::any_of(folders_named(history, kStage), [&](const stdfs::path& stage) { return same(stage / kWhole); });
+}
+}  // namespace
+
+bool SaveChanges::commit(const stdfs::path& history, std::string* why, bool in_order) const {
     if (empty()) return true;
     const auto description_path = folder_ / "PARAM.SFO";
     if (description_) {
@@ -252,7 +457,12 @@ bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
         }
         originals.emplace_back(path, std::move(previous));
     }
-    if (!keep_save_history(folder_, history, kHistory, why)) return false;
+    // (Kept already, where the last try got no further, or nothing has changed since: each try pushed an older copy out.)
+    if (!kept_already(folder_, history, in_order)) {
+        if (!keep_save_history(folder_, history, kHistory, why, !in_order)) return false;
+    } else if (!in_order) {
+        keep_dated(folder_, history, copy_time(folder_));
+    }
     const auto apply = [](const stdfs::path& path, const std::optional<std::string>& bytes) {
         if (bytes) return qilin::host::cache_file::write(path, *bytes);
         std::error_code error;
@@ -283,32 +493,26 @@ const char* const kAsked = "restore";     // <name>/restore: the copy asked for
 const char* const kTaken = ".restoring";  // it, while it is put in the save's place: always whole
 const char* const kDone = ".restored";    // it, once that is over or it was cancelled (so that half of it deleted is never put back)
 
-// The folder's own files, temporaries left out.
-std::vector<stdfs::path> files_of(const stdfs::path& folder, std::error_code& error) {
-    std::vector<stdfs::path> files;
-    for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        std::error_code kind;
-        if (stdfs::is_regular_file(it->symlink_status(kind)) && !SaveChanges::temporary(it->path().filename())) files.push_back(it->path());
-    }
-    return files;
-}
 // The folders in save-history, one for each save.
 std::vector<stdfs::path> histories_in(const stdfs::path& histories) {
     std::vector<stdfs::path> found;
     std::error_code error;
     for (stdfs::directory_iterator it(histories, error), end; !error && it != end; it.increment(error)) {
         std::error_code kind;
-        if (it->is_directory(kind)) found.push_back(it->path());
+        // (Not one being made: offer_found_save.)
+        if (it->is_directory(kind) && !it->path().filename().native().starts_with(stdfs::path(".").native())) found.push_back(it->path());
     }
     std::ranges::sort(found);
     return found;
 }
-// The copies of a save in its history, the newest first, then the damaged ones.
+// The copies of a save in its history, the newest first, the last of an earlier day and week, then the damaged ones.
 std::vector<stdfs::path> copies_in(const stdfs::path& history) {
     std::vector<stdfs::path> copies;
     std::error_code error;
     for (int n = 1; n <= SaveChanges::kHistory; ++n)
         if (stdfs::path copy = history / std::to_string(n); stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
+    for (const char* const dated : kDated)
+        if (stdfs::path copy = history / dated; stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
     for (int n = 1; n <= 3; ++n)
         if (stdfs::path copy = history / "damaged" / std::to_string(n); stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
     return copies;
@@ -451,22 +655,82 @@ bool replace_damaged_save(const stdfs::path& folder, const stdfs::path& copy, co
     return true;
 }
 
+std::string save_words(const stdfs::path& folder, const std::string& name) {
+    const auto bytes = read_whole_file(folder / "PARAM.SFO");
+    if (!bytes) return name;
+    const auto sfo = qilin::Sfo::parse({reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size()});
+    if (!sfo) return name;
+    std::string words;
+    for (const char* const key : {"SUB_TITLE", "DETAIL"}) {
+        const std::string text = sfo->text(key).value_or("");
+        // (The menu's letters are Latin: a name in Japanese would be question marks.)
+        if (std::ranges::any_of(text, [](char ch) { return (static_cast<uint8_t>(ch) < 0x20 && ch != '\n' && ch != '\r') || static_cast<uint8_t>(ch) > 0xc5; })) continue;
+        for (size_t at = 0; at < text.size();) {
+            const size_t end = std::min(text.find_first_of("\r\n", at), text.size());
+            if (end > at && words.size() < 160) words += (words.empty() ? "" : ", ") + text.substr(at, end - at);
+            at = end + 1;
+        }
+    }
+    return words.empty() ? name : words + " (" + name + ")";
+}
+
 std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
     std::vector<SaveCopy> found;
-    for (const stdfs::path& save : histories_in(histories))
+    for (const stdfs::path& save : histories_in(histories)) {
+        const std::string name = qilin::utf8_path(save.filename());
+        const auto add = [&](const stdfs::path& folder, int number, const std::string& how, bool damaged) {
+            if (holds_files(folder)) found.push_back({name, number, save_words(folder, name) + ", " + how + " " + time_words(copy_time(folder)), folder, damaged});
+        };
         for (int n = 1; n <= SaveChanges::kHistory; ++n) {
             const stdfs::path folder = save / std::to_string(n);
-            std::error_code error;
-            const auto files = files_of(folder, error);
-            if (error || files.empty()) continue;
-            const stdfs::file_time_type newest = copy_time(folder);
-            const std::string name = qilin::utf8_path(save.filename());
             // (A copy is written as the game saves over it: its files' time is when that was. Of a deleted save's, only the newest
             // is the one deleted.)
             const bool deleted = copy_deleted(folder) && (n == 1 || deletion_of(save / std::to_string(n - 1)) != deletion_of(folder));
-            found.push_back({name, n, name + (deleted ? ", deleted " : ", replaced ") + time_words(newest), folder});
+            add(folder, n, deleted ? "deleted" : "replaced", false);
         }
+        int number = SaveChanges::kHistory;
+        for (const char* const dated : kDated) {
+            ++number;
+            // (Not twice: on the day's first saves it is among the five still, and the week's may be the day's.)
+            const stdfs::path folder = save / dated;
+            if (std::ranges::any_of(found, [&](const SaveCopy& other) { return other.save == name && same_files(folder, other.folder); })) continue;
+            add(folder, number, std::string("the last of an earlier ") + dated + ", saved", false);
+        }
+        for (int n = 1; n <= 3; ++n) add(save / "damaged" / std::to_string(n), ++number, "damaged or another disc's, set aside", true);
+        add(save / kFound, ++number, "found in RPCS3, saved", false);
+    }
     return found;
+}
+
+bool offer_found_save(const stdfs::path& saves, const stdfs::path& histories, const stdfs::path& home, const std::string& name, const std::string& file, uint8_t first) {
+    const stdfs::path history = histories / qilin::native_path(name);
+    std::error_code error;
+    if (stdfs::exists(saves / qilin::native_path(name), error) || error || stdfs::exists(history, error) || error) return false;
+    stdfs::path best;
+    stdfs::file_time_type when = stdfs::file_time_type::min();
+    for (stdfs::directory_iterator it(home, error), end; !error && it != end; it.increment(error)) {
+        const stdfs::path folder = it->path() / "savedata" / qilin::native_path(name);
+        const auto game = read_file(folder / qilin::native_path(file), 0, 1);
+        if (!game || game->empty() || static_cast<uint8_t>(game->front()) != first) continue;
+        const auto described = read_whole_file(folder / "PARAM.SFO");
+        if (!described || !qilin::Sfo::parse({reinterpret_cast<const uint8_t*>(described->data()), described->size()})) continue;
+        if (const auto time = copy_time(folder); best.empty() || time > when) best = folder, when = time;
+    }
+    if (best.empty()) return false;
+    // (Made under another name first, so that the program ending in the middle leaves no half of one to choose.)
+    const stdfs::path made = histories / qilin::native_path(".found-" + name);
+    stdfs::remove_all(made, error);
+    stdfs::create_directories(made / kFound, error);
+    bool whole = !error;
+    for (const auto& from : files_of(best, error)) {
+        const auto bytes = read_whole_file(from);
+        whole = whole && bytes && qilin::host::cache_file::write(made / kFound / from.filename(), *bytes);
+        std::error_code unstamped;
+        if (whole) stdfs::last_write_time(made / kFound / from.filename(), when, unstamped);
+    }
+    if (whole && !error && rename_folder(made, history, error)) return true;
+    stdfs::remove_all(made, error);
+    return false;
 }
 
 bool ask_save_restore(const stdfs::path& histories, const SaveCopy& copy, std::string* why) {
@@ -539,6 +803,8 @@ void restore_over(const stdfs::path& history) {
 std::vector<std::string> apply_save_restores(const stdfs::path& saves, const stdfs::path& histories) {
     std::vector<std::string> said;
     sweep_deleted(saves);
+    for (const stdfs::path& history : histories_in(histories))
+        settle_save_history(history, SaveChanges::kHistory), settle_save_history(history / "damaged", 3), settle_dated(history);
     // (A deletion the program ended in the middle of: the save is still there, as its newest copy has it.)
     for (const stdfs::path& history : histories_in(histories))
         if (copy_deleted(history / "1") && same_files(saves / history.filename(), history / "1")) forget_deletion(history, deletion_of(history / "1"));
@@ -599,7 +865,7 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
             if (copy_deleted(copy) && same_files(copy, history / kTaken)) deletions.push_back(deletion_of(copy));
         std::string why;
         if (!read) ask_again("a file of it can't be read");
-        else if (!changes.commit(history, &why)) ask_again(why);
+        else if (!changes.commit(history, &why, true)) ask_again(why);
         else {
             restore_over(history);
             for (const auto& deletion : deletions) forget_deletion(history, deletion);

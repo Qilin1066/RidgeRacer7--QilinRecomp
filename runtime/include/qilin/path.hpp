@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace qilin {
 // On Windows with '\' between the folders: in a \\?\C:\... path, as the launcher names a folder very deep in others,
@@ -27,6 +28,22 @@ inline std::filesystem::path normal_path(const std::filesystem::path& path) {
                                      std::filesystem::path(path.native().substr(4)).lexically_normal().make_preferred().native());
 #endif
     return path.lexically_normal();
+}
+// A folder the program keeps its files in, as it is used from then on: on Windows, one deep enough in others that a name below it
+// could pass 259 characters (a save's copy is some 130 below the data folder) in the form without that limit, \\?\C:\... Else, and
+// elsewhere, as it is.
+inline std::filesystem::path deep_folder(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    if (path.native().size() < 120 || path.native().starts_with(L"\\\\?\\")) return path;
+    std::error_code error;
+    const std::filesystem::path whole = std::filesystem::absolute(path, error);
+    if (error) return path;
+    const std::wstring name = whole.lexically_normal().make_preferred().native();
+    if (name.starts_with(L"\\\\.\\")) return path;
+    return name.starts_with(L"\\\\") ? L"\\\\?\\UNC" + name.substr(1) : L"\\\\?\\" + name;
+#else
+    return path;
+#endif
 }
 inline std::string utf8_path(const std::filesystem::path& path) {
     // By hand on Windows, which takes any 16-bit words for a name: u8string() throws at half a UTF-16

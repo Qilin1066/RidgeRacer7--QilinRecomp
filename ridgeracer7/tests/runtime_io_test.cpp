@@ -29,6 +29,8 @@
 #include "kernel.hpp"
 #include "read_ahead.hpp"
 #include "renderer.hpp"
+#include "save_screens.hpp"
+#include "title.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace {
@@ -406,8 +408,8 @@ void file_semantics() {
     fd = rr7::load32(0x2000);
     check(call("cellFsReaddir", {fd, 0, kResult}) == rr7::kEfault, "directory reads check the result pointer");
     skip_dots(fd);
-    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
-    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
+    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0,
+          "a name longer than a console's is left out (an error at its turn, and nothing after it was listed)");
     check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
 #endif
 }
@@ -442,6 +444,9 @@ void content() {
     write("BGM0000000000019.nub.edat.unedat", "track 19");
     write("STICKER000000007.edat.unedat", "sticker 7");
     write("readme.txt", "not content");
+    // What systems leave in a folder: with it, all the content there is no longer fitted in the 128 names the game's lister takes.
+    for (const char* name : {"desktop.ini", "Thumbs.db", ".DS_Store", "._BGM0000000000019.nub.edat", "._STICKER000000007.edat.unedat"}) write(name, "litter");
+    write("BGM0000000000007.nub.edat.unedat", "");  // (RPCS3 stopped as it made it)
     // Still encrypted, with no copy: left out, so that the game doesn't offer what could only stop it.
     write("BGM0000000000004.nub.edat", std::string("NPD\0", 4) + "x");
     write("BGM0000000000006.nub.edat.unedat", std::string("NPD\0", 4) + "x");
@@ -495,11 +500,142 @@ void content() {
         check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) != rr7::kOk, "an encrypted track is not available");
         check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == 0x80010029u, "an encrypted track can't be opened");
     }
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000007.nub.edat");
+    check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) != rr7::kOk, "a track with an empty copy is not available");
+    {
+        const auto report = qilin::check_content(info.hdd);
+        check(report.music == 2 && report.stickers == 1 && report.problems.size() == 1, "the litter isn't called content with a wrong name");
+    }
+#ifdef _WIN32
+    // A track another program holds for a moment is waited for.
+    {
+        const HANDLE held = CreateFileW((usrdir / "BGM0000000000019.nub.edat.unedat").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold a track");
+        std::thread let_go([&] { std::this_thread::sleep_for(200ms); CloseHandle(held); });
+        put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000019.nub.edat");
+        const bool opened = call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kOk;
+        let_go.join();
+        check(opened, "a track held for a moment");
+        close_file(rr7::load32(kFd));
+    }
+#endif
     check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, 0}) == rr7::kEinval, "no path is an error, not the end");
     put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000019.nub.edat");
     check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 16}) == rr7::kEinval && call(rr7::fs_imports(), "cellFsOpen", {kPath, 1, kFd, kArgument, 8}) == rr7::kEinval &&
               call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, 0, 8}) == rr7::kEinval,
           "an argument that isn't an EDAT's is refused");
+}
+
+// The disc's files where the game's copy of them isn't as it was: in other letters, in parts, its drive away for a moment; and the archive
+// once the game has installed it.
+std::atomic<int> notes{0};
+void disc_files() {
+    const auto disc = info.hdd / "disc";
+    info.usrdir = disc / "ps3_game" / "usrdir";
+    std::filesystem::create_directories(info.usrdir);
+    const auto write = [](const std::filesystem::path& file, std::string_view bytes) {
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream output(file, std::ios::binary);
+        output << bytes;
+        check(bool(output), "write a disc file");
+    };
+    const auto open = [](const std::string& path, uint32_t flags = 0) {
+        std::memcpy(memory.data() + 0x1000, path.c_str(), path.size() + 1);
+        Cpu cpu{};
+        cpu.r[3] = 0x1000, cpu.r[4] = flags, cpu.r[5] = 0x2000;
+        file_call("cellFsOpen")(cpu);
+        return cpu.r[3];
+    };
+    const auto read = [](uint32_t fd, int64_t at, uint64_t bytes, uint64_t* error = nullptr) {
+        Cpu seek{};
+        seek.r[3] = fd, seek.r[4] = static_cast<uint64_t>(at);
+        file_call("cellFsLseek")(seek);
+        Cpu cpu{};
+        cpu.r[3] = fd, cpu.r[4] = 0x10000, cpu.r[5] = bytes, cpu.r[6] = 0x4000;
+        file_call("cellFsRead")(cpu);
+        if (error) *error = cpu.r[3];
+        return std::string(reinterpret_cast<const char*>(memory.data() + 0x10000), static_cast<size_t>(rr7::load64(0x4000)));
+    };
+    // A copy with its names in small letters.
+    write(info.usrdir / "bgm.nub", "music");
+    check(open("/dev_bdvd/PS3_GAME/USRDIR/BGM.nub") == rr7::kOk && read(rr7::load32(0x2000), 0, 9) == "music", "a file whose name is in small letters");
+    close_file(rr7::load32(0x2000));
+    check(open("/dev_bdvd/PS3_GAME/USRDIR/none.nub") == rr7::kEnoent, "one that isn't there in any");
+    // In parts.
+    std::string whole(50000, '\0');
+    for (size_t i = 0; i < whole.size(); ++i) whole[i] = static_cast<char>(i * 31 + (i >> 8));
+    write(info.usrdir / "RR7.DAT.66600", std::string_view(whole).substr(0, 20000));
+    write(info.usrdir / "RR7.DAT.66601", std::string_view(whole).substr(20000, 100));
+    write(info.usrdir / "RR7.DAT.66602", std::string_view(whole).substr(20100));
+    check(open("/dev_bdvd/PS3_GAME/USRDIR/RR7.DAT") == rr7::kOk, "the archive in parts");
+    uint32_t fd = rr7::load32(0x2000);
+    check(read(fd, 0, 60000) == whole && read(fd, 19990, 20) == whole.substr(19990, 20) && read(fd, 19999, 30000) == whole.substr(19999, 30000) &&
+              read(fd, 20050, 100) == whole.substr(20050, 100) && read(fd, 49999, 5) == whole.substr(49999) && read(fd, 50000, 5).empty(),
+          "reads over the joins give the one file's bytes");
+    {
+        Cpu status{};
+        status.r[3] = fd, status.r[4] = 0x5000;
+        file_call("cellFsFstat")(status);
+        check(status.r[3] == rr7::kOk && rr7::load64(0x5000 + 36) == whole.size(), "its size is the whole's");
+        Cpu end{};
+        end.r[3] = fd, end.r[4] = static_cast<uint64_t>(-3), end.r[5] = 2, end.r[6] = 0x4100;
+        file_call("cellFsLseek")(end);
+        check(end.r[3] == rr7::kOk && rr7::load64(0x4100) == whole.size() - 3, "and its end");
+    }
+    close_file(fd);
+    // The drive away as a file is opened: waited for, the player told.
+    const auto away = info.hdd / "away";
+    std::filesystem::rename(disc, away);
+    std::thread back([&] { std::this_thread::sleep_for(400ms); std::filesystem::rename(away, disc); });
+    const bool opened = open("/dev_bdvd/PS3_GAME/USRDIR/BGM.nub") == rr7::kOk;
+    back.join();
+    check(opened && notes == 1 && read(rr7::load32(0x2000), 0, 9) == "music", "the drive away for a moment: the open waits for it");
+#ifndef _WIN32
+    // As one is read: the opening there was is dead with the drive (here only its folder is gone, and the file reads on).
+    fd = rr7::load32(0x2000);
+#else
+    // A read that fails (here a part of the file is locked): made again with the file opened anew. Not for ever.
+    fd = rr7::load32(0x2000);
+    const auto lock = [&] {
+        const HANDLE file = CreateFileW((info.usrdir / "bgm.nub").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(file != INVALID_HANDLE_VALUE && LockFile(file, 0, 0, 64, 0), "lock a disc file's bytes");
+        return file;
+    };
+    HANDLE locked = lock();
+    std::thread unlock([&] { std::this_thread::sleep_for(300ms); CloseHandle(locked); });
+    uint64_t error = 0;
+    const bool got = read(fd, 1, 3, &error) == "usi" && error == rr7::kOk;
+    unlock.join();
+    check(got, "a read that failed for a moment");
+    close_file(fd);
+    check(open("/dev_bdvd/PS3_GAME/USRDIR/BGM.nub") == rr7::kOk, "open it again");
+    fd = rr7::load32(0x2000);
+    locked = lock();
+    check(read(fd, 1, 3, &error).empty() && error != rr7::kOk, "one that goes on failing is an error");
+    CloseHandle(locked);
+#endif
+    close_file(fd);
+    // The game's own install of the archive: on the disk itself once it is closed, and then read ahead as the disc's is.
+    const uint64_t synced = rr7::fs_files_synced;
+    std::filesystem::create_directories(info.hdd / "game");
+    check(open("/dev_hdd0/game/RR7.DAT", 1 | 0100) == rr7::kOk, "the game's install");
+    fd = rr7::load32(0x2000);
+    const std::string large(900'000, 'x');
+    for (size_t at = 0; at < large.size(); at += 100'000) {
+        std::memcpy(memory.data() + 0x10000, large.data(), 100'000);
+        Cpu cpu{};
+        cpu.r[3] = fd, cpu.r[4] = 0x10000, cpu.r[5] = 100'000;
+        file_call("cellFsWrite")(cpu);
+        check(cpu.r[3] == rr7::kOk, "written");
+    }
+    close_file(fd);
+    check(rr7::fs_files_synced == synced + 1, "a file written is on the disk itself at its close");
+    check(open("/dev_hdd0/game/RR7.DAT") == rr7::kOk, "read after");
+    fd = rr7::load32(0x2000);
+    read(fd, 0, 600'000);
+    close_file(fd);
+    check(rr7::fs_files_synced == synced + 1, "one only read isn't synced");
+    check(rr7::fs_read_ahead_files == 1, "the installed archive is read ahead of the game");
 }
 
 // The game asking for a disc file it won't take, again and again (GitHub issue 2): reads of it end the count, a look
@@ -700,6 +836,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
+void add_player_note(const std::string&) { ++notes; }
 void set_current_thread(uint32_t id, const char* name) { thread_id = id, thread_called = name ? name : ""; }
 void profile_guest_thread(uint32_t) {}
 void profile_guest_thread_ends() {}
@@ -876,7 +1013,7 @@ void read_ahead() {
     close_file(fd);
 }
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close, files, content, disc-retries, read-ahead, threads, stack or tty");
+    check(argc == 2, "select open, read-close, files, content, disc, disc-retries, read-ahead, threads, stack or tty");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -887,6 +1024,7 @@ int main(int argc, char** argv) {
     else if (mode == "read-other") read_other();
     else if (mode == "files") file_semantics();
     else if (mode == "content") content();
+    else if (mode == "disc") disc_files();
     else if (mode == "disc-retries") disc_retries();
     else if (mode == "read-ahead") read_ahead();
     else if (mode == "threads") threads();

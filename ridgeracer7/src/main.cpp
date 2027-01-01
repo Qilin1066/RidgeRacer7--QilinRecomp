@@ -57,6 +57,7 @@
 #include "phone.hpp"
 #include "read_ahead.hpp"
 #include "save_files.hpp"
+#include "save_screens.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/cache_file.hpp"
@@ -199,6 +200,8 @@ void finish_saves() {
         saves.swap(g_saves);
     }
     for (std::thread& t : saves) t.join();
+    // (A save the disk refused, tried a last time: what was played since the one before goes with the program else.)
+    if (!rr7::write_refused_saves()) qilin::rt::log("a save the disk refused still can't be written: the one before it is kept");
 }
 
 // Whether a file can be made in `folder` (written, then deleted): empty if so, else why not.
@@ -611,10 +614,9 @@ int main(int argc, char** argv) {
     qilin::rt::set_after_fatal(rr7::say_where_and_state);
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
-    // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
+    // The program (read, hashed and its tables read) on a thread of its own, while this one looks for the
     // fonts: the two waits for the disk side by side, each error said in the order it always was.
     auto loading = std::async([&files] { return qilin::load_game_elf(*files); });
-    const std::string disc_problems = files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir);
     const std::filesystem::path flash_found = flash_arg ? std::filesystem::path() : qilin::find_flash(*files);
     const auto elf = loading.get();
     if (!elf) fatal("%s", elf.error().c_str());
@@ -631,7 +633,10 @@ int main(int argc, char** argv) {
               named(qilin::rt::kLiftedFrom).c_str(), qilin::utf8_path(files->elf).c_str(), named(elf->sha256()).c_str(), elf->sha256().c_str(),
               qilin::rt::kLiftedFrom);
     }
-    // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
+    // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2), and for an RR7.DAT of
+    // another length than its program's too.
+    const std::string disc_problems =
+        files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir, qilin::known_disc_file_size(elf->sha256(), "RR7.DAT"));
     if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
@@ -791,10 +796,27 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (const std::string names = files->usrdir.empty() ? std::string() : qilin::short_disc_files(files->usrdir, elf->sha256()); !names.empty()) {
+        qilin::rt::log("shorter than on the disc: %s", names.c_str());
+        settings_problems.push_back("The copy of the disc is cut short: " + names + ".");
+        settings_problems.push_back("  Its music or films stop before their end. Copy PS3_GAME from your disc again, whole.");
+    }
     // An older copy of a save the player asked back (the settings menu's Save recovery), before the game reads its saves.
     for (const std::string& said : rr7::apply_save_restores(rr7::savedata_folder(info.hdd), data_folder / "save-history")) {
         qilin::rt::log("%s", said.c_str());
         settings_problems.push_back(said);
+    }
+    // No save of this game here, and one in the RPCS3 the program and the fonts came from: offered in Save recovery. (That folder
+    // is only read.)
+    for (const std::filesystem::path& flash : qilin::flash_candidates(*files)) {
+        const std::filesystem::path theirs = flash.parent_path() / "dev_hdd0";
+        std::error_code error;
+        if (std::filesystem::equivalent(theirs, info.hdd, error) || !std::filesystem::is_directory(theirs / "home", error)) continue;
+        if (!rr7::offer_found_save(rr7::savedata_folder(info.hdd), data_folder / "save-history", theirs / "home", "BLJS10001GAME", "GAME", 0x77)) continue;
+        qilin::rt::log("a save of the game was found in %s and copied for Save recovery", qilin::utf8_path(theirs).c_str());
+        settings_problems.push_back("A save of this game was found in RPCS3. To go on with it: in the menu, Save recovery, Previous saves,");
+        settings_problems.push_back("  Restore at the next start; then quit the game and start it again.");
+        break;
     }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     {
@@ -896,7 +918,7 @@ int main(int argc, char** argv) {
         care_kept = rr7::care_from_text({text.data(), bytes});
         if (care_kept) host::Gpu::careful_with(care_kept->vendor, care_kept->device, care_kept->driver, care_kept->level);
     }
-    if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
+    if (!quiet && host::use_controller_db(qilin::utf8_path(data_folder / "").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
     g_start.settings = std::chrono::steady_clock::now();
     // While the window and the graphics device come up, the disc's drive has nothing to do: what the start and the menus load

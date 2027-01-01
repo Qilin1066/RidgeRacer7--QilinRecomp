@@ -19,8 +19,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongConsumer;
 
@@ -104,7 +106,9 @@ final class DocumentTree {
     static String needs(ContentResolver resolver, Uri tree, String folder) throws IOException {
         boolean image = false;
         for (Entry entry : children(resolver, tree, folder)) image |= !entry.folder && entry.name.toLowerCase(java.util.Locale.ROOT).contains(".iso");
-        return DiscNeeds.problem(path -> has(resolver, tree, folder, path), image);
+        // (Each folder is listed once: a cloud folder's app takes its time over every one.)
+        Map<String, List<Entry>> listed = new HashMap<>();
+        return DiscNeeds.problem(path -> has(resolver, tree, folder, path, listed), image);
     }
 
     // The game's folder in the one chosen (DiscNeeds.discFolder).
@@ -113,16 +117,17 @@ final class DocumentTree {
         for (Entry entry : children(resolver, tree, chosen)) if (entry.folder && inside.size() < 200) inside.add(entry.id);
         return DiscNeeds.discFolder(chosen, inside, folder -> {
             stopIfAsked();
-            return has(resolver, tree, folder, "PS3_GAME");
+            return has(resolver, tree, folder, "PS3_GAME", new HashMap<>());
         });
     }
 
-    private static boolean has(ContentResolver resolver, Uri tree, String folder, String path) throws IOException {
+    private static boolean has(ContentResolver resolver, Uri tree, String folder, String path, Map<String, List<Entry>> listed) throws IOException {
         int slash = path.indexOf('/');
         String name = slash < 0 ? path : path.substring(0, slash);
-        for (Entry entry : children(resolver, tree, folder)) {
+        if (!listed.containsKey(folder)) listed.put(folder, children(resolver, tree, folder));
+        for (Entry entry : listed.get(folder)) {
             if (!DiscNeeds.is(entry.name, name)) continue;
-            if (slash < 0 || (entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1)))) return true;
+            if (slash < 0 || (entry.folder && has(resolver, tree, entry.id, path.substring(slash + 1), listed))) return true;
         }
         return false;
     }

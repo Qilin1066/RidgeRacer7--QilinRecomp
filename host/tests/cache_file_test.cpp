@@ -1,5 +1,6 @@
 #include "qilin/host/cache_file.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -152,6 +153,12 @@ int main() {
         for (const auto& p : {young, other, kept}) fs::remove(p, ec);
         fs::remove(folder, ec);
     }
+    // A file system without a sync (some network and FUSE ones): written all the same. Any other failure of it is one.
+    cache::set_sync([](std::FILE*) { return EINVAL; });
+    check(cache::write(path, "no sync here") && read(path) == "no sync here", "a file system without a sync");
+    cache::set_sync([](std::FILE*) { return EIO; });
+    check(!cache::write(path, "lost") && read(path) == "no sync here", "a sync that fails fails the write");
+    cache::set_sync(nullptr);
     fs::remove(target, ec);
     fs::remove(path, ec);
     fs::remove(blocked, ec);

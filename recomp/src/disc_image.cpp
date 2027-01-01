@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <format>
@@ -105,6 +106,14 @@ bool wanted(std::string_view path) {
     return name.starts_with("ps3_game/") || name == "ps3_disc.sfb";
 }
 
+// Whether a folder, or what is in it, is the game's. (Not by `wanted`: the folder's own name has no '/' after it.) What is wrong
+// with the rest of a disc is no matter: an image trimmed of its system update (PS3_UPDATE, half a gigabyte nobody here needs) was
+// refused as cut short, with every file of the game whole.
+bool game_folder(std::string_view path) {
+    const std::string name = lower(path);
+    return name == "ps3_game" || name.starts_with("ps3_game/");
+}
+
 std::string gigabytes(uint64_t bytes) { return std::format("{:.1f} GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)); }
 
 // Whether `elf` is the decrypted program of `self`.
@@ -154,7 +163,7 @@ DiscImage::DiscImage(const fs::path& image) {
     for (const fs::path& path : image_parts(image)) {
         std::error_code ec;
         const uint64_t size = fs::file_size(path, ec);
-        Part part{std::ifstream(path, std::ios::binary), size_, size};
+        Part part{path, std::ifstream(path, std::ios::binary), size_, size};
         if (ec || !part.in) fail(std::format("{} can't be opened: another program may have it open, or it isn't yours to read.", utf8_path(path)));
         size_ += size;
         parts_.push_back(std::move(part));
@@ -181,6 +190,7 @@ DiscImage::DiscImage(const fs::path& image) {
     const bool numbered = extension.size() > 1 && all_digits(std::string_view(extension).substr(1));
     std::set<std::string> names;
     for (const File& f : files_) {
+        if (!wanted(f.path)) continue;
         if (!names.insert(lower(f.path)).second) fail_damaged(std::format("it holds two files named {}", f.path));
         for (const Extent& e : f.extents)
             if (e.offset > size_ || e.size > size_ - e.offset)
@@ -196,10 +206,18 @@ void DiscImage::read_at(uint64_t offset, std::span<uint8_t> out) {
         if (offset >= p.start + p.size) continue;
         const uint64_t at = offset - p.start;
         const size_t count = static_cast<size_t>(std::min<uint64_t>(out.size(), p.size - at));
-        p.in.clear();
-        p.in.seekg(static_cast<std::streamoff>(at));
-        p.in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(count));
-        if (static_cast<size_t>(p.in.gcount()) != count) fail_damaged("the drive it is on gave a read error");
+        // A USB or network drive away for a moment: the part is opened again and the read made again, for some six seconds. (One such
+        // moment threw away what minutes had unpacked.)
+        for (int tries = 0;; ++tries) {
+            p.in.clear();
+            p.in.seekg(static_cast<std::streamoff>(at));
+            p.in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(count));
+            if (static_cast<size_t>(p.in.gcount()) == count) break;
+            constexpr std::array kWaits{50, 250, 500, 1000, 2000, 2000};  // ms
+            if (tries == static_cast<int>(kWaits.size())) fail_damaged("the drive it is on gave a read error");
+            std::this_thread::sleep_for(std::chrono::milliseconds(kWaits[static_cast<size_t>(tries)]));
+            p.in = std::ifstream(p.path, std::ios::binary);
+        }
         offset += count;
         out = out.subspan(count);
     }
@@ -232,7 +250,10 @@ void DiscImage::read_folder(const Extent& extent, const std::string& path, bool 
         std::string name = joliet ? utf8_of_utf16be(raw) : std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
         if (const size_t version = name.rfind(';'); version != std::string::npos) name.resize(version);
         if (name.ends_with('.')) name.pop_back();
-        if (!safe_name(name)) fail_damaged("a file in it has a name that can't be used");
+        if (!safe_name(name)) {
+            if (!path.empty() && !game_folder(path)) continue;
+            fail_damaged("a file in it has a name that can't be used");
+        }
         name = path.empty() ? name : path + "/" + name;
         if (e[26] != 0 || e[27] != 0) fail_damaged(std::format("{} is interleaved", name));
         // (After the entry's extended attributes, if it has any.)
@@ -242,7 +263,13 @@ void DiscImage::read_folder(const Extent& extent, const std::string& path, bool 
             if (folder || files_.back().path != name) fail_damaged(std::format("{} has no end", files_.back().path));
             files_.back().extents.push_back(data);
         } else if (folder) {
-            read_folder(data, name, joliet, depth + 1);
+            const size_t before = files_.size();
+            try {
+                read_folder(data, name, joliet, depth + 1);
+            } catch (const std::runtime_error&) {
+                if (game_folder(name)) throw;
+                files_.resize(before);
+            }
             continue;
         } else {
             files_.push_back({name, {data}});

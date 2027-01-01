@@ -60,11 +60,19 @@ std::string how_to_get_fonts();
 // Without one the game doesn't stop: it asks for the file again and again, and its window stays black (GitHub issue 2).
 inline constexpr std::string_view kDiscFiles[] = {"RR7.DAT",   "BGM.nub",          "Game_DJ.nub", "title.pam", "title2.pam",
                                                   "intro.pam", "ending.pam", "auroravision.pam", "e3.pam",      "menu.pam"};
+// The parts of a disc file split as a PS3 or a copying tool leaves one over 4 GB on a FAT32 drive (RR7.DAT.66600, .66601, ...),
+// in their order; none if there are none. The game reads them as the one file (fs.cpp).
+std::vector<std::filesystem::path> split_parts(const std::filesystem::path& usrdir, std::string_view name);
 // What is wrong with the disc's files in `usrdir` (PS3_GAME/USRDIR), and what to do; empty if nothing is. A file missing,
-// or empty; a file split in parts, as a PS3 or a copying tool leaves a file over 4 GB on a FAT32 drive (RR7.DAT.66600,
-// .66601, ...: how to join them); with `archive_size` (the size the program's own directory of RR7.DAT gives, if known),
-// an RR7.DAT shorter than that.
+// or empty, or a part of it empty; with `archive_size` (the size the program's own directory of RR7.DAT gives, if known), an
+// RR7.DAT of another size, whole or in parts.
 std::string check_disc_files(const std::filesystem::path& usrdir, uint64_t archive_size = 0);
+// The length of a disc file where the program's disc is known and has been measured (the American and the Japanese, which are the
+// same), else 0. `sha256`: the decrypted program's.
+uint64_t known_disc_file_size(std::string_view sha256, std::string_view name);
+// The music and films in `usrdir` shorter than their disc's ("BGM.nub, intro.pam"): a copy cut short plays, and then stops. Empty
+// if there are none, or the disc isn't known.
+std::string short_disc_files(const std::filesystem::path& usrdir, std::string_view sha256);
 
 // This port's data folder (qilin/ridgeracer7 in the per-user application data, or RIDGERACER7_SAVE_DIR), as
 // qilin::host::user_folder finds it, without making it; empty if the system names none.
@@ -110,7 +118,10 @@ std::vector<ListedName> content_listing(std::span<const std::string> names);
 // (0 to 24). RPCS3's decrypted copies (X.edat.unedat) count as X.edat. `other`: a name the game passes over.
 enum class ContentKind { other, music, sticker, event };
 ContentKind content_kind(std::string_view name);
-// Whether the EDAT file (or its name's decrypted copy beside it) can be read as it is: false if only encrypted.
+// Whether a file is what a system leaves in a folder of its own accord: hidden (a Mac's "._" twins and .DS_Store), a desktop.ini, a
+// Thumbs.db.
+bool is_system_litter(std::string_view name);
+// Whether the EDAT file (or its name's decrypted copy beside it) can be read as it is: false if only encrypted, or if the copy is empty.
 bool content_readable(const std::filesystem::path& edat);
 // The downloadable content in this port's hard disk (`hdd`, its dev_hdd0), for the log and the player: how much the game
 // will be offered, and what is wrong with the rest (a sentence each; empty if nothing is, or there is no content).

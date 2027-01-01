@@ -458,8 +458,13 @@ int main(int argc, char** argv) {
         fs::remove(usrdir / "RR7.DAT");
         write(usrdir / "RR7.DAT.66600", Bytes{1});
         write(usrdir / "RR7.DAT.66601", Bytes{2});
-        const Identity j = identify(game, options);
-        CHECK(j.code == 3 && has(j.message, "split in 2 parts") && has(j.message, "copy /b RR7.DAT.66600 + RR7.DAT.66601 RR7.DAT"));
+        CHECK(identify(game, options).ok && split_parts(usrdir, "RR7.DAT").size() == 2);  // (the game reads them as one: fs.cpp)
+        CHECK(check_disc_files(usrdir, 2).empty() && has(check_disc_files(usrdir, 3), "in 2 parts, is 2 bytes"));
+        write(usrdir / "RR7.DAT.66601", Bytes{});
+        CHECK(identify(game, options).code == 3);
+        fs::remove(usrdir / "RR7.DAT.66600");
+        CHECK(has(check_disc_files(usrdir), "Missing from"));
+        fs::remove(usrdir / "RR7.DAT.66601");
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         write(usrdir / "BGM.nub", Bytes{});
         CHECK(identify(game, options).code == 3);
@@ -467,6 +472,14 @@ int main(int argc, char** argv) {
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         CHECK(check_disc_files(usrdir).empty() && check_disc_files(usrdir, 1).empty());
         CHECK(has(check_disc_files(usrdir, 2), "the copy is incomplete"));
+        write(usrdir / "RR7.DAT", Bytes{1, 2});
+        CHECK(check_disc_files(usrdir, 2).empty() && has(check_disc_files(usrdir, 1), "longer than"));
+        // Music and films cut short: named where the disc is known.
+        constexpr std::string_view usa = "689f9704ee9dbd982c48de646f07d69c193a46513d75b6f95f20a206c7754831";
+        CHECK(short_disc_files(usrdir, "another").empty() && short_disc_files(usrdir, usa).starts_with("BGM.nub, Game_DJ.nub, title.pam"));
+        fs::resize_file(usrdir / "menu.pam", known_disc_file_size(usa, "menu.pam"));
+        CHECK(!has(short_disc_files(usrdir, usa), "menu.pam") && has(short_disc_files(usrdir, usa), "e3.pam"));
+        fs::resize_file(usrdir / "menu.pam", 1);
     }
     // The fonts are found beside the game by title.hpp's own search too.
     make_game(game, elf, "BLUS30001", "01.02", true, true);

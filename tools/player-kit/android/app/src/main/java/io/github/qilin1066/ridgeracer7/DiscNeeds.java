@@ -6,8 +6,15 @@ import java.util.List;
 // What a chosen folder must have before its gigabytes are copied: they were copied whole, and only then was a file said to
 // be missing. Plain Java, no Android classes: tools/tests/android/LauncherRulesTest.java.
 final class DiscNeeds {
+    private static final String DISC = "PS3_GAME/USRDIR/";
+    // (The disc's own files as title.hpp's kDiscFiles has them. Without one the copy of gigabytes was made, and the game built, and it
+    // stopped as it started.)
     static final String[] FILES = {
-        "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF" };
+        DISC + "EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF",
+        DISC + "RR7.DAT", DISC + "BGM.nub", DISC + "Game_DJ.nub", DISC + "title.pam", DISC + "title2.pam", DISC + "intro.pam",
+        DISC + "ending.pam", DISC + "auroravision.pam", DISC + "e3.pam", DISC + "menu.pam" };
+    // What a file over 4 GB is called in parts, as a FAT32 drive has it: this after its name for the first. The game reads them so.
+    static final String FIRST_PART = ".66600";
 
     interface Folder {
         // Whether the folder has a file (or a folder) of this name, in any letters; names as they are on a PS3.
@@ -54,7 +61,8 @@ final class DiscNeeds {
         StringBuilder text = new StringBuilder();
         boolean disc = folder.has("PS3_GAME");
         List<String> missing = new ArrayList<>();
-        for (String file : FILES) if ((disc || !file.startsWith("PS3_GAME/")) && !folder.has(file)) missing.add(file);
+        for (String file : FILES) if ((disc || !file.startsWith("PS3_GAME/")) && !folder.has(file)
+            && !(file.startsWith(DISC) && !file.endsWith(".elf") && folder.has(file + FIRST_PART))) missing.add(file);
         if (disc && missing.isEmpty()) return null;
         if (!disc) {
             text.append(image ? "A disc image (.iso) can't be used on this device as it is." : "This folder has no PS3_GAME folder in it.");

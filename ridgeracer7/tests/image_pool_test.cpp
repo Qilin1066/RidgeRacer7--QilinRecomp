@@ -77,8 +77,7 @@ int blits(const qilin::host::Gpu& gpu, VkCommandPool pool) {
     const VkClearColorValue grey{{0.2f, 0.2f, 0.2f, 1.0f}};
     const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &whole);
-    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    transition(cmd, large.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    transition(cmd, large.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     // (White by a copy: the left top quarter.)
     VkBufferImageCopy corner{};
     corner.imageSubresource = copy.imageSubresource, corner.bufferRowLength = 1, corner.imageExtent = {1, kLarge / 2, 1};

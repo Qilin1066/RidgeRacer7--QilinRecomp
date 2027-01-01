@@ -227,6 +227,8 @@ void renderer_try_scale_again();
 void renderer_expect_interpolation(double hz);
 // The render resolution the renderer went down to since this was last asked, as the graphics memory didn't hold more; else 0.
 uint32_t renderer_take_lowered_scale();
+// Whether the wide picture was given up for 16:9 since this was last asked, as the graphics memory didn't hold it at the game's own resolution.
+bool renderer_take_lowered_width();
 // The one drawn at where what was asked for wasn't begun with, as the graphics memory wouldn't hold it, since this was last asked; else 0.
 uint32_t renderer_take_refused_scale();
 // Whether the game's window is in front: behind another the system gives a program less graphics memory, for as long.

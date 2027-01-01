@@ -2107,7 +2107,19 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     flip();
     if (rr7::renderer_render_scale() != 2 || rr7::renderer_take_lowered_scale() != 2 || rr7::renderer_take_lowered_scale() != 0)
         return std::fprintf(stderr, "without the memory for 4x: drawn at %ux\n", rr7::renderer_render_scale()), false;
+    // Nor for a wide one at the game's own resolution: 16:9, told once, and not as a render resolution.
     vkAllocateMemory = allocate;
+    rr7::renderer_set_widescreen(1.0f);
+    if (!turn(1, 1)) return false;
+    static_cast<void>(rr7::renderer_take_lowered_scale()), static_cast<void>(rr7::renderer_take_lowered_width());
+    vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
+        return info->allocationSize <= g_image_bytes && rr7::renderer_widescreen() > 1.0f ? VK_ERROR_OUT_OF_DEVICE_MEMORY : allocate(device, info, with, out);
+    };
+    rr7::renderer_set_widescreen(4.0f / 3.0f);
+    for (int i = 0; i < 4; ++i) flip(), run_frame(s, acts, bytes);
+    vkAllocateMemory = allocate;
+    if (rr7::renderer_widescreen() != 1.0f || !rr7::renderer_take_lowered_width() || rr7::renderer_take_lowered_width() || rr7::renderer_take_lowered_scale())
+        return std::fprintf(stderr, "a wide picture there is no memory for isn't given up for 16:9, and told once\n"), false;
     rr7::renderer_flush("the end");
     rr7::renderer_guest_access(rr7::kRsxLocal + kDepth, uint64_t{kPitch} * kHeight);
     std::printf("the render resolution changed while playing, and lowered without the memory for it\n");
@@ -2403,7 +2415,62 @@ bool verify_cold(rr7::RsxState& s) {
 // little as the first (after four loadings nothing was watched any more, and every frame hashed all it drew).
 // The system out of memory (--low-memory, with --discrete): textures long unused are let go, and the blocks of memory they were in
 // go back to the system, which got none of it back while the pool kept them.
+// Allocations refused, as a full card's driver does: those g_refuse says.
+std::function<bool(const VkMemoryAllocateInfo&)> g_refuse;
+uint64_t g_refused = 0;
+void refuse_when_asked() {
+    static const auto allocate = vkAllocateMemory;
+    vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
+        if (g_refuse && g_refuse(*info)) return ++g_refused, VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return allocate(device, info, with, out);
+    };
+}
+// A card with little memory (--texture-bytes, with --discrete): textures long unused go by their bytes, long before there are too many of
+// them, and where too much is in use a few at a flip, never all at once.
+bool verify_texture_bytes(rr7::RsxState& s) {
+    g_image_bytes = 4 << 20;
+    Acts acts;
+    acts.s = &s;
+    rr7::set_present_sink([](const rr7::Frame&) {});
+    const auto evicted = [] { return rr7::renderer_times().evicted; };
+    const auto scenes = [&] {
+        for (uint32_t scene = 0; scene < kColdScenes; ++scene) {
+            const uint32_t bytes = cold_commands(scene, 500);
+            for (uint32_t frame = 0; frame < 2; ++frame) run_frame(s, acts, bytes);
+        }
+        return cold_commands(kColdScenes - 1, 1, kColdDraws - 1);
+    };
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene, scene);
+    uint32_t bytes = scenes();
+    for (uint32_t i = 0; i < 1500; ++i) run_frame(s, acts, bytes);
+    const uint64_t by_bytes = evicted();
+    std::printf("textures of 4 MB on a card with 400 MB: %llu of them let go\n", static_cast<unsigned long long>(by_bytes));
+    if (by_bytes < 200) return std::fprintf(stderr, "textures long unused aren't let go of by their bytes\n"), false;
+    // All of them again, with room, and then a card with less than is in use.
+    set_card(100000);
+    const auto flip = [&] {
+        run_frame(s, acts, bytes);
+        static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + cold_scene(kColdScenes - 1) + kColdSurfaceAt, 8192, 1920, 1080));
+    };
+    for (uint32_t i = 0; i < 130; ++i) flip();
+    bytes = scenes();
+    for (uint32_t i = 0; i < 130; ++i) flip();
+    for (uint32_t i = 0; i < 300; ++i) run_frame(s, acts, bytes);
+    set_card(50);
+    uint64_t most = 0;
+    const uint64_t before = evicted();
+    for (uint32_t i = 0; i < 400; ++i) {
+        const uint64_t had = evicted();
+        flip();
+        most = std::max(most, evicted() - had);
+    }
+    rr7::set_present_sink({});
+    std::printf("with 50 MB: %llu more, at most %llu at a flip\n", static_cast<unsigned long long>(evicted() - before), static_cast<unsigned long long>(most));
+    if (evicted() == before || most > 64) return std::fprintf(stderr, "with too much memory in use textures aren't let go of a few at a time\n"), false;
+    return true;
+}
 bool verify_low_memory(rr7::RsxState& s) {
+    refuse_when_asked();
     g_image_bytes = 1 << 20;  // (64 textures to a block)
     Acts acts;
     acts.s = &s;
@@ -2423,6 +2490,14 @@ bool verify_low_memory(rr7::RsxState& s) {
                 static_cast<unsigned long long>(rr7::renderer_times().evicted), g_image_blocks.size(), before);
     std::printf("and %zu blocks for kept vertices of %zu\n", g_kept_blocks.size(), kept_before);
     if (kept_before < 2 || g_kept_blocks.size() >= kept_before) return std::fprintf(stderr, "the memory of kept vertices no draw has had for long didn't go back\n"), false;
+    // No memory for the block that went: what is drawn anew is kept in the one there still is.
+    g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize == VkDeviceSize{32} << 20; };
+    const uint32_t few = cold_commands(0, 20);
+    for (uint32_t i = 0; i < 4; ++i) run_frame(s, acts, few);
+    const uint64_t kept = rr7::renderer_times().kept_vertex_bytes;
+    run_frame(s, acts, few);
+    if (rr7::renderer_times().kept_vertex_bytes == kept) return std::fprintf(stderr, "with a block for kept vertices let go and not to be had again, none are kept in the others\n"), false;
+    g_refuse = nullptr;
     if (before < 3 || g_image_blocks.size() + 1 >= before) return std::fprintf(stderr, "their memory didn't go back to the system\n"), false;
     return true;
 }
@@ -2681,6 +2756,75 @@ bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std:
         return std::fprintf(stderr, "disabling the pack did not restore the original texture bytes\n"), false;
     run_frame(state, drawing, bytes);
     return uploads.size() == replaced + 1;
+}
+
+// A texture pack whose pictures are all read at once (--pack-bytes): they go up a few a flip, each in the end.
+bool verify_pack_bytes(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    auto root = prefix;
+    root += "-" + std::to_string(Clock::now().time_since_epoch().count());
+    const auto dump = root / "dump", load = root / "load";
+    if (!fs::create_directories(load)) return false;
+    std::vector<fs::path> made;
+    std::vector<TextureUpload> uploads;
+    rr7::set_present_sink([](const rr7::Frame&) {});
+    Acts drawing;
+    drawing.s = &state;
+    const auto frame = [&] {
+        run_frame(state, drawing, bytes);
+        static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+    };
+    const auto check = [&]() -> const char* {
+        constexpr uint32_t kPictures = 16, kLarge = 1024;
+        g_texture_pack_uploads = &uploads;
+        rr7::renderer_set_texture_packs({}, dump);
+        std::vector<fs::path> names;
+        for (const auto until = Clock::now() + 10s; names.size() < kPictures && Clock::now() < until; std::this_thread::sleep_for(20ms)) {
+            frame(), names.clear();
+            std::error_code none;
+            for (const auto& entry : fs::directory_iterator(dump, none))
+                if (entry.path().extension() == ".png") names.push_back(entry.path().filename());
+        }
+        if (names.size() < kPictures) return "the textures aren't dumped";
+        rr7::renderer_set_texture_packs({}, {});
+        frame();
+        const std::vector<uint32_t> picture(size_t{kLarge} * kLarge, 0xff336699u);
+        std::string error;
+        for (uint32_t i = 0; i < kPictures; ++i) {
+            made.push_back(load / names[i]);
+            if (!qilin::host::save_png(made.back(), kLarge, kLarge, picture.data(), error)) return "a picture can't be written";
+        }
+        rr7::renderer_set_texture_packs(load, {});
+        // (Asked for by the first frames, and then all given the time to be read.)
+        for (int i = 0; i < 20; ++i) frame(), std::this_thread::sleep_for(5ms);
+        std::this_thread::sleep_for(3s);
+        uploads.clear();
+        uint64_t most = 0;
+        size_t up = 0;
+        for (const auto until = Clock::now() + 5s; up < kPictures && Clock::now() < until;) {
+            const size_t from = uploads.size();
+            frame();
+            uint64_t sent = 0;
+            for (size_t i = from; i < uploads.size(); ++i)
+                if (uploads[i].width == kLarge) sent += uint64_t{kLarge} * kLarge * 4, ++up;
+            most = std::max(most, sent);
+        }
+        std::printf("a texture pack's pictures ready at once: %zu gone up, at most %llu MB a flip\n", up, static_cast<unsigned long long>(most >> 20));
+        if (up < 8) return "the pictures ready at once aren't drawn";
+        return most > uint64_t{32} << 20 ? "a texture pack's pictures all go up in one frame" : nullptr;
+    };
+    const char* const wrong = check();
+    rr7::renderer_set_texture_packs({}, {});
+    frame();
+    rr7::set_present_sink({});
+    g_texture_pack_uploads = nullptr;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dump, ec))
+        if (entry.path().extension() == ".png") made.push_back(entry.path());
+    for (const fs::path& file : made) fs::remove(file, ec);
+    fs::remove(dump, ec), fs::remove(load, ec), fs::remove(root, ec);
+    return wrong ? std::fprintf(stderr, "%s\n", wrong), false : true;
 }
 
 constexpr uint32_t kSide = 64, kRow = kSide * 4, kBytes = kRow * kSide, kArea = 28u << 20;
@@ -3001,15 +3145,9 @@ uint64_t g_drawn;
 // Memory refused for what the game can go on without (--short-memory): the blocks kept vertices are in, and the pictures between the
 // game's. All of the game's own draws and flips are there, and the pictures between come back once there is memory and they are
 // turned on again. And after a driver has stopped twice (care 2) none are made, whatever the settings say.
-std::function<bool(const VkMemoryAllocateInfo&)> g_refuse;
-uint64_t g_refused = 0;
 constexpr uint32_t kFarVertices = 40u << 20, kShortMemoryBytes = 160u << 20;
 bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu, std::mutex& queue) {
-    static const auto allocate = vkAllocateMemory;
-    vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
-        if (g_refuse && g_refuse(*info)) return ++g_refused, VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        return allocate(device, info, with, out);
-    };
+    refuse_when_asked();
     static const auto draw_was = vkCmdDraw;
     static const auto indexed_was = vkCmdDrawIndexed;
     vkCmdDraw = [](VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { ++g_drawn, draw_was(c, a, b, d, e); };
@@ -3059,11 +3197,29 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
     g_refused = 0, g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize <= g_image_bytes || info.allocationSize == kImageBlock; };
     frames(12);
     if (!g_refused || shown != 12 || between) return std::fprintf(stderr, "without memory for pictures between: %llu of 12 shown, %llu between\n", static_cast<unsigned long long>(shown), static_cast<unsigned long long>(between)), false;
+    // The same with memory for some of it: what was had goes back at once, with the setting still on, and no draw is recorded any more.
+    const auto had = [] {
+        const std::lock_guard lock(g_memory_mutex);
+        return g_memories.size();
+    };
     g_refuse = nullptr;
     rr7::renderer_set_interpolation(false), frames(310);
+    const size_t without = had();
+    static int left;
+    left = 1, g_refused = 0;
+    g_refuse = [](const VkMemoryAllocateInfo& info) { return info.allocationSize <= g_image_bytes && left-- <= 0; };
+    rr7::renderer_set_interpolation(true), frames(12);
+    g_refuse = nullptr;
+    if (!g_refused || had() > without) return std::fprintf(stderr, "with no memory for all of the pictures between, what they have is kept: %zu pieces of memory, %zu without them\n", had(), without), false;
+    rr7::renderer_set_interpolation(false), frames(2);
     rr7::renderer_set_interpolation(true), frames(12);
     if (!between) return std::fprintf(stderr, "turned on again with memory there is no picture between\n"), false;
-    rr7::renderer_set_interpolation(false), frames(2);
+    // Off because this computer is late with them, not by the setting: they may be back in a moment, and keep their memory.
+    const size_t with = had();
+    rr7::renderer_expect_interpolation(120.0), rr7::renderer_set_interpolation(false), frames(400);
+    if (had() < with) return std::fprintf(stderr, "pictures between that are off for a moment give their memory back\n"), false;
+    rr7::renderer_expect_interpolation(0.0), frames(2);
+    if (had() >= with) return std::fprintf(stderr, "the setting turned off, the pictures between keep their memory\n"), false;
     // A graphics driver that stopped twice.
     rr7::set_present_sink({});
     rr7::renderer_let_go(), end_device();
@@ -3326,7 +3482,8 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false, left_out = false;
-    bool timing_only = false, session = false, low_memory = false, lost = false, short_memory = false, keys_kept = false;
+    bool timing_only = false, session = false, low_memory = false, lost = false, short_memory = false, keys_kept = false, texture_bytes = false;
+    std::filesystem::path pack_bytes;
     std::filesystem::path pack_folder;
     uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
@@ -3358,6 +3515,8 @@ int main(int argc, char** argv) {
         else if (a == "--low-memory") g_lazy = g_cold = low_memory = true;
         else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--short-memory") g_lazy = g_discrete = short_memory = true;
+        else if (a == "--texture-bytes") g_lazy = g_cold = texture_bytes = true;
+        else if (a == "--pack-bytes" && i + 1 < argc) pack_bytes = argv[++i];
         else if (a == "--keys-kept") g_lazy = keys_kept = true;
         else if (a == "--texture-pack" && i + 1 < argc) pack_folder = argv[++i];
         else if (a == "--surfaces") g_lazy = surfaces = true;
@@ -3369,7 +3528,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead|--no-memory-ahead|--keys-kept]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost [--left-out]]] [--cold|--cold-time|--session|--low-memory] [--short-memory] [--texture-pack FOLDER] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead|--no-memory-ahead|--keys-kept]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--scaled] [--race [--repeat N] [--lost [--left-out]]] [--cold|--cold-time|--session|--low-memory] [--short-memory] [--texture-bytes] [--pack-bytes FIXTURE_PREFIX] [--texture-pack FOLDER] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -3410,6 +3569,7 @@ int main(int argc, char** argv) {
         gpu.properties.limits.maxImageDimension2D = gpu.properties.limits.maxFramebufferWidth = 16384;
         rr7::renderer_set_render_scale(2), rr7::renderer_set_widescreen(4.0f / 3.0f);
     }
+    if (texture_bytes) set_card(400);
     static std::mutex queue;
     const std::filesystem::path keys = std::filesystem::path(pipelines) / "pipelines.keys";
     if (std::error_code none; keys_kept) std::filesystem::remove(keys, none);
@@ -3452,6 +3612,7 @@ int main(int argc, char** argv) {
     if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats, pipelines, left_out) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {
+        if (texture_bytes) return verify_texture_bytes(s) ? 0 : 1;
         if (low_memory) return verify_low_memory(s) ? 0 : 1;
         if (session) return verify_session(s) ? 0 : 1;
         if (!timing_only) return verify_cold(s) ? 0 : 1;
@@ -3459,6 +3620,7 @@ int main(int argc, char** argv) {
         cold_time(s);
         return 0;
     }
+    if (!pack_bytes.empty()) return verify_pack_bytes(s, bytes, pack_bytes) ? 0 : 1;
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
     if (g_verify_cube_shader) {
         Acts drawing;

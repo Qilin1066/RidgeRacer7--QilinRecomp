@@ -343,9 +343,10 @@ void short_memory() {
           "textures long unused, by their number and by their bytes");
     rr7::GraphicsMemory card{};
     card.may = uint64_t{8} << 30;
-    check(rr7::most_texture_bytes(card) == uint64_t{4} << 30, "half of a card's memory for textures");
+    check(rr7::most_texture_bytes(card, false) == uint64_t{4} << 30, "half of a card's memory for textures");
     card.may = uint64_t{100} << 20;
-    check(rr7::most_texture_bytes(card) == uint64_t{256} << 20, "and no less than 256 MB");
+    check(rr7::most_texture_bytes(card, false) == uint64_t{256} << 20, "and no less than 256 MB");
+    check(rr7::most_texture_bytes(card, true) == uint64_t{1} << 30, "decoded ones, up to eight times as large, have 1 GB");
     using enum rr7::MemoryStep;
     check(rr7::memory_step(0, true) == none && rr7::memory_step(1, true) == textures && rr7::memory_step(4, true) == textures && rr7::memory_step(5, true) == smaller &&
               rr7::memory_step(5, false) == say && rr7::memory_step(6, false) == none, "textures first, then the picture's size, or said once");
@@ -356,6 +357,9 @@ void short_memory() {
     off.turn(false);
     for (int i = 0; i < 299; ++i) turns += off.turn(true);
     check(turns == 0 && off.turn(true) && !off.turn(true), "what is off is given back once, after 300 flips");
+    off.turn(false);
+    for (uint32_t i = 0; i < 1000; ++i) turns += off.turn(true, rr7::OffFor::kFlipsEased);
+    check(turns == 0 && off.turn(true), "off by itself it is kept for minutes, and given back as the player turns it off");
     rr7::PackRoom room;
     uint32_t up = 0;
     for (int i = 0; i < 100; ++i)

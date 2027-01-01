@@ -115,6 +115,7 @@ public:
     size_t held_bytes() const { return held_bytes_; }
     // The system runs out of memory: half of those held let go of, and no more than that held from now on.
     void give_back();
+    static constexpr size_t kLeastHeld = size_t{32} << 20;  // the least that is held after it
     unsigned workers() const { return static_cast<unsigned>(threads_.size()); }
 
 private:

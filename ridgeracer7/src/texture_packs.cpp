@@ -420,9 +420,8 @@ void TexturePacks::keep_within_budget() {
 }
 
 void TexturePacks::give_back() {
-    constexpr size_t least = size_t{32} << 20;
-    budget_ = std::max(std::min(budget_, held_bytes_) / 2, std::min(budget_, least));
-    keep_within_budget();
+    // (Freed by the next update, as a batch begins: this comes at a flush, which may be in the middle of a draw that is to copy one.)
+    budget_ = std::max(std::min(budget_, held_bytes_) / 2, std::min(budget_, kLeastHeld));
 }
 
 void TexturePacks::free_later(std::vector<std::unique_ptr<PackImage>> images) {

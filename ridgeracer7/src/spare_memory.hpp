@@ -20,8 +20,19 @@ inline qilin::host::Buffer spare_buffer(const qilin::host::Gpu& gpu, VkDeviceSiz
     if (vkCreateBuffer(gpu.device, &info, nullptr, &b.buffer) != VK_SUCCESS) return {};
     VkMemoryRequirements need;
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &need);
+    constexpr VkMemoryPropertyFlags kNotOurs = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT;  // (host::image_memory)
+    VkDeviceSize largest = 0;
+    for (uint32_t i = 0; i < gpu.memory.memoryHeapCount; ++i) {
+        const VkMemoryHeap& heap = gpu.memory.memoryHeaps[i];
+        if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap.size > largest) largest = heap.size;
+    }
     for (uint32_t i = 0; i < gpu.memory.memoryTypeCount; ++i) {
-        if (!((need.memoryTypeBits >> i) & 1) || (gpu.memory.memoryTypes[i].propertyFlags & properties) != properties) continue;
+        const VkMemoryPropertyFlags has = gpu.memory.memoryTypes[i].propertyFlags;
+        if (!((need.memoryTypeBits >> i) & 1) || (has & properties) != properties || (has & kNotOurs)) continue;
+        // (Nor, for what only the GPU uses, the small window some cards give the CPU onto their memory: the driver and the arenas need it.)
+        if (!(properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (has & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            gpu.memory.memoryHeaps[gpu.memory.memoryTypes[i].heapIndex].size < largest / 2)
+            continue;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = need.size, mai.memoryTypeIndex = i;
         if (vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
@@ -50,9 +61,11 @@ constexpr size_t textures_to_let_go(std::span<const UnusedTexture> longest_first
 }
 // The textures' bytes past which those long unused are let go: half of what the program may have. (By their number alone, a texture
 // pack's large pictures filled any card's memory long before there were too many of them.)
-constexpr uint64_t most_texture_bytes(const GraphicsMemory& memory) {
-    constexpr uint64_t least = uint64_t{256} << 20;
-    return memory.may / 2 > least ? memory.may / 2 : least;
+// `decoded`: the GPU takes none of the game's compressed forms, and its textures are four to eight times as large there: the 37 MB a
+// race's frame has are up to 296. Three quarters then, and at least 1 GB, or a lap's were let go of and decoded again at the next.
+constexpr uint64_t most_texture_bytes(const GraphicsMemory& memory, bool decoded) {
+    const uint64_t least = uint64_t{decoded ? 1024u : 256u} << 20, part = decoded ? memory.may / 4 * 3 : memory.may / 2;
+    return part > least ? part : least;
 }
 
 // More graphics memory in use than this program may have, looked at every two seconds or so: what is done about it.
@@ -85,14 +98,16 @@ private:
 // Whether something that can be turned off has been off for so many flips: true once, at the flip its memory is given back.
 class OffFor {
 public:
-    static constexpr uint32_t kFlips = 300;
-    constexpr bool turn(bool off) {
-        flips_ = off ? flips_ < kFlips + 1 ? flips_ + 1 : flips_ : 0;
-        return flips_ == kFlips;
+    static constexpr uint32_t kFlips = 300, kFlipsEased = 5 * 60 * 60;  // (five seconds; five minutes, where it may come back by itself)
+    constexpr bool turn(bool off, uint32_t after = kFlips) {
+        if (!off) return flips_ = 0, given_ = false;
+        if (given_ || ++flips_ < after) return false;
+        return given_ = true;
     }
 
 private:
-    uint32_t flips_ = kFlips + 1;  // (never on yet: nothing to give back)
+    uint32_t flips_ = 0;
+    bool given_ = true;  // (never on yet: nothing to give back)
 };
 
 }  // namespace rr7

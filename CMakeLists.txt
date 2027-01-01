@@ -931,6 +931,10 @@ add_test(NAME ridgeracer7_rsx_cold_discrete_16k COMMAND ridgeracer7_rsx_bench --
 add_test(NAME ridgeracer7_rsx_low_memory COMMAND ridgeracer7_rsx_bench --low-memory --discrete)
 # Memory refused for what the game can go on without: kept vertices' blocks, the pictures between its own.
 add_test(NAME ridgeracer7_rsx_short_memory COMMAND ridgeracer7_rsx_bench --short-memory)
+# Textures let go of by their bytes, and where too much is in use a few at a time; a texture pack's pictures a few a flip.
+add_test(NAME ridgeracer7_rsx_texture_bytes COMMAND ridgeracer7_rsx_bench --texture-bytes --discrete)
+add_test(NAME ridgeracer7_rsx_pack_bytes COMMAND ridgeracer7_rsx_bench --pack-bytes "${CMAKE_CURRENT_BINARY_DIR}/packs-bytes-$<CONFIG>")
+set_tests_properties(ridgeracer7_rsx_texture_bytes ridgeracer7_rsx_pack_bytes PROPERTIES TIMEOUT 60)
 # The pipelines made are on the disk ten seconds later, with the game still running.
 add_test(NAME ridgeracer7_rsx_keys_kept COMMAND ridgeracer7_rsx_bench --pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_keys_kept" --keys-kept)
 set_tests_properties(ridgeracer7_rsx_keys_kept PROPERTIES TIMEOUT 60)

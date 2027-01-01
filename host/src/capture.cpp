@@ -1,12 +1,9 @@
 // PNG and tar, the little of each a capture needs (capture.hpp).
 #include "qilin/host/capture.hpp"
+#include "png_write.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <bit>
-#include <cerrno>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -16,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <initializer_list>
+#include <new>
 #include <string_view>
 
 #if defined(_WIN32)
@@ -50,45 +48,20 @@ bool capture_destination_vacant(const std::filesystem::path& path) {
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
-uint32_t crc32(const uint8_t* p, size_t n) {
-    static constexpr auto table = [] {
-        std::array<std::array<uint32_t, 256>, 4> t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[0][i] = c;
-        }
-        // Each next row advances the previous remainder by one zero byte.
-        for (size_t row = 1; row < t.size(); ++row)
-            for (size_t i = 0; i < t[row].size(); ++i) {
-                const uint32_t c = t[row - 1][i];
-                t[row][i] = t[0][c & 0xff] ^ (c >> 8);
-            }
-        return t;
-    }();
-    uint32_t crc = 0xffffffffu;
-    while (n >= 4) {
-        uint32_t word;
-        std::memcpy(&word, p, sizeof word);
-        if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
-        crc ^= word;
-        crc = table[3][crc & 0xff] ^ table[2][(crc >> 8) & 0xff] ^
-              table[1][(crc >> 16) & 0xff] ^ table[0][crc >> 24];
-        p += 4;
-        n -= 4;
+// What a run that ended while it wrote a capture left in its folder (hundreds of megabytes, hidden on most systems): gone
+// once it is an hour old, so that no other running game's is touched.
+void remove_old_stages(const std::filesystem::path& folder) {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().native();
+        const std::filesystem::path start(".qilin-capture-"), last(".part");
+        if (!name.starts_with(start.native()) || !name.ends_with(last.native())) continue;
+        std::error_code of_file;
+        if (!std::filesystem::is_regular_file(it->symlink_status(of_file)) || of_file) continue;
+        const auto written = std::filesystem::last_write_time(it->path(), of_file);
+        if (!of_file && now - written > std::chrono::hours(1)) std::filesystem::remove(it->path(), of_file);
     }
-    for (size_t i = 0; i < n; ++i) crc = table[0][(crc ^ p[i]) & 0xff] ^ (crc >> 8);
-    return ~crc;
-}
-void put32(std::vector<uint8_t>& v, uint32_t x) {
-    for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
-}
-void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
-    put32(png, uint32_t(data.size()));
-    const size_t from = png.size();
-    png.insert(png.end(), type, type + 4);
-    png.insert(png.end(), data.begin(), data.end());
-    put32(png, crc32(png.data() + from, png.size() - from));
 }
 std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::path& stage) {
     static std::atomic<uint64_t> next{0};
@@ -204,207 +177,13 @@ bool sync_capture(std::FILE* file) {
 }
 }  // namespace
 
-namespace {
-// Deflate (RFC 1951) with the fixed codes, in one block: bits go out least significant first, a code most significant first.
-class DeflateBits {
-public:
-    explicit DeflateBits(std::vector<uint8_t>& out) : out_(out) {}
-    void put(uint32_t value, unsigned count) {
-        bits_ |= uint64_t{value} << count_;
-        count_ += count;
-        if (count_ < 32) return;
-        const uint8_t four[4] = {static_cast<uint8_t>(bits_), static_cast<uint8_t>(bits_ >> 8), static_cast<uint8_t>(bits_ >> 16),
-                                 static_cast<uint8_t>(bits_ >> 24)};
-        out_.insert(out_.end(), four, four + 4);
-        count_ -= 32, bits_ >>= 32;
-    }
-    static constexpr uint32_t reversed(uint32_t value, unsigned count) {  // a Huffman code goes out its bits reversed
-        uint32_t r = 0;
-        for (unsigned i = 0; i < count; ++i) r |= ((value >> i) & 1u) << (count - 1 - i);
-        return r;
-    }
-    void flush() {
-        for (; count_ >= 8; count_ -= 8, bits_ >>= 8) out_.push_back(static_cast<uint8_t>(bits_));
-        if (count_) out_.push_back(static_cast<uint8_t>(bits_));
-        bits_ = 0, count_ = 0;
-    }
-
-private:
-    std::vector<uint8_t>& out_;
-    uint64_t bits_ = 0;
-    unsigned count_ = 0;
-};
-struct DeflateCode {
-    uint16_t bits;  // reversed, as they go out
-    uint8_t count;
-};
-constexpr auto kSymbols = [] {  // each literal's and length's fixed code
-    std::array<DeflateCode, 288> t{};
-    for (unsigned s = 0; s < t.size(); ++s) {
-        const unsigned count = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
-        const uint32_t code = s < 144 ? 0x30 + s : s < 256 ? 0x190 + (s - 144) : s < 280 ? s - 256 : 0xC0 + (s - 280);
-        t[s] = {static_cast<uint16_t>(DeflateBits::reversed(code, count)), static_cast<uint8_t>(count)};
-    }
-    return t;
-}();
-void deflate_symbol(DeflateBits& w, unsigned symbol) { w.put(kSymbols[symbol].bits, kSymbols[symbol].count); }
-constexpr std::array<uint16_t, 29> kLengthBase = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
-                                                  31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-constexpr std::array<uint8_t, 29> kLengthExtra = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-constexpr std::array<uint16_t, 30> kDistanceBase = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
-                                                    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-constexpr std::array<uint8_t, 30> kDistanceExtra = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-constexpr auto kLengthCode = [] {  // the code of each length
-    std::array<uint8_t, 259> t{};
-    for (unsigned length = 3, l = 0; length < t.size(); ++length) {
-        while (l + 1 < kLengthBase.size() && kLengthBase[l + 1] <= length) ++l;
-        t[length] = static_cast<uint8_t>(l);
-    }
-    return t;
-}();
-// How many bytes from `a` and from `b` are alike, `limit` at the most.
-size_t alike(const uint8_t* a, const uint8_t* b, size_t limit) {
-    size_t n = 0;
-    if constexpr (std::endian::native == std::endian::little)
-        for (; limit - n >= 8; n += 8) {
-            uint64_t x, y;
-            std::memcpy(&x, a + n, 8), std::memcpy(&y, b + n, 8);
-            if (x != y) return n + static_cast<size_t>(std::countr_zero(x ^ y)) / 8;
-        }
-    while (n < limit && a[n] == b[n]) ++n;
-    return n;
-}
-void deflate_match(DeflateBits& w, unsigned length, unsigned distance) {
-    const size_t l = kLengthCode[length];
-    deflate_symbol(w, 257 + static_cast<unsigned>(l));
-    if (kLengthExtra[l]) w.put(length - kLengthBase[l], kLengthExtra[l]);
-    // (Two codes for each power of two from 4 on, told apart by the bit below the highest.)
-    const unsigned from_zero = distance - 1, high = from_zero < 4 ? 0 : static_cast<unsigned>(std::bit_width(from_zero)) - 1;
-    const size_t d = from_zero < 4 ? from_zero : 2 * high + ((from_zero >> (high - 1)) & 1);
-    w.put(DeflateBits::reversed(static_cast<uint32_t>(d), 5), 5);
-    if (kDistanceExtra[d]) w.put(distance - kDistanceBase[d], kDistanceExtra[d]);
-}
-// A zlib stream of `data`: matches found through a hash of three bytes and a short chain (a screenshot's long runs of
-// the same colour and repeated rows shrink to a fraction; stored blocks kept every byte, 6 MB a 1080p picture).
-std::vector<uint8_t> zlib_compress(const std::vector<uint8_t>& data) {
-    constexpr size_t kWindow = 32768, kHashes = size_t{1} << 15, kChain = 24, kLongest = 258;
-    std::vector<uint8_t> out = {0x78, 0x01};
-    out.reserve(data.size() / 3 + 64);
-    DeflateBits w(out);
-    w.put(1, 1), w.put(1, 2);  // the last block, fixed codes
-    std::vector<int32_t> head(kHashes, -1), previous(kWindow, -1);
-    const size_t n = data.size();
-    const auto hash = [&](size_t i) { return ((size_t{data[i]} << 10) ^ (size_t{data[i + 1]} << 5) ^ data[i + 2]) & (kHashes - 1); };
-    const auto insert = [&](size_t i) {
-        const size_t h = hash(i);
-        previous[i & (kWindow - 1)] = head[h];
-        head[h] = static_cast<int32_t>(i);
-    };
-    for (size_t i = 0; i < n;) {
-        size_t best = 0, best_distance = 0;
-        if (n - i >= 3) {
-            const size_t limit = std::min(kLongest, n - i);
-            int32_t candidate = head[hash(i)];
-            for (size_t chain = kChain; candidate >= 0 && i - static_cast<size_t>(candidate) < kWindow && chain; --chain) {
-                const size_t from = static_cast<size_t>(candidate);
-                if (data[from + best] == data[i + best]) {
-                    const size_t length = alike(&data[from], &data[i], limit);
-                    if (length > best) {
-                        best = length, best_distance = i - from;
-                        if (length == limit) break;
-                    }
-                }
-                const int32_t next = previous[from & (kWindow - 1)];
-                if (next >= candidate) break;
-                candidate = next;
-            }
-            insert(i);
-        }
-        if (best >= 3) {
-            deflate_match(w, static_cast<unsigned>(best), static_cast<unsigned>(best_distance));
-            for (size_t k = 1; k < best; ++k)
-                if (n - (i + k) >= 3) insert(i + k);
-            i += best;
-        } else {
-            deflate_symbol(w, data[i]);
-            ++i;
-        }
-    }
-    deflate_symbol(w, 256);
-    w.flush();
-    uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < n;) {
-        const size_t end = std::min(n, i + 5552);
-        for (; i < end; ++i) a += data[i], b += a;
-        a %= 65521, b %= 65521;
-    }
-    put32(out, b << 16 | a);
-    return out;
-}
-// One row through each of PNG's five filters, into `out`, and each result's cost: the sum of its bytes taken as signed. The
-// three bytes before `now` and `up` are zeros. (A loop for each filter, with nothing to decide inside it, which compilers
-// turn into vector code; one loop asked for each byte which filter it was and whether it was the row's first pixel.)
-template <typename Predict>
-uint64_t filter_row(const uint8_t* now, size_t n, uint8_t* out, Predict predict) {
-    uint64_t cost = 0;
-    for (size_t from = 0; from < n;) {
-        const size_t end = std::min(n, from + 4096);
-        uint32_t part = 0;
-        for (size_t i = from; i < end; ++i) {
-            const auto v = static_cast<uint8_t>(now[i] - predict(i));
-            out[i] = v;
-            part += v < 128 ? uint32_t{v} : 256u - v;
-        }
-        cost += part, from = end;
-    }
-    return cost;
-}
-std::array<uint64_t, 5> filter_rows(const uint8_t* now, const uint8_t* up, size_t n, std::array<std::vector<uint8_t>, 5>& out) {
-    const uint8_t* const left = now - 3;
-    const uint8_t* const corner = up - 3;
-    return {filter_row(now, n, out[0].data(), [](size_t) { return uint8_t{0}; }),
-            filter_row(now, n, out[1].data(), [=](size_t i) { return left[i]; }),
-            filter_row(now, n, out[2].data(), [=](size_t i) { return up[i]; }),
-            filter_row(now, n, out[3].data(), [=](size_t i) { return static_cast<uint8_t>((left[i] + up[i]) / 2); }),
-            filter_row(now, n, out[4].data(), [=](size_t i) {  // Paeth's
-                const auto a = static_cast<int16_t>(left[i]), b = static_cast<int16_t>(up[i]), c = static_cast<int16_t>(corner[i]);
-                const auto pa = static_cast<int16_t>(b > c ? b - c : c - b), pb = static_cast<int16_t>(a > c ? a - c : c - a);
-                const auto both = static_cast<int16_t>(a + b - 2 * c);
-                const auto pc = static_cast<int16_t>(both < 0 ? -both : both);
-                const auto other = static_cast<int16_t>(pb <= pc ? b : c);
-                return static_cast<uint8_t>(((pa <= pb) & (pa <= pc)) ? a : other);
-            })};
-}
-}  // namespace
-
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
-    std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
-    std::vector<uint8_t> header;
-    put32(header, width), put32(header, height);
-    header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
-    chunk(png, "IHDR", header);
-    // The colours are sRGB's (the swapchain's): said, where viewers and bug trackers had to guess and some shifted them.
-    chunk(png, "sRGB", {0});
-    // Each row filtered by whichever of PNG's five filters gives the smallest sum of its bytes taken as signed (the
-    // usual choice), then compressed: a capture was stored uncompressed, 6 MB for a 1080p picture.
-    const size_t row_bytes = size_t{width} * 3, stride = row_bytes + 1;
-    std::vector<uint8_t> lines(stride * height), current(row_bytes + 3, 0), above(row_bytes + 3, 0);  // (after three zeros)
-    std::array<std::vector<uint8_t>, 5> tried;
-    for (auto& t : tried) t.resize(row_bytes);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* line = rgba.data() + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) std::memcpy(&current[3 + size_t{x} * 3], line + size_t{x} * 4, 3);
-        const std::array<uint64_t, 5> cost = filter_rows(&current[3], &above[3], row_bytes, tried);
-        const auto best = static_cast<size_t>(std::min_element(cost.begin(), cost.end()) - cost.begin());  // (the first of equals)
-        uint8_t* out = lines.data() + size_t{y} * stride;
-        out[0] = static_cast<uint8_t>(best);
-        std::memcpy(out + 1, tried[best].data(), row_bytes);
-        above.swap(current);
+    try {
+        return png_file(rgba.data(), width, height, false, true);  // (the colours are sRGB's, the swapchain's: said)
+    } catch (const std::bad_alloc&) {
+        return {};  // (the screenshot's job ended there without a word: now the caller says that it couldn't be written)
     }
-    chunk(png, "IDAT", zlib_compress(lines));
-    chunk(png, "IEND", {});
-    return png;
 }
 
 static bool write_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit, bool replace) {
@@ -465,6 +244,7 @@ TarWriter::TarWriter(const std::filesystem::path& file) {
     std::error_code ec;
     file_ = std::filesystem::absolute(file, ec);
     if (ec || !capture_destination_vacant(file_)) return;
+    remove_old_stages(file_.parent_path());
     out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
@@ -607,12 +387,23 @@ bool TarWriter::close() {
 }
 
 namespace {
-std::vector<uint8_t> png_or_empty(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
-    try {
-        return png_rgb(rgba, width, height);
-    } catch (const std::bad_alloc&) {
-        return {};
+// Each pixel the mean of `by` x `by`; the edges that don't fill one left out.
+std::vector<uint8_t> shrunk_by(std::span<const uint8_t> rgba, uint32_t width, uint32_t height, uint32_t by) {
+    const uint32_t w = width / by, h = height / by, parts = by * by;
+    std::vector<uint8_t> out(size_t{w} * h * 4);
+    std::vector<uint32_t> sums(size_t{w} * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        std::fill(sums.begin(), sums.end(), parts / 2);
+        for (uint32_t k = 0; k < by; ++k) {
+            const uint8_t* from = rgba.data() + (size_t{y} * by + k) * width * 4;
+            for (size_t x = 0; x < w; ++x)
+                for (uint32_t i = 0; i < by; ++i, from += 4)
+                    for (size_t c = 0; c < 4; ++c) sums[4 * x + c] += from[c];
+        }
+        uint8_t* const to = out.data() + size_t{y} * w * 4;
+        for (size_t i = 0; i < sums.size(); ++i) to[i] = static_cast<uint8_t>(sums[i] / parts);
     }
+    return out;
 }
 }  // namespace
 
@@ -623,10 +414,12 @@ CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t wid
         Frame frame;
         frame.width = width, frame.height = height;
         Kept kept = Kept::raw;
-        if (raw_bytes_ + rgba.size() > raw_limit_) {
-            frame.png = png_or_empty(rgba, width, height);
-            if (frame.png.empty()) return Kept::none;
-            kept = over_limit_ ? Kept::encoded : Kept::first_encoded;
+        // (The first is kept whole, however large.)
+        if (const uint32_t by = frames_.empty() || raw_bytes_ + rgba.size() <= raw_limit_ ? 1 : std::max({2u, (width + 1919) / 1920, (height + 1079) / 1080});
+            by > 1 && width >= by && height >= by) {
+            frame.rgba = shrunk_by(rgba, width, height, by);
+            frame.width = width / by, frame.height = height / by;
+            kept = over_limit_ ? Kept::shrunk : Kept::first_shrunk;
             over_limit_ = true;
         } else {
             frame.rgba = std::move(rgba);
@@ -643,13 +436,11 @@ CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t wid
 std::vector<std::vector<uint8_t>> CaptureFrames::take_pngs() {
     std::vector<std::vector<uint8_t>> pngs;
     for (Frame& frame : frames_) {
-        if (!frame.rgba.empty()) {
-            frame.png = png_or_empty(frame.rgba, frame.width, frame.height);
-            std::vector<uint8_t>().swap(frame.rgba);
-        }
-        if (frame.png.empty()) continue;
+        std::vector<uint8_t> png = png_rgb(frame.rgba, frame.width, frame.height);
+        std::vector<uint8_t>().swap(frame.rgba);
+        if (png.empty()) continue;
         try {
-            pngs.push_back(std::move(frame.png));
+            pngs.push_back(std::move(png));
         } catch (const std::bad_alloc&) {
         }
     }

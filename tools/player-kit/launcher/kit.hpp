@@ -134,6 +134,9 @@ struct Kit {
     std::string run_options;       // run_options: the More page's switches for the game's options (parse_run_options)
     std::string run_once;          // run_once: the same, each a button that starts the game with it once
     bool ios = true;               // ios = 0: no "Play on iPad" for this game
+    // ios_extra and ios_extra_folder (both or neither): a command that prints a folder of files the game needs and finds
+    // outside the player's folder on a Mac, and where "Play on iPad" copies them in it (a PS3's fonts: dev_flash/data/font).
+    std::string ios_extra, ios_extra_folder;
     bool data_beside = false;      // data_folder = beside: Windows keeps data/<game> beside the launcher
     // Commands, as game.txt has them (placeholders and all; build.hpp runs them).
     std::string identify;            // prints the identify contract's JSON (ADOPTING.md)

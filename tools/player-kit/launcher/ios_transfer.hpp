@@ -31,7 +31,10 @@ struct TransferPlan {
     std::string fingerprint;
 };
 
-inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesystem::path& selected) {
+// `extra`: a folder of files the game reads too that isn't in `selected` (game.txt's ios_extra), copied as `extra_as` in it.
+// A file the selected folder has there itself is the one copied.
+inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesystem::path& selected, const std::filesystem::path& extra = {},
+                                                              std::string_view extra_as = {}) {
     namespace fs = std::filesystem;
     if (selected.empty()) return std::unexpected("Choose the game files before installing.");
     std::error_code ec;
@@ -47,13 +50,13 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
     const auto top = show(source.filename());
     TransferPlan plan;
     Sha256 fingerprint;
-    const auto add = [&](const fs::path& full, std::string name) -> std::expected<void, std::string> {
+    const auto add = [&](const fs::path& full, std::string name, const fs::path& root) -> std::expected<void, std::string> {
         if (name.empty() || name.starts_with('/') || name.find('\\') != std::string::npos ||
             name.find(':') != std::string::npos || std::ranges::any_of(name, [](unsigned char c) { return c < 32; }))
             return std::unexpected("Can't copy " + show(full) + ": invalid Documents path.");
         const auto real = fs::canonical(long_path(full), ec);
         if (ec) return std::unexpected("Can't open " + show(full) + ": " + ec.message() + ".");
-        const auto relative = real.lexically_relative(local_root);
+        const auto relative = real.lexically_relative(root);
         if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
             return std::unexpected("Can't copy " + show(full) + ": it points outside the game folder.");
         if (!fs::is_regular_file(real, ec))
@@ -78,11 +81,25 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
             if (ec) break;
             if (!fs::is_regular_file(entry)) continue;
             const auto relative = it->path().lexically_relative(native_source).generic_u8string();
-            if (auto saved = add(it->path(), top + "/" + std::string(relative.begin(), relative.end())); !saved)
+            if (auto saved = add(it->path(), top + "/" + std::string(relative.begin(), relative.end()), local_root); !saved)
                 return std::unexpected(saved.error());
         }
         if (ec) return std::unexpected("Can't read " + show(source) + ": " + ec.message() + ".");
         if (plan.files.empty()) return std::unexpected("The game folder has no files to copy.");
+        if (!extra.empty()) {
+            const auto extra_root = fs::canonical(long_path(extra), ec);
+            if (ec) return std::unexpected("Can't read " + show(extra) + ": " + ec.message() + ".");
+            const std::size_t own = plan.files.size();
+            for (fs::directory_iterator it(extra_root, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto entry = it->status(ec);
+                if (ec) break;
+                if (!fs::is_regular_file(entry)) continue;
+                const std::string name = top + "/" + std::string(extra_as) + "/" + show(it->path().filename());
+                if (std::any_of(plan.files.begin(), plan.files.begin() + static_cast<std::ptrdiff_t>(own), [&](const TransferFile& f) { return f.destination == name; })) continue;
+                if (auto saved = add(it->path(), name, extra_root); !saved) return std::unexpected(saved.error());
+            }
+            if (ec) return std::unexpected("Can't read " + show(extra) + ": " + ec.message() + ".");
+        }
         std::ranges::sort(plan.files, {}, &TransferFile::destination);
     } else {
         std::string extension = show(source.extension());
@@ -100,7 +117,7 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
         for (const auto& name : *names) {
             const auto file = resolve_disc_track(long_path(source.parent_path() / from_utf8(name)));
             if (!file) return std::unexpected(file.error());
-            if (auto saved = add(*file, name); !saved) return std::unexpected(saved.error());
+            if (auto saved = add(*file, name, local_root); !saved) return std::unexpected(saved.error());
         }
     }
     for (const auto& file : plan.files) {

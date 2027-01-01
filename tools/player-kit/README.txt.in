@@ -69,8 +69,8 @@ Playing
 1. Unzip the download anywhere. Building the game needs about 2 GB free on
    that drive, and a few minutes the first time.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your game folder" and pick the folder above, or drag it
-   onto the window.
+3. Click "Choose your game folder" and pick the folder above ("Choose your
+   disc image" for an image), or drag it onto the window.
 4. Wait for the first build. The game's code is recompiled from your
    EBOOT.elf and compiled with the compiler in this download, as many files
    at once as your PC's memory allows (each takes up to about

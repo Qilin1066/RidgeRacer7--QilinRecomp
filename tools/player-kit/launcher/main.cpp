@@ -63,6 +63,7 @@
 #endif
 #include "crash_report.hpp"
 #include "desktop_text.hpp"
+#include "disc_choice.hpp"
 #include "disc_image.hpp"
 #include "extras.hpp"
 #include "files_folder.hpp"
@@ -828,6 +829,7 @@ struct Game {
     std::string disc_warning;         // the unpacked disc isn't whole any more
     bool paused = false;              // BuildFailed: the player stopped the build, which goes on from there
     std::optional<fs::path> lost;     // NeedDisc: the remembered disc, which isn't there (its drive is unplugged)
+    RefusedDisc refused;              // the one chosen in this run that wasn't taken
     bool shortcut = false;            // a shortcut (or menu entry) to it exists
     std::string shortcut_error;
     bool with_options = false;               // it was started with options of the player's (run_options)
@@ -1739,7 +1741,7 @@ private:
             if (routed.game >= 0 && prepared.unpacked && kits.front().extract_disc_images)
                 routed.check.message += " It is unpacked on this computer: the image itself isn't needed any more.";
             routed.check.message += start_advice(routed.check.message);
-            post([this, input, preferred, routed, identity, before, ready] {
+            post([this, disc, input, preferred, routed, identity, before, ready, stopped = cancel_.load()] {
                 if (!identity) {
                     fail_start(identity.error() + missing_files_note(games_.front().kit));
                     repairable_ = true;
@@ -1751,6 +1753,7 @@ private:
                         Game& g = games_.front();
                         g.notice = check.message;
                         g.notice_good = check.ok;
+                        g.refused.answered(disc, check.ok, stopped);
                         // The game already built (or failed to build or run) from its own disc keeps
                         // its screen and buttons: the refused disc changes nothing there.
                         if (before.front() != Screen::Ready && before.front() != Screen::BuildFailed && before.front() != Screen::GameFailed)
@@ -1759,6 +1762,7 @@ private:
                         Game& g = games_[static_cast<std::size_t>(preferred)];
                         g.notice = check.message;
                         g.notice_good = check.ok;
+                        g.refused.answered(disc, check.ok, stopped);
                     } else {
                         list_notice_ = check.message;
                         list_notice_good_ = check.ok;
@@ -1782,6 +1786,7 @@ private:
                 }
                 g.disc = input;
                 g.lost.reset();
+                g.refused.answered(disc, true);
                 g.disc_warning = damage_note(input);
                 if (ready) {
                     // (Waiting in turn for a build it no longer needs: it would be built again.)
@@ -2277,9 +2282,7 @@ private:
     void choose_disc(std::size_t index, bool folder = false) {
         const Game& g = games_[index];
         dialog_game_ = several() ? static_cast<int>(index) : -1;
-        std::string start_folder;
-        // Not the data folder's unpacked discs: the player never chose that.
-        if (g.disc && g.disc->parent_path() != g.kit.discs()) start_folder = show(g.disc->parent_path());
+        const std::string start_folder = show(g.refused.start(g.kit, g.disc));
         const char* start = start_folder.empty() ? nullptr : start_folder.c_str();
         dialog_start_ = from_utf8(start_folder);
         dialog_folder_ = false;
@@ -2292,7 +2295,7 @@ private:
         }
         // The chooser's filters: game.txt's extensions (kept for the dialog's life).
         auto extensions = images ? g.kit.disc_images : g.kit.input_extensions;
-        std::string label = images ? std::string("Disc image") : capitalised(g.kit.input_noun);
+        std::string label = images || (folder_first(g.kit) && g.kit.extract_disc_images) ? std::string("Disc image") : capitalised(g.kit.input_noun);
         if (!extensions.empty()) {
             for (const auto& inside : g.kit.input_inside) {
                 auto ext = show(fs::path(inside).extension());
@@ -2326,7 +2329,11 @@ private:
             case Browse::Disc:
             case Browse::DiscFolder: {
                 const Kit& kit = games_[static_cast<std::size_t>(std::max(0, dialog_game_.load()))].kit;
-                browser_.open(choose_label(kit), dialog_start_, home, dialog_extensions_, wanted == Browse::DiscFolder,
+                // (Titled as the button that opened it.)
+                std::string title = choose_label(kit);
+                for (const DiscButton& button : disc_buttons(kit))
+                    if (button.folder == (wanted == Browse::DiscFolder)) title = button.label;
+                browser_.open(title, dialog_start_, home, dialog_extensions_, wanted == Browse::DiscFolder,
                               [this](const fs::path& path) { offer_disc(path, dialog_game_); });
                 break;
             }
@@ -2353,17 +2360,18 @@ private:
     // How long a build takes: as long as the last one did here, else game.txt's words.
     static std::string time_words(const Game& g) { return g.build_took ? "the last time it took " + duration_text(*g.build_took) + " here" : g.kit.build_time; }
     // "Choose your disc", "Choose your game folder"
-    static std::string choose_label(const Kit& kit) { return "Choose your " + kit.input_noun; }
-    static std::string another_label(const Kit& kit) { return "Choose another " + kit.input_noun; }
+    static std::string choose_label(const Kit& kit) { return disc_buttons(kit).front().label; }
+    // "Choose another game folder", "Choose your disc image": the first beside the button before it, if there is one.
+    void draw_another(std::size_t index, bool beside, bool big = false) {
+        for (const DiscButton& button : disc_buttons(games_[index].kit, true)) {
+            if (std::exchange(beside, true)) same_line_if_fits(button.label.c_str(), big);
+            if (big ? big_button(button.label.c_str()) : ImGui::Button(button.label.c_str())) choose_disc(index, button.folder);
+        }
+    }
     static const char* thing(const Kit& kit) {
         if (kit.input == InputKind::Either) return kit.extract_disc_images ? "disc image or folder" : "file or folder";
         if (kit.input != InputKind::Folder) return "file";
         return kit.disc_images.empty() ? "folder" : "disc image or folder";
-    }
-    // A second button for a folder, where the first chooses a file (an image).
-    static const char* folder_label(const Kit& kit) {
-        if (!kit.disc_images.empty() || kit.extract_disc_images) return "Choose an extracted disc's folder";
-        return kit.input == InputKind::Either ? "Choose a folder" : nullptr;
     }
 
     // Escape, or a controller's B: out of a page. (Not the press that closed an open list or left a text box.)
@@ -2830,12 +2838,19 @@ void App::draw_disc_prompt(bool focus) {
     ImGui::Spacing();
     if (games_.front().lost && big_button("Look again")) offer_disc(*games_.front().lost);
     if (focus) ImGui::SetKeyboardFocusHere();
-    if (big_button(choose_label(kit).c_str())) choose_disc(0);
+    const std::vector<DiscButton> buttons = disc_buttons(kit);
+    // (First, and with the keyboard's focus: what was missing may have been added.)
+    if (const auto again = games_.front().refused.again(games_.front().lost); again) {
+        if (big_button("Check again")) offer_disc(*again);
+        same_line_if_fits(buttons.front().label.c_str(), true);
+    }
+    if (big_button(buttons.front().label.c_str())) choose_disc(0, buttons.front().folder);
     const std::string drag = std::string("or drag the ") + thing(kit) + " onto this window.";
     same_line_if_fits(drag.c_str());
     ImGui::AlignTextToFramePadding();
     quiet(drag);
-    if (const char* folder = folder_label(kit); folder && ImGui::Button(folder)) choose_disc(0, true);
+    for (std::size_t i = 1; i < buttons.size(); ++i)
+        if (ImGui::Button(buttons[i].label.c_str())) choose_disc(0, buttons[i].folder);
     if (no_dialog_) draw_path_box(kit);
 }
 
@@ -3147,7 +3162,7 @@ void App::draw_one(bool focus_primary) {
             if (big_button("  Play  ")) play(0);
             ImGui::PopFont();
             ImGui::Spacing();
-            if (ImGui::Button(another_label(kit).c_str())) choose_disc(0);
+            draw_another(0, false);
             same_line_if_fits("Build again from scratch");
             if (ImGui::Button("Build again from scratch")) {
                 g.notice.clear();
@@ -3192,8 +3207,7 @@ void App::draw_one(bool focus_primary) {
                 g.notice.clear();
                 request_build(0, false);
             }
-            same_line_if_fits(another_label(kit).c_str(), true);
-            if (big_button(another_label(kit).c_str())) choose_disc(0);
+            draw_another(0, true, true);
             same_line_if_fits("Quit", true);
             if (big_button("Quit")) quit_ = true;
             copy_button(g);
@@ -3306,10 +3320,15 @@ void App::draw_row(std::size_t index) {
                 same_line_if_fits(choose_label(kit).c_str());
             }
             if (focus) ImGui::SetKeyboardFocusHere();
-            if (ImGui::Button(choose_label(kit).c_str())) choose_disc(index);
-            if (const char* folder = folder_label(kit)) {
-                same_line_if_fits(folder);
-                if (ImGui::Button(folder)) choose_disc(index, true);
+            if (const auto again = g.refused.again(g.lost); again) {
+                ImGui::BeginDisabled(!idle);
+                if (ImGui::Button("Check again")) offer_disc(*again, static_cast<int>(index));
+                ImGui::EndDisabled();
+                same_line_if_fits(choose_label(kit).c_str());
+            }
+            for (bool beside = false; const DiscButton& button : disc_buttons(kit)) {
+                if (std::exchange(beside, true)) same_line_if_fits(button.label.c_str());
+                if (ImGui::Button(button.label.c_str())) choose_disc(index, button.folder);
             }
             // library_scan: what the scan found for it.
             if (!g.found.empty()) {
@@ -3354,8 +3373,7 @@ void App::draw_row(std::size_t index) {
                 draw_crash_report(g, index);
                 ImGui::EndDisabled();
             }
-            same_line_if_fits(another_label(kit).c_str());
-            if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
+            draw_another(index, true);
             remove_button();
             break;
         case Screen::Ready: {
@@ -3364,8 +3382,7 @@ void App::draw_row(std::size_t index) {
             if (focus) ImGui::SetKeyboardFocusHere();
             if (big_button("  Play  ")) play(index);
             ImGui::EndDisabled();
-            same_line_if_fits(another_label(kit).c_str());
-            if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
+            draw_another(index, true);
             same_line_if_fits("Build again from scratch");
             if (ImGui::Button("Build again from scratch")) {
                 g.notice.clear();
@@ -3413,8 +3430,7 @@ void App::draw_row(std::size_t index) {
                 request_build(index, false);
             }
             copy_button(g);
-            same_line_if_fits(another_label(kit).c_str());
-            if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
+            draw_another(index, true);
             remove_button();
             ImGui::BeginDisabled(!idle);
             draw_crash_report(g, index);

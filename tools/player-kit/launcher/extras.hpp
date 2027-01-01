@@ -109,6 +109,9 @@ std::filesystem::path saves_copy_path(const Kit& kit, const std::filesystem::pat
 // run without its window: its words, or why not.
 std::expected<std::string, std::string> run_saves_command(const Kit& kit, std::vector<std::string> args);
 
+// ios_extra on the game's `input`: the folder it names, or "" (no ios_extra, it found none, or it failed).
+std::filesystem::path ios_extra(const Kit& kit, const std::filesystem::path& input);
+
 // content_check on the game's `input`: its sentence, or "" (nothing to unlock, no content_check, or it failed).
 std::string content_note(const Kit& kit, const std::filesystem::path& input);
 // content_unlock on it, to its end (closing the window ends it too): `progress` is given its newest line as it works

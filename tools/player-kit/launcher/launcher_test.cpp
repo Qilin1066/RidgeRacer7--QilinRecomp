@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "desktop_text.hpp"
+#include "disc_choice.hpp"
 #include "download_tries.hpp"
 #include "disc_sheet.hpp"
 #include "hash.hpp"
@@ -1047,7 +1048,8 @@ void test_words() {
     // A PS3 game's downloadable content (content_check and content_unlock: Ridge Racer 7's recompiler), its words too.
     const std::string content = source(recompiler / "content.cpp") + source(recompiler / "title.cpp");
     const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
-    code += content;
+    code += content + source(recompiler / "disc_image.cpp");
+    const bool ps3_folder = identify.find("The PS3's fonts weren't found either.") != std::string::npos;
 
     // A drive named in a message about room is in the message's language, and fits into it.
     CHECK(translate(Language::German, "Building the game needs about 2 GB free on drive C:, and it has 1 GB free.").find("drive") == std::string::npos);
@@ -1076,8 +1078,40 @@ void test_words() {
         }
     }
 
+    // Each button opens the chooser that can choose what it names, and only kits that name a folder are turned round.
+    {
+        const auto buttons = [](const Kit& kit, bool another = false) {
+            std::string out;
+            for (const DiscButton& b : disc_buttons(kit, another)) out += b.label + (b.folder ? " [folder]\n" : " [file]\n");
+            return out;
+        };
+        Kit kit;
+        kit.input = InputKind::Either;
+        kit.extract_disc_images = true;
+        kit.input_noun = "game folder";
+        CHECK(buttons(kit) == "Choose your game folder [folder]\nChoose your disc image [file]\n");
+        CHECK(buttons(kit, true) == "Choose another game folder [folder]\nChoose your disc image [file]\n");
+        kit.input_noun = "disc";
+        CHECK(buttons(kit) == "Choose your disc [file]\nChoose an extracted disc's folder [folder]\n" && buttons(kit, true) == "Choose another disc [file]\n");
+        kit.extract_disc_images = false;
+        CHECK(buttons(kit) == "Choose your disc [file]\nChoose a folder [folder]\n");
+        kit.input = InputKind::File;
+        CHECK(buttons(kit) == "Choose your disc [file]\n");
+        // A refused folder: looked at again, the chooser beside it; taken, it is forgotten.
+        kit.user = "data";
+        RefusedDisc refused;
+        const std::filesystem::path game = "games/RR7", used = "old/RR7";
+        CHECK(!refused.again({}) && refused.start(kit, used) == "old" && refused.start(kit, {}).empty() && refused.start(kit, kit.discs() / "x").empty());
+        refused.answered(game, false);
+        CHECK(refused.again({}) == game && refused.again(used) == game && !refused.again(game) && refused.start(kit, used) == "games");
+        refused.answered("else/where", false, true);  // (stopped: no answer)
+        CHECK(refused.again({}) == game);
+        refused.answered(game, true);
+        CHECK(!refused.again({}) && refused.start(kit, used) == "old");
+    }
+
     std::set<std::string> seen;
-    bool from_recompiler = false, from_content = false;
+    bool from_recompiler = false, from_content = false, from_folder = false;
     // From the recompiler (identify) and game.txt, or with a number inside.
     const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
                                                   "seconds", "1 second", "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
@@ -1088,7 +1122,13 @@ void test_words() {
                                                   "This is a 7z archive, not a disc image: unpack it, and choose what was in it",
                                                   "This is a rar archive, not a disc image: unpack it, and choose what was in it", "This is a compressed disc image",
                                                   "This is an empty file: the copy or download that made it failed",
-                                                  "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the"};
+                                                  "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the",
+                                                  // Put together from pieces by qilin identify, whose own tests see that no English is left of them.
+                                                  "or another release of", "That folder can't be opened: another program may hold it, or it isn't yours to read",
+                                                  "can't be read: it may be damaged. Copy the disc again",
+                                                  "Use a decrypted image, or the disc's files copied to a folder (the one holding PS3_GAME). See", "RPCS3 puts it in a folder named dev_flash beside rpcs3.exe",
+                                                  "RPCS3 puts it in a folder named dev_flash in your home folder's Library/Application Support/rpcs3, where it is found by itself: choose the game folder again once it is installed (or copy dev_flash into your game folder, beside PS3_GAME",
+                                                  "RPCS3 puts it in a folder named dev_flash in ~/.config/rpcs3 (the Flatpak's in ~/.var/app/net.rpcs3.RPCS3/config/rpcs3), where it is found by itself: choose the game folder again once it is installed (or copy dev_flash into your game folder, beside PS3_GAME"};
     for (const LauncherPhrase& phrase : kLauncherPhrases) {
         const std::string english = with_nouns(phrase.english);
         if (!seen.insert(english).second) std::printf("twice: %s\n", english.c_str()), ++failures;
@@ -1113,6 +1153,11 @@ void test_words() {
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
         if (from_recompiler && !xbox) continue;
+        // A PS3 game folder's check (Ridge Racer 7's identify and extract).
+        if (english.starts_with("This download is for {0} or another release of {1}")) from_folder = true;
+        const bool skip_folder = from_folder && !ps3_folder;
+        if (english.starts_with("qilin extract: {0}")) from_folder = false;
+        if (skip_folder) continue;
         if (english == "Unlock the music DLC with RPCS3") from_content = true;
         const bool content_end = english.starts_with("Decrypt the files in RPCS3's own window");
         const bool skip_content = from_content && !ps3_content;

@@ -311,6 +311,26 @@ void test_ios_transfer(const fs::path& top) {
         CHECK(changed && !ios::matches_transfer(receipt, changed->fingerprint));
     }
 
+    // Files the game finds outside its folder go with it (a PS3's fonts), but not over the folder's own.
+    {
+        const auto disc = top / "iPad game", fonts = top / "emulator" / "font";
+        fs::create_directories(disc / "data" / "font");
+        fs::create_directories(fonts);
+        put(disc / "game.bin", "game");
+        put(fonts / "A.TTF", "one");
+        put(fonts / "B.TTF", "three");
+        const auto alone = ios::plan_transfer(disc), with = ios::plan_transfer(disc, fonts, "data/font");
+        CHECK(alone && alone->files.size() == 1 && with && with->files.size() == 3 && with->total == 12 && with->fingerprint != alone->fingerprint);
+        CHECK(with && std::ranges::count(with->files, "iPad game/data/font/A.TTF", &ios::TransferFile::destination) == 1 &&
+              std::ranges::count(with->files, "iPad game/data/font/B.TTF", &ios::TransferFile::destination) == 1);
+        put(disc / "data" / "font" / "A.TTF", "own");
+        const auto own = ios::plan_transfer(disc, fonts, "data/font");
+        CHECK(own && own->files.size() == 3 && std::ranges::count(own->files, "iPad game/data/font/A.TTF", &ios::TransferFile::destination) == 1);
+        const auto from_itself = ios::plan_transfer(disc, disc / "data" / "font", "data/font");
+        CHECK(from_itself && from_itself->files.size() == 2 && from_itself->fingerprint == ios::plan_transfer(disc)->fingerprint);
+        CHECK(!ios::plan_transfer(disc, top / "no such folder", "data/font"));
+    }
+
     const auto descriptor = folder / "disc.CUE";
     put(descriptor, "FILE \"sub folder/game.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
     const auto cue = ios::plan_transfer(descriptor);
@@ -1026,6 +1046,10 @@ int main(int argc, char** argv) {
         CHECK(error("texture_packs=../outside\n").starts_with("kit/game.txt says texture_packs = ../outside"));
         CHECK(error("companion=arcade/play.ps1\n").find("both or neither") != std::string::npos);
         CHECK(error("companion=arcade/play.exe\ncompanion_label=Play it\n").starts_with("kit/game.txt says companion = arcade/play.exe"));
+        // ios_extra and ios_extra_folder: both, inside the game's folder.
+        CHECK(error("ios_extra={qilin} fonts {input}\n").find("both or neither") != std::string::npos);
+        CHECK(error("ios_extra={qilin} fonts {input}\nios_extra_folder=../x\n").find("both or neither") != std::string::npos);
+        CHECK(with("ios_extra={qilin} fonts {input}\nios_extra_folder=dev_flash/data/font\n").has_value());
         // content_check, content_unlock and content_label: all three or none; {data} is the data folder, whole.
         CHECK(error("content_check={qilin} dlc --check {input}\n").find("all three or none") != std::string::npos);
         {

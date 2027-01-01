@@ -20,6 +20,7 @@
 #include "disc_image.hpp"
 #include "elf_builder.hpp"
 #include "identify.hpp"
+#include "launcher_words.hpp"
 #include "title.hpp"
 
 using namespace qilin;
@@ -189,6 +190,8 @@ void test_images(const fs::path& root) {
             return {};
         } catch (const std::exception& e) {
             CHECK(!fs::exists(out, ec));  // (nothing is left behind)
+            // (As the launcher puts it: disc_image.cpp's extraction.)
+            failures += english_left("Couldn't extract game.iso (exit code 1). qilin extract: " + std::string(e.what()) + " See D:/discs/extract.log.");
             return e.what();
         }
     };

@@ -10,6 +10,7 @@
 #include <system_error>
 #include <thread>
 
+#include "extras.hpp"
 #include "imgui.h"
 #include "ios_archive.hpp"
 #include "ios_transfer.hpp"
@@ -506,8 +507,12 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         return finish("Your " + kit.input_noun + " isn't at " + selected_disc + " any more. Connect its drive, or go back and choose it again; then try again.",
                       true, false);
     std::optional<ios::TransferPlan> transfer;
+    fs::path extra;
     if (!reinstall || !same_target || !source_missing) {
-        auto plan = ios::plan_transfer(disc_);
+        // What the game reads beside its folder on this Mac (a PS3's fonts, in RPCS3's folder): the iPad has no such place.
+        extra = ios_extra(kit, disc_);
+        if (!extra.empty()) log.line("Copied with it: " + show(extra) + " as " + kit.ios_extra_folder);
+        auto plan = ios::plan_transfer(disc_, extra, kit.ios_extra_folder);
         if (!plan) return finish(plan.error(), true, false);
         transfer = std::move(*plan);
     }
@@ -720,7 +725,14 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         if (cancel_) return finish("The copy was stopped.", true, false);
         if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
         const std::vector<ios::RemoteFile> remote = in_documents().value_or(std::vector<ios::RemoteFile>{});
-        const bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
+        bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
+        // Copied by a launcher that left the extra files out: only they are new, not the gigabytes beside them.
+        if (!previously_copied && same_target && !extra.empty() && !before->transfer_fingerprint.empty())
+            if (const auto alone = ios::plan_transfer(disc_)) {
+                const auto as_before = ios::transfer_contents(*alone, &cancel_);
+                previously_copied = as_before && ios::matches_transfer(*before, *as_before);
+            }
+        if (cancel_) return finish("The copy was stopped.", true, false);
         copy_count_ = static_cast<int>(transfer->files.size());
         copy_total_ = transfer->total;
         copy_done_ = 0;
@@ -759,7 +771,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             copy_done_ += file.size;
         }
         step_ = Step::VerifyingFiles;
-        const auto final_plan = ios::plan_transfer(disc_);
+        const auto final_plan = ios::plan_transfer(disc_, extra, kit.ios_extra_folder);
         if (!final_plan || final_plan->fingerprint != transfer->fingerprint)
             return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
         const auto final_fingerprint = ios::transfer_contents(*final_plan, &cancel_);

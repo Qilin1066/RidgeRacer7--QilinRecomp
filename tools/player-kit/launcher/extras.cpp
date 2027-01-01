@@ -601,6 +601,17 @@ std::expected<Command, std::string> content_command(const Kit& kit, std::string_
 
 }  // namespace
 
+fs::path ios_extra(const Kit& kit, const fs::path& input) {
+    if (kit.ios_extra.empty()) return {};
+    const auto command = content_command(kit, kit.ios_extra, input, "ios-extra.txt");
+    if (!command) return {};
+    const auto code = run(*command);
+    if (!code || *code != 0) return {};
+    const fs::path folder = from_utf8(trim(tail(command->out, 1)));
+    std::error_code ec;
+    return folder.is_absolute() && fs::is_directory(long_path(folder), ec) ? folder : fs::path();
+}
+
 std::string content_note(const Kit& kit, const fs::path& input) {
     if (kit.content_check.empty()) return {};
     const auto command = content_command(kit, kit.content_check, input, "content-check.txt");

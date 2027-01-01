@@ -51,6 +51,7 @@ final class LauncherRulesTest {
         String lacks = DiscNeeds.problem(List.of("PS3_GAME", whole.get(2))::contains, false);
         check(lacks.contains(whole.get(1)) && lacks.contains(whole.get(3)) && !lacks.contains(whole.get(2)) && lacks.endsWith("Nothing was copied."),
             "only what is missing is named: " + lacks);
+        check(lacks.contains("put RPCS3's dev_flash folder beside PS3_GAME") && !lacks.contains("or disc folder"), "the PC's launcher adds the fonts to an image's folder alone: " + lacks);
         check(DiscNeeds.problem(path -> false, true).startsWith("A disc image (.iso)") && DiscNeeds.problem(path -> false, false).startsWith("This folder has no PS3_GAME"),
             "a disc image, and another folder");
         check(DiscNeeds.is("ps3_game", "PS3_GAME") && !DiscNeeds.is("PS3_GAME2", "PS3_GAME"), "a folder in small letters is the same folder");

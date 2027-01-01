@@ -45,7 +45,7 @@ final class DiscNeeds {
             text.append(text.length() == 0 ? "" : "\n").append("Missing from the folder: ").append(String.join(", ", missing));
             text.append("\nThis device can't make these files.");
         }
-        return text.append(" On a PC, this project's launcher makes the whole folder from your disc image or disc folder and your RPCS3: "
-            + "copy that folder to this device.").append("\nNothing was copied.").toString();
+        return text.append(" On a PC, this project's launcher makes the whole folder from your disc image, with your RPCS3 beside it: "
+            + "copy that folder to this device. In a disc folder of your own, put RPCS3's dev_flash folder beside PS3_GAME first.").append("\nNothing was copied.").toString();
     }
 }

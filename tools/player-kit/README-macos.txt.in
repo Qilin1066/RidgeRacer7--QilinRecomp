@@ -83,8 +83,8 @@ Playing
    have it yet, the app says so: click "Install Apple's command line
    tools", follow Apple's installer (a few minutes), then click "Check
    again".
-4. Click "Choose your game folder" and pick the folder above, or drag it
-   onto the window.
+4. Click "Choose your game folder" and pick the folder above ("Choose your
+   disc image" for an image), or drag it onto the window.
 5. Wait for the first build: a few minutes. The game's code is recompiled
    from your EBOOT.elf and compiled, as many files at once as your Mac's
    memory allows (each takes up to about @COMPILE_MEMORY_MB@ MB). Your game
@@ -133,14 +133,12 @@ and copy your game folder across. Reports are welcome. Before you try:
   what's missing.
 - The whole game folder is copied to the iPad: about 6.7 GB free there, and
   a while over a cable (longer over Wi-Fi).
-- The PS3's fonts must be on the iPad too. Copy RPCS3's dev_flash folder
-  (see "Your game folder") into your game folder, beside PS3_GAME, before
-  "Play on iPad"; if they're missing, the game on the iPad says so and
-  waits.
+- The PS3's fonts are copied with it, from your game folder or from the
+  RPCS3 the app found them in.
 
-On the iPad, play with a controller (MFi, Xbox, PlayStation): there are no
-touch controls. Back and Start together open the settings. Saves, settings
-and the logs (log.txt, ridgeracer7.log) are in the Files app: On My iPad,
+On the iPad, play with a controller (MFi, Xbox, PlayStation); without one,
+the controls are drawn on the screen. Back and Start together open the
+settings. Saves, settings and the logs (log.txt, ridgeracer7.log) are in the Files app: On My iPad,
 @TITLE@, qilin, @GAME@.
 
 

@@ -243,6 +243,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.content_label = get("content_label");
     if (k.content_check.empty() != k.content_unlock.empty() || k.content_check.empty() != k.content_label.empty())
         return bad("has some of content_check, content_unlock and content_label (all three or none)");
+    k.ios_extra = get("ios_extra");
+    k.ios_extra_folder = portable_relative_path(get("ios_extra_folder"));
+    if (k.ios_extra.empty() != k.ios_extra_folder.empty() || (!k.ios_extra_folder.empty() && !inside_relative(k.ios_extra_folder)))
+        return bad("has one of ios_extra and ios_extra_folder, or a folder outside the game's (both or neither)");
     k.texture_packs = portable_relative_path(get("texture_packs"));
     if (!k.texture_packs.empty() && !inside_relative(k.texture_packs))
         return bad("says texture_packs = " + k.texture_packs + " (a folder inside the game's data folder)");
@@ -378,6 +382,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         commands.emplace_back("content_check", k.content_check);
         commands.emplace_back("content_unlock", k.content_unlock);
     }
+    if (!k.ios_extra.empty()) commands.emplace_back("ios_extra", k.ios_extra);
     for (const auto& [key, text] : commands)
         if (const auto words = expand_command(k, text, "input"); !words) return bad("has a " + key + " that can't be used (" + words.error() + ")");
     // "Play on iPad"'s own build settings (NAME=value, placeholders and all).

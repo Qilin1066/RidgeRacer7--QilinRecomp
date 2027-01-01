@@ -1246,9 +1246,12 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         std::vector<SDL_DisplayID> ids;
         (void)display_names(ids);
         std::vector<WindowArea> areas;
+        std::vector<double> scales;
+        const char* const system = SDL_GetCurrentVideoDriver();
         size_t wanted = ids.size();
         for (size_t i = 0; i < ids.size(); ++i) {
             areas.push_back(usable_area(ids[i]));
+            scales.push_back(window_units(system ? system : "", double{SDL_GetDisplayContentScale(ids[i])}));
             if (ids[i] == on) wanted = i;
         }
         std::optional<std::pair<int, int>> corner;
@@ -1257,7 +1260,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         const int width = static_cast<int>(options.width), height = static_cast<int>(options.height);
         const bool placed = false;
 #else
-        const WindowOpening opening = open_window(areas, wanted, !options.monitor.empty(), corner, static_cast<int>(options.width),
+        const WindowOpening opening = open_window(areas, scales, wanted, !options.monitor.empty(), corner, static_cast<int>(options.width),
                                                   static_cast<int>(options.height), options.remembered);
         const int width = opening.width, height = opening.height;
         const bool placed = opening.at_corner;

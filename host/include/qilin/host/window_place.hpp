@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace qilin::host {
@@ -46,6 +48,13 @@ inline std::optional<size_t> display_of_window(std::span<const WindowArea> usabl
     return found;
 }
 
+// How many of a window's units make one of what the display shows at 100%, by SDL's name for the window system. Windows and
+// X11 count a window in pixels, whatever the display's scale; the others in points, which have it in them already.
+inline double window_units(std::string_view video_driver, double content_scale) {
+    if ((video_driver != "windows" && video_driver != "x11") || !std::isfinite(content_scale)) return 1.0;
+    return std::clamp(content_scale, 1.0, 8.0);
+}
+
 // How a window opens: on which display, at its remembered corner or centred, and how large.
 struct WindowOpening {
     size_t display = 0;
@@ -53,12 +62,15 @@ struct WindowOpening {
     int width = 0, height = 0;
 };
 // `wanted`: the display the settings name, or the main one, of `usable`'s; `named`: they name it, and the window stays on
-// it. `players`: the size is the one the player left.
-inline WindowOpening open_window(std::span<const WindowArea> usable, size_t wanted, bool named, std::optional<std::pair<int, int>> corner, int width,
+// it. `players`: the size is the one the player left, and stays. The program's own is meant at 100%: it is taken by the
+// `scales` of the displays (window_units; 1280 by 720 pixels at 200% were a ninth of a 4K screen, its menu twice as large).
+inline WindowOpening open_window(std::span<const WindowArea> usable, std::span<const double> scales, size_t wanted, bool named, std::optional<std::pair<int, int>> corner, int width,
                                  int height, bool players) {
     WindowOpening o{wanted, false, width, height};
     if (corner)
         if (const auto at = display_of_window(usable, corner->first, corner->second, width); at && (!named || *at == wanted)) o.display = *at, o.at_corner = true;
+    if (!players && o.display < scales.size())
+        o.width = static_cast<int>(std::lround(width * scales[o.display])), o.height = static_cast<int>(std::lround(height * scales[o.display]));
     if (o.display < usable.size()) fit_window(usable[o.display], players, o.width, o.height);
     return o;
 }

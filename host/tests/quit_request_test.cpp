@@ -66,6 +66,16 @@ void session_end() {
     SendMessageW(window, WM_ENDSESSION, FALSE, 0);
     SendMessageW(window, WM_CLOSE, 0, 0);
     check(!host::quit_requested() && IsWindow(window), "a cancelled sign-out leaves the game running");
+    // Locked, another user's session in front, a remote connection ended: told once each; coming back is nothing.
+    check(!host::take_session_left(), "nobody has left");
+    for (const WPARAM back : {WTS_SESSION_UNLOCK, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOGON})
+        SendMessageW(window, WM_WTSSESSION_CHANGE, back, 0);
+    check(!host::take_session_left(), "coming back to the computer isn't leaving it");
+    for (const WPARAM gone : {WTS_SESSION_LOCK, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT}) {
+        SendMessageW(window, WM_WTSSESSION_CHANGE, gone, 0);
+        check(host::take_session_left() && !host::take_session_left(), "the computer left alone is told, once");
+    }
+    check(!host::quit_requested(), "and ends nothing");
     auto start = Clock::now();
     SendMessageW(window, WM_ENDSESSION, TRUE, 0);
     const long long waited = ms_since(start);

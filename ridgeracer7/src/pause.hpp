@@ -34,6 +34,14 @@ enum class PauseFor : unsigned { menu = 1, unfocused = 2, background = 4, lost_d
 // From the window's thread: ask for the pause, or end it (every held thread goes on).
 void request_pause(bool on, PauseFor who = PauseFor::menu);
 bool pause_requested();
+// Whether the game is to be paused now for something that `happened` (the computer was locked), which is settled with it.
+// Not where the setting is off, nor with a pause the player ends already there (the menu's, another window's); one that ends
+// by itself (the graphics device gone for a moment) is waited for.
+constexpr bool pause_for_it(bool& happened, bool wanted, bool players_pause, bool any_pause) {
+    if (!happened || (wanted && !players_pause && any_pause)) return false;
+    happened = false;
+    return wanted && !players_pause;
+}
 // Whether that thread is held now.
 bool held_at(HoldPoint where);
 // The game's frames have stopped: the RSX's thread is held at a flip.

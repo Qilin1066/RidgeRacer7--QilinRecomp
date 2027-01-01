@@ -1,6 +1,7 @@
 // The host layer's small rules, with no window and no GPU: names told apart, Linux's list of input devices, the watch over
 // frames that don't reach the window, a turned phone screen's size, and what FSR 3's passes need of a device.
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -154,7 +155,7 @@ int main() {
         // Where a window opens: a laptop's screen with a larger one to its right (the usable areas, without the taskbar).
         const std::vector<WindowArea> screens = {{0, 0, 1366, 720}, {1366, 0, 2560, 1400}};
         using Corner = std::optional<std::pair<int, int>>;
-        const auto opens = [&](size_t wanted, bool named, Corner corner, int w, int h, bool players) { return open_window(screens, wanted, named, corner, w, h, players); };
+        const auto opens = [&](size_t wanted, bool named, Corner corner, int w, int h, bool players) { return open_window(screens, {}, wanted, named, corner, w, h, players); };
         auto o = opens(0, false, {}, 1280, 720, false);
         check(o.display == 0 && !o.at_corner && o.height == 648 && o.width == 1152, "the program's own size: nine tenths of a small screen");
         o = opens(0, false, Corner({1400, 40}), 2400, 1350, true);
@@ -202,6 +203,22 @@ int main() {
         check(!s.back("Laptop"), "moved by the player long before the other went");
         s.gone(8, at(501)), s.left();
         check(!s.back("TV"), "full screen left");
+    }
+    {
+        // The first window on scaled displays (the usable areas of a 4K screen and a 1080p one to its right, in pixels).
+        const std::vector<WindowArea> screens = {{0, 0, 3840, 2064}, {3840, 0, 1920, 1040}};
+        const auto first = [&](const char* system, double scale, size_t wanted, bool players) {
+            return open_window(screens, std::vector<double>{window_units(system, scale), window_units(system, 1.0)}, wanted, false, {}, 1280, 720, players);
+        };
+        const auto is = [](const WindowOpening& o, int w, int h) { return o.width == w && o.height == h; };
+        check(is(first("windows", 2.0, 0, false), 2560, 1440) && is(first("x11", 2.0, 0, false), 2560, 1440), "4K at 200%: as large to the eye as 1280 by 720 at 100%");
+        check(is(first("windows", 1.0, 0, false), 1280, 720) && is(first("windows", 2.0, 1, false), 1280, 720), "at 100% as ever, also beside a scaled display");
+        const auto large = first("windows", 3.0, 0, false);
+        check(large.height == 1857 && large.width <= 3456 && large.width > 3290, "at 300%: fitted to nine tenths of the screen, its shape kept");
+        check(is(first("windows", 2.0, 0, true), 1280, 720), "the size the player left: untouched");
+        for (const char* points : {"cocoa", "wayland", "android", "uikit", ""})
+            check(is(first(points, 2.0, 0, false), 1280, 720), "a window system that counts in points: not scaled twice");
+        check(window_units("windows", 0.0) == 1.0 && window_units("x11", NAN) == 1.0, "a scale that can't be told");
     }
     {
         // Closed maximised: where the window opens once it isn't, with what is known of its place.

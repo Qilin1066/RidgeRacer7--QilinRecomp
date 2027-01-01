@@ -69,21 +69,47 @@ int main() {
         check(one.gas() == 0 && near(one.brake(), 0.5f), "and the other");
     }
     {
-        // A driver that gives no true value until the wheel's first report: the middle, or the bottom of an axis that rests at
-        // its top, which read as both pedals held down.
+        // The first report of a wheel whose driver had only values of its own until then: all its pedals go to where they rest.
         PedalAxes a({0, 0, 0});
-        a.moved(0, 120), a.moved(1, 32767), a.moved(2, 32767);
+        a.moved(0, 120), a.moved(1, 32767), a.moved(2, 32767), a.polled(5000);
         check(a.gas() == 0 && a.brake() == 0, "said to be in the middle, really at the top: nothing pressed");
-        a.moved(1, 20000), a.moved(1, -32768);
+        a.moved(1, 20000), a.moved(1, -32768), a.polled(5016);
         check(near(a.gas(), 1) && a.brake() == 0, "and each pedal by itself");
         PedalAxes b({0, -32768, -32768});
-        b.moved(1, 32767), b.moved(2, 32767);
+        b.polled(5000), b.moved(1, 32767), b.moved(2, 32767), b.polled(5900);
         check(b.gas() == 0 && b.brake() == 0, "said to be at the bottom, really at the top: nothing pressed");
-        b.moved(2, -32768);
+        b.moved(2, -32768), b.polled(6000);
         check(b.gas() == 0 && near(b.brake(), 1), "and the brake all the way");
-        PedalAxes c({0, -32768, -32768});
-        c.moved(1, -25000), c.moved(1, 32767);
-        check(near(c.gas(), 1) && c.brake() == 0, "a pedal truly at the bottom goes up by steps");
+    }
+    {
+        // A foot all the way down in one report is a foot.
+        PedalAxes one({0, 32767, 32767});
+        one.polled(1000), one.moved(1, -32768), one.polled(1016);
+        check(near(one.gas(), 1) && one.brake() == 0, "the gas from its rest to its end in one step: pressed");
+        one.moved(1, 32767), one.polled(1032);
+        check(one.gas() == 0, "and let go");
+        PedalAxes both({0, 0});
+        both.polled(1000), both.moved(1, -32768), both.polled(1016);
+        check(near(both.gas(), 1) && both.brake() == 0, "a combined axis from its middle to its end in one step: the gas");
+        both.moved(1, 0), both.polled(1032);
+        check(both.gas() == 0 && both.brake() == 0, "and let go");
+        PedalAxes ends({0, 0, 32767, 32767});  // (a lever that knows only its ends, before the pedals)
+        ends.polled(1000), ends.moved(1, 32767), ends.polled(1016);
+        check(ends.gas() == 0 && ends.brake() == 0, "an axis that knows only its ends isn't a pedal");
+        ends.moved(2, -32768), ends.polled(1032);
+        check(near(ends.gas(), 1) && ends.brake() == 0, "and the pedals after it stay the pedals");
+        PedalAxes late({0, 32767, 32767});
+        late.polled(1000), late.moved(1, -32768), late.moved(2, -32768), late.polled(3000);
+        check(near(late.gas(), 1) && near(late.brake(), 1), "both stamped on at once later: both pressed");
+    }
+    {
+        // No first value of the driver's as it was opened: SDL's own, once it has one.
+        PedalAxes a({0, 0, 0}, {true, false, false});
+        check(a.knows(0) && !a.knows(1), "what isn't known yet");
+        a.rests(1, 32767), a.rests(2, -32768), a.rests(0, 32767), a.polled(9000);
+        check(a.gas() == 0 && a.brake() == 0 && a.value(0) == 0 && a.knows(1), "where SDL says they rest");
+        a.moved(1, -32768), a.polled(9016);
+        check(near(a.gas(), 1) && a.brake() == 0, "and pressed from there");
     }
     const std::string other = "03000000000000000000000000000001";
     {

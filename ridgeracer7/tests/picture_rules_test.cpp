@@ -257,6 +257,48 @@ void hud_groups() {
               !rr7::split_pass(lower, 1920, 1080, {-0.25f, 0.25f, 0.4f, 0.8f}, 4, false) && !rr7::split_pass(upper, 1920, 1080, quad, 0, false) &&
               !rr7::split_pass(upper, 1920, 1080, quad, 4, true),
           "and nothing else is one: the whole picture's, a quarter's, a triangle over part of it, the mirror, a mesh, a picture from the game's files");
+
+    // The split screen's HUD, a player's half drawn by a quad as the frame before left it, each half in turn: that quad is a pass and
+    // none of the HUD, whose parts then stay at their sides in every frame.
+    rr7::HudGroups both;
+    const rr7::HudRect parts[] = {{-0.9f, -0.5f, -0.95f, -0.6f}, {-0.9f, -0.45f, -0.3f, 0.2f}, {-0.9f, -0.5f, 0.5f, 0.9f}, {0.45f, 1.0f, -0.95f, -0.05f}, {0.45f, 1.0f, 0.0f, 0.9f}};
+    bool sides = true;
+    for (int i = 0; i < 90; ++i) {
+        for (const rr7::HudRect& p : parts) {
+            int x = 9, y = 9;
+            both.side(p, x, y);
+            sides = sides && (i == 0 || x == (p.x0 < 0 ? -1 : 1));
+            both.now.push_back(p);
+        }
+        both.turn();
+    }
+    check(sides, "both players' parts are at the sides of the picture, in every frame");
+}
+
+// A picture the game copied off the screen, told from one of its files.
+void screen_copies() {
+    std::vector<uint8_t> memory(1 << 20);
+    for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 7 + (i >> 9));
+    rr7::ScreenCopies copies;
+    const rr7::ScreenCopies::Picture half{0x10000, 1024, 1024, 64}, other{0x40000, 1024, 1024, 64};
+    check(!copies.holds(memory.data(), half, 1.0f), "a picture nobody saw copied is the game's own");
+    copies.copied(memory.data(), half, 1.5f);
+    check(copies.holds(memory.data(), half, 1.5f) && !copies.holds(memory.data(), other, 1.5f) && !copies.holds(memory.data(), {0x10000, 1024, 512, 64}, 1.5f),
+          "one copied off the screen is the screen's, and no other");
+    check(!copies.holds(memory.data(), half, 1.0f) && !copies.holds(memory.data(), half, 2.0f), "but not on a screen of another width than it was taken from");
+    std::fill_n(memory.begin() + 0x10000, 65536, uint8_t{0x55});
+    check(!copies.holds(memory.data(), half, 1.5f), "nor once the game has loaded another there");
+    copies.copied(memory.data(), half, 1.5f);
+    copies.forget({0x1ff00, 1024, 1024, 4});
+    check(!copies.holds(memory.data(), half, 1.5f), "nor once something else was copied over its end");
+    for (uint32_t i = 0; i < 20; ++i) copies.copied(memory.data(), i % 2 ? half : other, 1.5f);
+    check(copies.holds(memory.data(), half, 1.5f) && copies.holds(memory.data(), other, 1.5f), "two of them in turn are both kept");
+    check(rr7::rows_of_screen(0x1000, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) && rr7::rows_of_screen(0x1000 + 540 * 8192, 8192, 7680, 540, 0x1000, 8192, 7680, 1080),
+          "either player's half is copied off the screen");
+    check(!rr7::rows_of_screen(0x1000 + 541 * 8192, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) && !rr7::rows_of_screen(0x1400, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) &&
+              !rr7::rows_of_screen(0x1000, 8192, 3840, 540, 0x1000, 8192, 7680, 1080) && !rr7::rows_of_screen(0x800, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) &&
+              !rr7::rows_of_screen(0x1000, 7680, 7680, 540, 0x1000, 8192, 7680, 1080),
+          "but not rows past its end, or a part of its width, or from somewhere else");
 }
 // The log's words around a spoiled mark never leave the 64 KB page the mark is in.
 void mark_words() {
@@ -282,7 +324,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), mark_words();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

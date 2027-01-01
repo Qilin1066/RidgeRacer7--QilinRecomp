@@ -2375,7 +2375,8 @@ uint32_t pass_box(const Draw& d, HudRect& out) {
     const std::array<float, 8> as_it_stands{1.0f, 1.0f, 0.0f, 0.0f};
     return hud_rect(d, as_it_stands, out, 3.01f) ? d.count : 0;
 }
-HudGroups g_hud;  // (the RSX's thread's alone)
+HudGroups g_hud;               // (the RSX's thread's alone)
+ScreenCopies g_screen_copies;  // (and these)
 }  // namespace
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
@@ -4356,6 +4357,18 @@ static void guest_written_now(uint32_t address, uint64_t bytes, const char* why)
 
 void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
     on_card([&] { guest_written_now(address, bytes, why); });
+}
+
+void renderer_screen_copied(uint32_t from, uint32_t from_pitch, uint32_t to, uint32_t to_pitch, uint32_t bytes, uint32_t rows) {
+    on_card([&] {
+        if (!g_renderer || !bytes || !rows) return;
+        const ScreenCopies::Picture picture{to, to_pitch, bytes, rows};
+        for (const auto& [key, s] : g_renderer->surfaces)
+            if (s.desc.format == 8 && is_display_size(s.desc) &&
+                rows_of_screen(from, from_pitch, bytes, rows, s.desc.address, s.desc.pitch, s.desc.width * 4, s.desc.height))
+                return g_screen_copies.copied(guest_memory(), picture, s.wide ? g_renderer->wide : 1.0f);
+        g_screen_copies.forget(picture);
+    });
 }
 
 static std::atomic<uint64_t> g_film_pictures_written{0};
@@ -6428,15 +6441,22 @@ static void draw_now(const Draw& d) {
         const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
         const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
         const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
+        const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
+        const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
         HudRect box;
-        const uint32_t corners = target.wide ? pass_box(d, box) : 0;
-        const bool half = corners && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, corners, from_memory);
-        if (half) {
+        const uint32_t corners = target.wide || inset_x > 0.0f || inset_y > 0.0f ? pass_box(d, box) : 0;
+        // (Of the game's files: but a picture it copied off the screen is as a surface is. The copies are looked at for a quad alone.)
+        const bool from_files = from_memory && (corners != 4 || std::ranges::any_of(uploads, [&](const Upload& up) {
+            const TextureUnit& t = (*textures)[up.unit];
+            return up.faces == 0 && !g_screen_copies.holds(guest_memory(), {t.address, t.control3 & 0xfffff, (t.rect >> 16) * 4, t.rect & 0xffff}, r.wide);
+        }));
+        const bool half = corners && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, corners, from_files);
+        if (half && target.wide) {
             vertex_push[6] = vertex_push[7] = 0.0f;  // (a pass over one player's half of a split screen: from edge to edge)
         } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
-            vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
-            if (flat && from_memory && hud != 2) {
+            vertex_push[7] = (from_files ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
+            if (flat && from_files && hud != 2) {
                 // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
                 const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
                 const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
@@ -6446,8 +6466,6 @@ static void draw_now(const Draw& d) {
         }
         // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
         // edge of a wider picture and in by the insets.
-        const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
-        const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
         HudRect place;
         if (flat && !half && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
             // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an

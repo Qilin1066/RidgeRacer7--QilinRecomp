@@ -636,6 +636,7 @@ void copy_rows(const ImageCopy& c) {
     renderer_guest_access(c.to, uint64_t{c.rows - 1} * c.to_pitch + c.bytes);
     for (uint32_t y = 0; y < c.rows; ++y)
         std::memmove(guest_memory() + c.to + y * c.to_pitch, guest_memory() + c.from + y * c.from_pitch, c.bytes);
+    renderer_screen_copied(c.from, c.from_pitch, c.to, c.to_pitch, c.bytes, c.rows);
 }
 void copy_image(uint32_t place) {
     try {

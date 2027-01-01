@@ -2,6 +2,7 @@
 // a side of the picture or in its middle. Apart from the renderer, so that a test can go through it (picture_rules_test).
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,17 +20,73 @@ inline constexpr float kHudNear = 0.02f;   // (draws this near each other, or ne
 // Whether a draw covers all of one player's half of a split screen: a viewport over the upper or lower half of the surface, from
 // side to side, and in it a quad, or the one large triangle (-1,-1) (3,-1) (-1,3) the game's passes over a scene are. `box` is
 // what its vertices span in the viewport's own -1 to 1. In a wider picture it is stretched as a pass over the whole picture is,
-// whose corners alone the vertex programs know (rsx_spirv.cpp). A quad with a picture of the game's files in it (`from_memory`) is
-// none: over the whole picture such a one keeps its shape as well.
+// whose corners alone the vertex programs know (rsx_spirv.cpp). A quad with a picture of the game's files in it (`from_files`) is
+// none: over the whole picture such a one keeps its shape as well. (A picture the game copied off the screen is no such one:
+// ScreenCopies.)
 struct HudWindow {
     uint32_t x0, y0, x1, y1;  // the viewport, in the surface's pixels
 };
-inline bool split_pass(const HudWindow& w, uint32_t width, uint32_t height, const HudRect& box, uint32_t vertices, bool from_memory) {
+inline bool split_pass(const HudWindow& w, uint32_t width, uint32_t height, const HudRect& box, uint32_t vertices, bool from_files) {
     constexpr float edge = 0.999f;
-    if (w.x0 != 0 || w.x1 != width || height < 2 || (from_memory && vertices != 3)) return false;
+    if (w.x0 != 0 || w.x1 != width || height < 2 || (from_files && vertices != 3)) return false;
     if (!(w.y0 == 0 && w.y1 == height / 2) && !(w.y0 == height / 2 && w.y1 == height)) return false;
     const float far_edge = vertices == 3 ? 3.0f * edge : edge;
     return (vertices == 3 || vertices == 4) && box.x0 <= -edge && box.y0 <= -edge && box.x1 >= far_edge && box.y1 >= far_edge;
+}
+// The pictures the game copied off the screen into textures, rows from side to side (the NV3089's: renderer_screen_copied). In guest
+// memory such a picture is the game's size, whatever the screen's is: all the wider picture's width pressed into it, so that it
+// is right only where it is stretched again. On the split screen each frame draws one player's half anew and puts the other's
+// there as the frame before left it, by such a copy: kept in its shape, as a picture of the game's files is, it stood in the
+// middle with nothing at its sides, each half in turn. What tells the two apart is that the copy was seen being made, and that
+// what the texture is read from still holds it: some of its bytes are compared, as the game can load a file there later.
+class ScreenCopies {
+public:
+    struct Picture {
+        uint32_t address = 0, pitch = 0, bytes = 0, rows = 0;  // `bytes` to a row
+        bool operator==(const Picture&) const = default;
+    };
+    // `memory`: where guest address 0 is; `wide`: how much wider than the game's the screen was.
+    void copied(const uint8_t* memory, const Picture& picture, float wide) {
+        forget(picture);
+        kept_[next_++ % kept_.size()] = {picture, mark(memory, picture), wide};
+    }
+    // Something else was written over it.
+    void forget(const Picture& over) {
+        const auto end = [](const Picture& p) { return uint64_t{p.address} + uint64_t{p.rows - 1} * p.pitch + p.bytes; };
+        for (Kept& k : kept_)
+            if (k.picture.rows && over.rows && k.picture.address < end(over) && over.address < end(k.picture)) k = {};
+    }
+    // Whether a texture is such a picture, of a screen as wide as the one it is now drawn on.
+    bool holds(const uint8_t* memory, const Picture& texture, float wide) const {
+        for (const Kept& k : kept_)
+            if (k.picture.rows && k.picture == texture) return k.wide == wide && k.mark == mark(memory, texture);
+        return false;
+    }
+
+private:
+    struct Kept {
+        Picture picture;
+        uint64_t mark = 0;
+        float wide = 1.0f;
+    };
+    std::array<Kept, 8> kept_{};
+    size_t next_ = 0;
+
+    // Sixteen pixels of each of sixteen rows spread over it.
+    static uint64_t mark(const uint8_t* memory, const Picture& p) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint64_t y = 0; y < 16; ++y)
+            for (uint64_t x = 0; x < 16; ++x) {
+                const uint8_t* const at = memory + p.address + y * p.rows / 16 * p.pitch + x * (p.bytes / 4) / 16 * 4;
+                for (size_t i = 0; i < 4; ++i) h = (h ^ at[i]) * 0x100000001b3ull;
+            }
+        return h;
+    }
+};
+// A copy's rows, all of a surface's width of them, off the surface at `address`.
+inline bool rows_of_screen(uint32_t from, uint32_t from_pitch, uint32_t bytes, uint32_t rows, uint32_t address, uint32_t pitch, uint32_t width_bytes, uint32_t height) {
+    if (from < address || from_pitch != pitch || !pitch || bytes != width_bytes || !rows || (from - address) % pitch != 0) return false;
+    return uint64_t{(from - address) / pitch} + rows <= height;
 }
 inline bool hud_touch(const HudRect& a, const HudRect& b) {
     return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;

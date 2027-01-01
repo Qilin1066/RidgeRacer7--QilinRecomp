@@ -902,7 +902,7 @@ std::vector<DeletableSave> deletable_saves() {
         if (std::ranges::any_of(title, [](char ch) { return static_cast<uint8_t>(ch) < 0x20 || static_cast<uint8_t>(ch) > 0xc5; })) title.clear();
         const auto written = copy_time(it->path());
         if (written == stdfs::file_time_type::min()) continue;  // (no file in it)
-        found.push_back({written, {name, (title.empty() ? name : title + " (" + name + ")") + ", saved " + time_words(written), name == kGameSave}});
+        found.push_back({written, {name, (title.empty() ? name : title + " (" + name + ")") + ", saved " + time_words(written), name.ends_with("GAME")}});
     }
     std::ranges::stable_sort(found, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second.name < b.second.name; });
     std::vector<DeletableSave> saves;
@@ -947,10 +947,12 @@ void cellSaveDataDelete(Cpu& c) {
             asked.open = true, asked.have = false;
             asked.answered.wait(hold, [&] { return asked.have; });
             name = std::exchange(asked.save, {});
-            asked.open = false;
+            // (Only one that was shown. The screen stays while it is being deleted: closed, it let the game go on and came up again.)
+            if (name.empty() || std::ranges::find(saves, name, &DeletableSave::name) == saves.end()) {
+                asked.open = false;
+                break;
+            }
         }
-        // (Only one that was shown.)
-        if (name.empty() || std::ranges::find(saves, name, &DeletableSave::name) == saves.end()) break;
         const stdfs::path folder = savedata_folder() / name;
         std::string why;
         bool gone = false;

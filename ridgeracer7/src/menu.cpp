@@ -854,7 +854,7 @@ void Menu::draw_deletion() {
         ImGui::PushID(int(i));
         const bool chosen = ImGui::Button(save.label.c_str());
         ImGui::PopID();
-        if (chosen) delete_save_ = save.name, delete_label_ = save.label, delete_games_own_ = save.games_own, ImGui::OpenPopup("Delete this save?");
+        if (chosen) delete_save_ = save.name, delete_label_ = save.label, delete_games_own_ = save.games_own, delete_asked_at_ = ImGui::GetTime(), ImGui::OpenPopup("Delete this save?");
     }
     ImGui::Separator();
     // (A button held since before the screen came up isn't a press of it.)
@@ -863,13 +863,14 @@ void Menu::draw_deletion() {
     deletion_back_ = on_list && !ImGui::IsKeyDown(back);
     if (begin_question(static_cast<SDL_Window*>(display_.sdl_window()), "Delete this save?")) {
         ImGui::TextUnformatted(delete_label_.c_str());
-        ImGui::TextUnformatted("A copy is kept: Save recovery in the settings can bring it back.");
+        ImGui::TextUnformatted("A copy is kept: Save recovery in the settings can bring it back, until the game has saved it anew more than five times.");
         if (delete_games_own_)
             ImGui::TextUnformatted("The game goes on with what it has loaded, and makes this save anew when it next saves. To begin from nothing, quit the game after deleting.");
         if (ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(back, false)) ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();
         ImGui::SameLine();
-        if (ImGui::Button("Delete")) {
+        // (The second tap of a double tap on the list, where Delete has just come up, isn't a yes.)
+        if (ImGui::Button("Delete") && !(ImGui::IsMouseReleased(ImGuiMouseButton_Left) && ImGui::GetTime() - delete_asked_at_ < 0.6)) {
             ImGui::CloseCurrentPopup();
             answer_delete_screen(deletion_answered_ = deletion_.id, delete_save_);
             focus_next_ = true;

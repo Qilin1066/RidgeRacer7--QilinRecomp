@@ -177,6 +177,7 @@ private:
     bool deleting_ = false, deletion_back_ = false;
     std::string delete_save_;         // the one asked about
     bool delete_games_own_ = false;
+    double delete_asked_at_ = 0;      // when, on ImGui's clock
     std::string delete_label_;
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it (capture_held_) is let go
     void toggle_mute();

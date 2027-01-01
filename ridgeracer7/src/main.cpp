@@ -1607,7 +1607,7 @@ int main(int argc, char** argv) {
             static rr7::DeleteScreen asked;
             static uint64_t answered = 0;
             if (rr7::delete_screen(asked) && asked.id != answered) {
-                const bool deletes = answer[0] == '1' && answered == 0 && !asked.saves.empty();
+                const bool deletes = answer[0] == '1' && std::getenv("RR7_SECONDS") && answered == 0 && !asked.saves.empty();
                 rr7::answer_delete_screen(answered = asked.id, deletes ? asked.saves.front().name : std::string());
             }
         } else {

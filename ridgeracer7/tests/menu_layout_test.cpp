@@ -294,6 +294,26 @@ struct MenuLayoutTest {
             deletion.id = menu.deletion_.id + 1;
             expect(!menu.opening_ && !menu.deleting_, "it stays closed until the game asks again");
         }
+        // A double tap on a save, its second where Delete has just come up, deletes nothing; a tap there later does.
+        {
+            const auto click = [&] {
+                io.AddMouseButtonEvent(0, true), frames(2);
+                io.AddMouseButtonEvent(0, false), frames(2);
+            };
+            deletion = {deletion.id + 1, {{"BLJS10001GAME", kOwnSave, true}}, ""}, deletion_answers.clear();
+            menu.look_for_deletion();
+            menu.opening_ = false, menu.open_ = menu.focus_next_ = true;
+            ::ImGui::SetWindowFocus(nullptr), frames(4);
+            tap(ImGuiKey_Enter), tap(ImGuiKey_RightArrow);
+            const ImVec2 at = ::ImGui::WindowRectRelToAbs(g.NavWindow, g.NavWindow->NavRectRel[0]).GetCenter();
+            tap(ImGuiKey_Escape);
+            io.AddMousePosEvent(at.x, at.y), tap(ImGuiKey_Enter), click();
+            if (g.OpenPopupStack.Size != 1 || !deletion_answers.empty()) std::puts("FAIL deleting saves: a double tap deletes"), ++failures;
+            frames(40), click();
+            if (deletion_answers.size() != 1) std::puts("FAIL deleting saves: Delete isn't pressed by a tap"), ++failures;
+            menu.close(), deletion.id = 0, menu.look_for_deletion();
+            deletion.id = menu.deletion_.id + 1;
+        }
         // A button held since before the screen came up isn't a press of it, and a menu that can't be drawn answers by itself.
         menu.deletion_ = deletion, menu.close_asked_ = false, menu.deletion_back_ = false;
         io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true), frames(3);

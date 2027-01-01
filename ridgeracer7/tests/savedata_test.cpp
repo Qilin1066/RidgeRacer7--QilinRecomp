@@ -536,6 +536,7 @@ int main() {
     {
         const auto histories = saves().parent_path().parent_path().parent_path().parent_path() / "save-history";
         std::vector<rr7::DeleteScreen> shown;
+        bool closed = false;
         const auto deleting = [&](std::vector<std::string> answers) {
             shown.clear();
             uint64_t result = 0;
@@ -543,7 +544,7 @@ int main() {
                 rr7::DeleteScreen screen;
                 for (const std::string& answer : answers) {
                     const uint64_t last = screen.id;
-                    while (!rr7::delete_screen(screen) || screen.id == last) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    for (bool there; !(there = rr7::delete_screen(screen)) || screen.id == last;) closed = closed || (last && !there), std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     shown.push_back(screen);
                     rr7::answer_delete_screen(screen.id + 1, "NOT-THIS-SCREEN");
                     rr7::answer_delete_screen(screen.id, answer);
@@ -564,10 +565,11 @@ int main() {
         stdfs::create_directories(saves() / "BLUS30001BROKEN");
         std::ofstream(saves() / "BLUS30001BROKEN" / "DATA.BIN") << "no description";
         check(deleting({""}) == 1 && lists(shown[0], "BLUS30001GONE") && lists(shown[0], "BLUS30001BROKEN") && lists(shown[0], "BLJS10001GAME"), "backed out of: cancelled; every save was listed");
-        for (const auto& each : shown[0].saves) check(each.games_own == (each.name == "BLJS10001GAME") && each.label.find(each.name) != std::string::npos && each.label.find(", saved 2") != std::string::npos, "each by name and date, the game's own known");
+        for (const auto& each : shown[0].saves) check(each.games_own == each.name.ends_with("GAME") && each.label.find(each.name) != std::string::npos && each.label.find(", saved 2") != std::string::npos, "each by name and date, the game's own known");
         check(load() == 0 && read_back == "second", "nothing was deleted");
         check(deleting({"SOMETHING-ELSE"}) == 1, "a save that isn't on the list isn't deleted");
         check(deleting({"BLUS30001GONE", "BLUS30001BROKEN", ""}) == 1 && shown[1].note.starts_with("The save BLUS30001GONE was deleted.") && !lists(shown[1], "BLUS30001GONE") && !lists(shown[2], "BLUS30001BROKEN"), "two deleted, and the list shows it");
+        check(!closed, "the screen stays while a save is being deleted");
         check(!stdfs::exists(saves() / "BLUS30001GONE") && file(histories / "BLUS30001GONE" / "1" / "DATA.BIN") == "second", "gone from the saves, kept in the history");
         check(load() == 0x8002b40bu, "the game finds no such save");
         payload = "anew";

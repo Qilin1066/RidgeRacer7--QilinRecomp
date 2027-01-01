@@ -16,7 +16,7 @@ named = set(re.findall(r'\{"(\w+)",\s*0x[0-9a-fA-F]{8}u?,\s*"(\w+)"', (root / "r
 provided, calls = collections.Counter(), collections.Counter()
 for source in (root / "ridgeracer7/src").glob("*.cpp"):
     text = re.sub(r"//[^\n]*", "", source.read_text(encoding="utf-8"))
-    provided.update(re.findall(r'\{"(\w+)",\s*"(\w+)",\s*[^{}]+\}', text))
+    provided.update(re.findall(r'\{"(\w+)",\s*"(\w+)",\s*[^{}"]+\}', text))
     for table in re.findall(r"NativeSystemCall \w+\[\] = \{(.*?)\};", text, re.S):
         calls.update(re.findall(r"\{(\d+),", table))
 if len(named) < 200 or len(provided) < 200 or len(calls) < 50:

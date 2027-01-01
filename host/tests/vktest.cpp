@@ -240,6 +240,10 @@ int window_states_test() {
     (void)go_on(1000);
     check(place("restored") && !maximized && x != 120 && w == 640, "and it did move");
     const int own_x = x, own_y = y;
+    // (In the desktop's own mode: Windows refuses another to a desktop nobody sees, where this runs.)
+    host::Picture as_it_is;
+    as_it_is.match_refresh = false;
+    display.set_picture(as_it_is);
     display.set_fullscreen(true);
     (void)go_on(700), x = y = w = h = 0;
     check(display.fullscreen() && place("full screen") && !maximized && x == own_x && y == own_y && w == 640 && h == 360, "full screen: the place before it is known");

@@ -335,11 +335,13 @@ PickAsked& pick_asked() {
     static auto& asked = *new PickAsked;  // (never destroyed: the game's thread may wait in it as the program ends)
     return asked;
 }
-// The save the player picks, "" if none. With nobody to ask, or nothing to choose between, the one at the cursor.
+// The save the player picks, "" if none. With nobody to ask, or nothing to choose between, the one at the cursor; but one that would
+// be written over is asked about also where it is the only one.
 std::string ask_to_pick(PickScreen screen) {
     PickAsked& asked = pick_asked();
     std::unique_lock hold(asked.lock);
-    if (!asked.drawn || screen.saves.size() < 2) return screen.saves[screen.cursor].name;
+    const bool written_over = screen.saving && !screen.saves[screen.cursor].fresh;
+    if (!asked.drawn || (screen.saves.size() < 2 && !written_over)) return screen.saves[screen.cursor].name;
     static uint64_t last = 0;
     screen.id = ++last;
     asked.screen = std::move(screen);
@@ -1215,7 +1217,9 @@ void pick_screen_drawn(bool can) {
         const std::lock_guard hold(asked.lock);
         asked.drawn = can;
         if (can || !asked.open || asked.have) return;
-        asked.save = asked.screen.saves[asked.screen.cursor].name, asked.have = true;
+        // (Nothing is written over that the player was asked about and hadn't answered: as if they went back.)
+        const PickableSave& at = asked.screen.saves[asked.screen.cursor];
+        asked.save = asked.screen.saving && !at.fresh ? std::string() : at.name, asked.have = true;
     }
     asked.answered.notify_all();
 }

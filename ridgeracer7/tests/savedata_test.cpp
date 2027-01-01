@@ -83,6 +83,7 @@ uint32_t shown_override = 0;
 uint32_t file_answer = 1;
 uint32_t recreate_mode = 0, write_room = 0x1000;
 bool try_nested_load = false;
+bool no_new_save = false;  // the saving list offers what is there alone
 uint64_t nested_result = 0;
 // The core token (kernel_sched.hpp), as the scheduler would see it: held by the calling thread, given up and taken
 // back around a save's disk work.
@@ -102,7 +103,7 @@ void game_function(rr7::Cpu& c, uint32_t target) {
         put32(set + 8, get32(get + 4));
         put32(set + 12, get32(get + 8));
         put32(set + 4, 0);
-        if (get32(get + 4) > 2) {
+        if (no_new_save || get32(get + 4) > 2) {
             put32(set + 0, 4);  // the oldest
             put32(set + 16, 0);
         } else {
@@ -626,7 +627,8 @@ int main() {
         const auto picking = [&](bool saving, const std::string& answer, rr7::PickScreen& shown) {
             uint64_t result = 0;
             std::thread player([&] {
-                for (rr7::PickScreen screen; !rr7::pick_screen(shown) || !shown.id;) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while ((!rr7::pick_screen(shown) || !shown.id) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 rr7::answer_pick_screen(shown.id + 1, answer);
                 rr7::answer_pick_screen(shown.id, "NOT-ON-THE-LIST");
                 if (answer == "nobody") rr7::pick_screen_drawn(false);
@@ -650,6 +652,17 @@ int main() {
               "the replay picked is written over, the others stay");
         check(file(hdd.parent_path() / "save-history" / names[1] / "1" / "DATA.BIN") == other, "and is in the history");
         check(picking(true, "", back) == 1 && file(saves() / names[1] / "DATA.BIN") == "picked over", "backed out: nothing is written");
+        // The only one listed, and no new one offered: written over only once the player has said so.
+        put_text(kPrefix, names[1]);
+        no_new_save = true, payload = "over the only one";
+        rr7::PickScreen only, only_back, leaving;
+        check(picking(true, "", only_back) == 1 && only_back.saves.size() == 1 && file(saves() / names[1] / "DATA.BIN") == "picked over", "the only save is asked about, and backed out of");
+        check(picking(true, names[1], only) == 0 && file(saves() / names[1] / "DATA.BIN") == "over the only one", "and written over when picked");
+        payload = "unasked";
+        check(picking(true, "nobody", leaving) == 1 && file(saves() / names[1] / "DATA.BIN") == "over the only one", "the menu gone as it waits: nothing is written over");
+        rr7::pick_screen_drawn(true);
+        put_text(kPrefix, "BLUS30001REPLAY");
+        no_new_save = false;
         check(picking(false, "nobody", gone) == 0 && read_back == file(saves() / gone.saves.at(gone.cursor).name / "DATA.BIN"), "the menu gone as it waits: the one at the cursor");
     }
     (void)rr7::take_save_note();

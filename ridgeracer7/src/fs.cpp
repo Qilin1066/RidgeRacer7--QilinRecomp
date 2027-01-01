@@ -117,7 +117,7 @@ struct Handle {
     bool readable = true, writable = false, read_only = true;
     bool disc = false;     // one of the disc's own: its drive may go away and come back
     std::vector<std::pair<int64_t, int64_t>> looks;  // of the disc's: its size and time as it was opened (each part's)
-    bool steady = true;    // no one writes to it while it is open (the disc's, and the game's own install of its archive)
+    bool steady = true;    // no one writes to it while it is open (the disc's, and an archive in the game's data folder)
     bool written = false;  // written to since it was opened
     // A file only read from: read by position, straight from the host (read_direct), its place kept here and nothing
     // of the C stream's used but its open file. A seek costs no call of the host's, and a read isn't split at the stream's
@@ -1055,8 +1055,7 @@ void cellFsOpen(Cpu& c) {
     h.read_only = where.read_only;
     h.direct = !writing;
     h.short_name = qilin::utf8_path(h.path.filename());
-    // (The game's own install copies it to the hard disk and reads it there from then on, with nothing read ahead: slower than from the
-    // disc.)
+    // (The game looks for it in its data folder first, then on the disc: read ahead from either.)
     h.archive = !writing && !being_written && path.ends_with("/RR7.DAT");
     h.steady = where.read_only || h.archive;
     store32(out, fd);

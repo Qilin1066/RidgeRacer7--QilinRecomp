@@ -27,9 +27,9 @@
 #include <atomic>
 #include <bit>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
-#include <expected>
 #include <optional>
 #include <map>
 #include <memory>
@@ -85,6 +85,18 @@ public:
 
 private:
     std::vector<uint8_t> bytes_;
+};
+
+// What of a film was damaged, said in the log: the first five times with the film's time, then once more that the rest
+// isn't (a line for each frame of a badly damaged film drowned all else).
+struct DamageLog {
+    unsigned count = 0;
+    void say(const char* what, int64_t time) {
+        if (++count > 5) return;
+        char at[48] = "";
+        if (time >= 0) std::snprintf(at, sizeof at, " at %.1f s by its own clock", double(time) / 90000.0);
+        qilin::rt::log("film: %s%s: left out, the film goes on%s", what, at, count == 5 ? " (what else is damaged isn't logged)" : "");
+    }
 };
 
 // Calls the game's function(arguments...) through its descriptor, on a guest thread of the runtime's.
@@ -365,6 +377,7 @@ struct Es {
     size_t pending_from = 0;
     int64_t pending_pts = kNoTime;     // the PTS of the sound packet whose bytes start at pending_pts_at in `pending`
     size_t pending_pts_at = 0;
+    int header = -1;                   // the third and fourth bytes of the sound frames' headers, the same in every frame
     AVCodecParserContext* parser = nullptr;
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
@@ -386,6 +399,8 @@ struct Demuxer {
     struct Chunk { uint32_t address, size; uint64_t user; };
     std::deque<Chunk> chunks;
     uint64_t user = 0;  // supplemental information for the chunk in progress
+    DamageLog damage;
+    int64_t last_pts = kNoTime;  // the last packet's that had one, for the log
     bool closing = false;
     std::condition_variable changed;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
@@ -409,17 +424,18 @@ uint32_t ring_room(Es& e, uint32_t size) {
 }
 
 // One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
-// if the stream resets while waiting, and copy it under the lock before running the guest callback.
-bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock,
+// if the stream resets while waiting, and copy it under the lock before running the guest callback. One too large for the
+// ring could never be given: it is left out.
+void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock,
            int64_t pts = kNoTime, int64_t dts = kNoTime) {
     if (e.memory_size < 16 || size > e.memory_size - 16) {
-        qilin::rt::log("(film) an access unit of %u bytes exceeds its stream's buffer (%u)", size, e.memory_size);
-        return false;
+        d.damage.say("an access unit larger than its stream's buffer", d.last_pts);
+        return;
     }
     uint32_t at = 0;
     const uint32_t reset = e.resets;
     d.changed.wait(lock, [&] { return d.closing || e.disabled || reset != e.resets || (at = ring_room(e, size)) != 0; });
-    if (d.closing || e.disabled || reset != e.resets) return true;
+    if (d.closing || e.disabled || reset != e.resets) return;
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
     const auto slot = e.next_slot++ % kInfoSlots;
@@ -440,13 +456,12 @@ bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
     lock.unlock();
     callback(cpu, e.callback, d.handle, e.handle, e.message, e.argument);
     lock.lock();
-    return true;
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
 // The packet's PTS and DTS go to the parser with its first bytes, which gives each picture the stamps of the packet it
 // started in.
-bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input,
+void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input,
          int64_t pts = kNoTime, int64_t dts = kNoTime) {
     input.assign(data, size);
     data = input.data();
@@ -459,24 +474,27 @@ bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
         first = false;
         const int used = av_parser_parse2(e.parser, e.parser_context, &out, &out_size, data, static_cast<int>(size), in_pts, in_dts, 0);
         if (used < 0 || static_cast<size_t>(used) > size || (!end && !used && !out_size)) {
-            qilin::rt::log("(film) FFmpeg's MPEG video parser could not consume a film's stream");
-            return false;
+            d.damage.say("video FFmpeg's parser could not take", d.last_pts);
+            return;
         }
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
             const int64_t out_pts = e.parser->pts == AV_NOPTS_VALUE ? kNoTime : e.parser->pts;
             const int64_t out_dts = e.parser->dts == AV_NOPTS_VALUE ? kNoTime : e.parser->dts;
-            if (!found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock, out_pts, out_dts)) return false;
-            if (d.closing || e.disabled || e.resets != reset) return true;
+            found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock, out_pts, out_dts);
+            if (d.closing || e.disabled || e.resets != reset) return;
         }
         if (end && size == 0 && out_size == 0) break;
     }
-    return true;
 }
+
+uint32_t sound_frame_bytes(int header) { return 8 + ((static_cast<uint32_t>(header) & 0x3ffu) + 1) * 8; }
 
 // The sound stream's new bytes, cut into frames with their headers.
 // A packet's PTS belongs to the first frame that starts in it.
-bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock, int64_t pts = kNoTime) {
+// Every frame of a film has the same header. Where one is damaged and the next frame is at its place, the header is put
+// right (the frame's sound is whole); otherwise the next header is looked for, and only what lies before it is left out.
+void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock, int64_t pts = kNoTime) {
     if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
         e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
         e.pending_pts_at = e.pending_pts_at > e.pending_from ? e.pending_pts_at - e.pending_from : 0;
@@ -487,24 +505,34 @@ bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
     const uint32_t resets = e.resets;
     size_t at = e.pending_from;
     while (e.pending.size() - at >= 8) {
-        const uint8_t* f = e.pending.data() + at;
-        if (f[0] != 0x0f || f[1] != 0xd0) {
-            qilin::rt::log("(film) the audio stream is missing its frame header");
-            e.pending.clear();
-            e.pending_from = 0;
-            return false;
+        uint8_t* const f = e.pending.data() + at;
+        const size_t left = e.pending.size() - at;
+        const auto frame_at = [&](size_t i) {  // (one whose header can't be looked at yet may be)
+            return (i >= left || f[i] == 0x0f) && (i + 1 >= left || f[i + 1] == 0xd0);
+        };
+        const int header = f[2] << 8 | f[3];
+        const bool sound = f[0] == 0x0f && f[1] == 0xd0;
+        if (!sound || (e.header >= 0 && header != e.header && !frame_at(sound_frame_bytes(header)))) {
+            const uint32_t usual = e.header >= 0 ? sound_frame_bytes(e.header) : 0;
+            if (usual && left < usual + 2) break;  // (until the next frame's place can be looked at)
+            d.damage.say("a damaged header of a sound frame", d.last_pts);
+            if (usual && frame_at(usual)) {
+                f[0] = 0x0f, f[1] = 0xd0, f[2] = static_cast<uint8_t>(e.header >> 8), f[3] = static_cast<uint8_t>(e.header);
+            } else {
+                size_t next = 1;
+                while (next + 4 <= left && !(f[next] == 0x0f && f[next + 1] == 0xd0 && (e.header < 0 || (f[next + 2] << 8 | f[next + 3]) == e.header))) ++next;
+                at += next;
+                continue;
+            }
         }
-        const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
-        if (e.pending.size() - at < bytes) break;
+        const uint32_t bytes = sound_frame_bytes(f[2] << 8 | f[3]);
+        if (left < bytes) break;
+        e.header = f[2] << 8 | f[3];
         int64_t frame_pts = kNoTime;
         if (e.pending_pts >= 0 && at >= e.pending_pts_at) frame_pts = e.pending_pts, e.pending_pts = kNoTime;
-        if (!found(cpu, d, e, f, bytes, lock, frame_pts)) {
-            e.pending.clear();
-            e.pending_from = 0;
-            return false;
-        }
+        found(cpu, d, e, f, bytes, lock, frame_pts);
         // (Reset meanwhile: what was pending is gone, and `at` is past its end.)
-        if (d.closing || e.disabled || e.resets != resets) return true;
+        if (d.closing || e.disabled || e.resets != resets) return;
         at += bytes;
     }
     if (at == e.pending.size()) {
@@ -512,7 +540,6 @@ bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         at = 0;
     }
     e.pending_from = at;
-    return true;
 }
 
 struct ProgramPacket {
@@ -525,17 +552,46 @@ int64_t pes_time(const uint8_t* p) {
     return (int64_t{(p[0] >> 1) & 7} << 30) | (int64_t{p[1]} << 22) | (int64_t{p[2] >> 1} << 15) | (int64_t{p[3]} << 7) | (p[4] >> 1);
 }
 
-// A valid chunk is dispatched only after every packet has been checked.
-std::expected<void, const char*> program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
+// Where the next packet begins after something damaged: a start code of the program stream's own (0xb9 on, which no MPEG-2
+// video has inside it).
+size_t next_start_code(std::span<const uint8_t> input, size_t from) {
+    for (size_t i = from; i + 4 <= input.size(); ++i)
+        if (!input[i] && !input[i + 1] && input[i + 2] == 1 && input[i + 3] >= 0xb9) return i;
+    return input.size();
+}
+
+// The chunk's packets. What is damaged is left out, up to the next start code, and the rest kept: `bad` is then why and
+// how often. (One damaged packet ended the whole chunk with an error the game only prints: it waited for the chunk for
+// good, the film standing still.)
+struct Damaged {
+    unsigned times = 0;
+    const char* why = nullptr;  // the first
+};
+Damaged program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
     packets.clear();
+    Damaged bad;
+    const auto skip = [&](const char* why) {
+        if (!bad.times++) bad.why = why;
+        input = input.subspan(next_start_code(input, 1));
+    };
+    // (What follows a packet: another, or the chunk's end and its padding. Anything else: the packet's length is damaged.)
+    const auto ends_well = [&](size_t at) {
+        const auto rest = input.subspan(at);
+        if (rest.size() < 4 || be32(rest.data()) >> 8 == 1) return true;
+        return std::ranges::all_of(rest, [](uint8_t byte) { return byte == 0; });
+    };
     while (input.size() >= 4) {
-        if (be32(input.data()) >> 8 != 1) return std::unexpected("missing start code");
+        if (be32(input.data()) >> 8 != 1) {
+            if (ends_well(0)) break;  // (the padding)
+            skip("no start code where a packet should begin");
+            continue;
+        }
         const uint8_t code = input[3];
         if (code == 0xba) {  // pack header (MPEG-2): 14 bytes and its stuffing
-            if (input.size() < 14) return std::unexpected("incomplete pack header");
-            const size_t bytes = 14u + (input[13] & 7);
-            if (bytes > input.size()) return std::unexpected("incomplete pack stuffing");
-            input = input.subspan(bytes);
+            const size_t bytes = input.size() < 14 ? 14 : 14u + (input[13] & 7);
+            if (bytes > input.size()) skip("an incomplete pack header");
+            else if (!ends_well(bytes)) skip("a damaged pack header");
+            else input = input.subspan(bytes);
             continue;
         }
         if (code == 0xb9) {  // the program's end: what the parsers hold is the last access unit
@@ -543,15 +599,23 @@ std::expected<void, const char*> program_packets(std::span<const uint8_t> input,
             input = input.subspan(4);
             continue;
         }
-        if (input.size() < 6) return std::unexpected("incomplete packet length");
-        const size_t length = be16(input.data() + 4);
-        if (length > input.size() - 6) return std::unexpected("packet crosses a chunk boundary");
+        const size_t length = input.size() < 6 ? 0 : be16(input.data() + 4);
+        if (input.size() < 6 || length > input.size() - 6) {
+            skip("a packet longer than its chunk");
+            continue;
+        }
+        if (!ends_well(6 + length)) {
+            skip("a packet of a damaged length");
+            continue;
+        }
         if (code == 0xe0 + (code & 0xf) || code == 0xbd) {
             const auto packet = input.subspan(6, length);
-            if (length < 3 || packet[2] > length - 3) return std::unexpected("incomplete PES header");
-            const auto payload = packet.subspan(3u + packet[2]);
-            if (code == 0xbd && payload.size() < 4) return std::unexpected("incomplete private audio prefix");
-            ProgramPacket p{code, payload};
+            const size_t start = length < 3 ? length + 1 : 3u + packet[2];
+            if (start + (code == 0xbd ? 4 : 0) > length) {
+                skip("a damaged packet header");
+                continue;
+            }
+            ProgramPacket p{code, packet.subspan(start)};
             const unsigned flags = packet[1] >> 6;  // PTS_DTS_flags: 2 a PTS, 3 both
             if (flags >= 2 && packet[2] >= 5) p.pts = pes_time(packet.data() + 3);
             if (flags == 3 && packet[2] >= 10) p.dts = pes_time(packet.data() + 8);
@@ -559,20 +623,16 @@ std::expected<void, const char*> program_packets(std::span<const uint8_t> input,
         }
         input = input.subspan(6 + length);
     }
-    if (std::ranges::any_of(input, [](uint8_t byte) { return byte != 0; }))
-        return std::unexpected("incomplete start code");
-    return {};
+    if (std::ranges::any_of(input, [](uint8_t byte) { return byte != 0; })) skip("an incomplete start code");
+    return bad;
 }
 
-bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
+void demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
                  std::vector<ProgramPacket>& packets, std::vector<std::shared_ptr<Es>>& streams, Unit& parser_input) {
-    const auto parsed = program_packets(input, packets);
-    if (!parsed) {
-        qilin::rt::log("film: %s", parsed.error());
-        return false;
-    }
+    if (const Damaged bad = program_packets(input, packets); bad.times) d.damage.say(bad.why, d.last_pts);
     for (const auto& [code, payload, pts, dts] : packets) {
         if (d.closing) break;
+        if (pts >= 0) d.last_pts = pts;
         // Hold the matching streams while guest callbacks can disable them or change the stream list.
         for (const auto& e : d.es) {
             const bool matches = code == 0xb9 ? e->parser != nullptr : e->id == code && (code != 0xbd || e->sub == payload[0]);
@@ -581,16 +641,11 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            const bool ok = code == 0xbd ? cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock, pts)
-                                        : cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input, pts, dts);
-            if (!ok) {
-                streams.clear();
-                return false;
-            }
+            if (code == 0xbd) cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock, pts);
+            else cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input, pts, dts);
         }
         streams.clear();
     }
-    return true;
 }
 
 // Gives a film thread's guest stack back as it returns (leave_guest_thread), after its lock on g_mutex is let go.
@@ -615,10 +670,10 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
         if (d->closing) return;
         const auto [address, size, user] = d->chunks.front();
         d->user = user;
-        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, streams, parser_input);
+        demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, streams, parser_input);
         if (d->closing) return;
         d->chunks.pop_front();
-        store32(d->message, decoded ? 0 : 1);  // done or fatal input error
+        store32(d->message, 0);  // done
         put64(d->message + 8, user);
         lock.unlock();
         callback(cpu, d->callback, d->handle, d->message, d->argument);
@@ -899,6 +954,9 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     std::vector<Picture> out;
+    DamageLog damage;
+    Picture last(av_frame_alloc());  // the last picture given: again in the place of one that can't be decoded
+    if (!last) fatal("FFmpeg could not allocate the film picture decoder's buffers");
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures) || (d->ending && d->units.empty());
@@ -912,6 +970,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             d->units.pop_front();
         }
         lock.unlock();
+        const int64_t unit_pts = unit ? unit->pts : kNoTime;
         if (!draining) {
             packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
             packet->pts = unit->pts < 0 ? AV_NOPTS_VALUE : unit->pts;
@@ -947,13 +1006,24 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             }
             callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
         }
-        if ((sent < 0 && !(draining && sent == AVERROR_EOF)) ||
-            (sent >= 0 && received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
-            qilin::rt::log("(film) MPEG-2 could not decode a video access unit or drain (%d)", sent < 0 ? sent : received);
-            out.clear();
-            av_frame_unref(frame);
-            if (!draining) avcodec_flush_buffers(d->context);
+        // One picture comes of each access unit once the first has come (the one before it, as they are put in order), and the
+        // game counts them to keep the film's time: a unit that gives none gives the last picture again, or all after it
+        // would be shown too early for the sound. (The decoder keeps the pictures it refers to: those after a damaged one
+        // are made from them as well as can be.)
+        const bool failed = (sent < 0 && !(draining && sent == AVERROR_EOF)) ||
+                            (sent >= 0 && received != AVERROR(EAGAIN) && received != AVERROR_EOF);
+        if (failed) av_frame_unref(frame);
+        if (!draining && out.empty() && last->buf[0]) {
+            damage.say("a picture that can't be decoded", unit_pts);
+            Picture again = take_picture_buffer(*d);
+            if (again && av_frame_ref(again.get(), last.get()) == 0) out.push_back(std::move(again));
+        } else if (failed && out.empty()) {
+            damage.say("a picture that can't be decoded", unit_pts);
             callback(cpu, d->callback, d->handle, 3, kVdecFatal, d->argument);
+        }
+        if (!out.empty()) {
+            av_frame_unref(last.get());
+            (void)av_frame_ref(last.get(), out.back().get());  // (none to be had: no picture to repeat)
         }
         for (Picture& p : out) {
             {
@@ -965,6 +1035,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
         out.clear();
         if (draining) {
             avcodec_flush_buffers(d->context);  // (ready for another sequence)
+            av_frame_unref(last.get());
             {
                 const std::lock_guard end_lock(g_mutex);
                 d->ending = false;
@@ -1325,6 +1396,7 @@ constexpr uint64_t kAdecSequence = 0x80610002u;
 constexpr uint64_t kAdecBusy = 0x80610004u;
 constexpr uint32_t kAtracX = 3;  // the codec type the game opens for its films' sound, with ATRACX's parameters
 constexpr size_t kSoundQueueDepth = 8;
+constexpr size_t kSoundFrameSamples = 2048;  // an ATRAC3plus frame's
 
 struct Pcm {
     std::vector<uint8_t> bytes;  // interleaved big-endian floats
@@ -1385,6 +1457,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     std::vector<Pcm> out;
+    DamageLog damage;
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pcm.size() < kSoundQueueDepth) || (d->ending && d->units.empty());
@@ -1437,13 +1510,20 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
         if (sent < 0 || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
-            qilin::rt::log("(film) ATRAC3plus could not decode an audio access unit (%d)", sent < 0 ? sent : received);
+            damage.say("sound that can't be decoded", unit.pts);
             out.clear();
             av_frame_unref(frame);
             if (d->context) avcodec_flush_buffers(d->context);
-            callback(cpu, d->callback, d->handle, 2, kAdecFatal, d->argument);
-            lock.lock();
-            continue;
+            // Its time in silence: without it all the sound after it came that much too early, and a film whose first frames
+            // are damaged never began (the game waits for the first samples).
+            if (channels_out != 1 && channels_out != 2 && channels_out != 6) {
+                callback(cpu, d->callback, d->handle, 2, kAdecFatal, d->argument);
+                lock.lock();
+                continue;
+            }
+            Pcm silence = take_pcm_buffer(*d);
+            silence.bytes.assign(size_t{4} * channels_out * kSoundFrameSamples, 0);
+            out.push_back(std::move(silence));
         }
         for (Pcm& p : out) {
             {

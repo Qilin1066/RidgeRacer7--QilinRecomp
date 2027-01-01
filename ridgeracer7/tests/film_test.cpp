@@ -113,22 +113,35 @@ void program_stream() {
     stream.insert(stream.end(), audio.begin(), audio.end());
     stream.insert(stream.end(), {0,0,1,0xb9,0});
     std::vector<ProgramPacket> packets;
-    check(program_packets(stream, packets) && packets.size() == 3 && packets[0].payload.size() == 1 &&
+    check(!program_packets(stream, packets).times && packets.size() == 3 && packets[0].payload.size() == 1 &&
           packets[0].payload.front() == 0x42 && packets[1].payload.size() == 5 &&
           packets[1].payload.back() == 0x24 && packets[2].code == 0xb9, "valid ordered film packets");
-    check(!program_packets(std::span(stream).first(4), packets), "pack header checked before reading stuffing length");
-    check(!program_packets(std::span(stream).first(14), packets), "pack stuffing must fit");
-    check(!program_packets(std::span(video).first(5), packets), "packet length must fit");
-    check(!program_packets(std::span(video).first(9), packets), "PES packet must fit");
+    const auto damaged = [&](std::span<const uint8_t> bytes, size_t left) {
+        return program_packets(bytes, packets).times == 1 && packets.size() == left;
+    };
+    check(damaged(std::span(stream).first(4), 0), "pack header checked before reading stuffing length");
+    check(damaged(std::span(stream).first(14), 0), "pack stuffing must fit");
+    check(damaged(std::span(video).first(5), 0), "packet length must fit");
+    check(damaged(std::span(video).first(9), 0), "PES packet must fit");
     auto bad = video;
     bad[8] = 8;
-    check(!program_packets(bad, packets), "PES optional header lies inside its envelope");
+    check(damaged(bad, 0), "PES optional header lies inside its envelope");
     auto bad_audio = audio;
     bad_audio[8] = 2;
-    check(!program_packets(bad_audio, packets), "private audio prefix must lie inside its payload");
+    check(damaged(bad_audio, 0), "private audio prefix must lie inside its payload");
     stream.back() = 1;
-    check(!program_packets(stream, packets), "non-padding bytes cannot end the chunk");
-    check(program_packets(video, packets) && packets.size() == 1 && packets[0].payload.front() == 0x42,
+    check(damaged(stream, 3), "non-padding bytes at the end are left out");
+    stream.back() = 0;
+    // One byte damaged, each there is, of the first packet: all that follows it is still given.
+    for (size_t at = 15; at < 15 + 9; ++at)
+        for (const uint8_t value : {uint8_t{0xff}, uint8_t{0x05}, uint8_t{0}}) {
+            auto hurt = stream;
+            hurt[at] = value;
+            (void)program_packets(hurt, packets);
+            check(packets.size() >= 2 && packets[packets.size() - 2].code == 0xbd && packets[packets.size() - 2].payload.back() == 0x24 &&
+                      packets.back().code == 0xb9, "a damaged packet takes none of those after it along");
+        }
+    check(!program_packets(video, packets).times && packets.size() == 1 && packets[0].payload.front() == 0x42,
           "a new chunk replaces the previous packet list after an error");
 
     const std::array<uint8_t, 1> input{0x42};
@@ -319,15 +332,57 @@ void demux_audio_frames() {
     std::vector<ProgramPacket> packets;
     std::vector<std::shared_ptr<Es>> streams;
     Unit parser_input(nullptr, 0);
-    check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready == 2 && !other->ready && streams.empty(),
+    demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input);
+    check(e->ready == 2 && !other->ready && streams.empty(),
           "route private audio to its substream and release the snapshot after the packet");
+    const auto last_unit = [&](uint32_t back) { return memory + e->unit_addresses[(e->next_slot - back) % kInfoSlots]; };
     auto bad = packet;
     bad[13] = 0;
-    check(!demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input) && e->ready == 2 && e->pending.empty() && streams.empty(),
-          "a malformed audio header fails the chunk without publishing a frame or keeping the corrupt bytes");
+    demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input);
+    check(e->ready == 4 && e->pending.empty() && std::memcmp(last_unit(2), frame.data(), frame.size()) == 0 &&
+              std::memcmp(last_unit(1), frame.data(), frame.size()) == 0,
+          "a damaged frame header with the next frame at its place is put right");
+    // A byte lost: the next frame isn't at its place, and is looked for.
+    bad = packet;
+    bad.erase(bad.begin() + 13);
+    bad[5] = 38;
+    demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input);
+    check(e->ready == 5 && e->pending.empty() && std::memcmp(last_unit(1), frame.data(), frame.size()) == 0,
+          "only the frame that lost a byte is left out");
+    // Damage before any frame was seen whole: the first good one is found by its header alone.
+    e->header = -1;
+    bad = packet;
+    bad[13] = 0;
+    demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input);
+    check(e->ready == 6 && e->pending.empty(), "the first whole frame of a stream is found");
     e->memory_size = 24;
-    check(!demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready == 2 && e->pending.empty() && streams.empty(),
-          "an access unit larger than the stream buffer reports a demux error without waiting for room");
+    demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input);
+    check(e->ready == 6 && e->pending.empty() && streams.empty(),
+          "an access unit larger than the stream buffer is left out without waiting for room");
+    // The worker, given a chunk with a damaged packet before a good one: the chunk is done (0), or the game waits for good.
+    e->memory_size = 4096;
+    auto chunk = packet;
+    chunk[4] = 0xff;
+    chunk.insert(chunk.end(), packet.begin(), packet.end());
+    std::memcpy(memory + 0x25000, chunk.data(), chunk.size());
+    d->callback = 2;
+    d->message = 0x24000;
+    d->chunks.push_back({0x25000, static_cast<uint32_t>(chunk.size()), 7});
+    const uint32_t before = e->ready;
+    unsigned done = 0;
+    descriptor_hook = [&](Cpu& c, uint32_t function) {
+        if (function != 2) return;
+        check(load32(static_cast<uint32_t>(c.r[4])) == 0, "a damaged chunk is answered as done");
+        ++done;
+        const std::lock_guard closing(g_mutex);
+        d->closing = true;
+    };
+    lock.unlock();
+    run_decoder_worker = true;
+    demuxer_thread(d);
+    run_decoder_worker = false;
+    lock.lock();
+    check(done == 1 && e->ready == before + 2, "the frames after the damaged packet are given");
     descriptor_hook = nullptr;
     g_es.clear();
     g_demuxers.clear();
@@ -402,15 +457,28 @@ void real_pamf(const std::filesystem::path& path) {
     c.r[3] = reader; c.r[4] = out; c.r[5] = 24;
     cellPamfReaderGetStreamInfo(c);
     check(c.r[3] == kOk && memory[out] != 0 && rr7::be16(memory + out + 10) > 0, "read real MPEG-2 picture metadata");
-    std::vector<uint8_t> first_packs(2048 * 512);
+    std::vector<uint8_t> first_packs(2048 * 4096);
     check(bool(file.read(reinterpret_cast<char*>(first_packs.data()), static_cast<std::streamsize>(first_packs.size()))),
           "read representative real PES packs");
     std::vector<ProgramPacket> packets;
-    check(program_packets(first_packs, packets) && !packets.empty(), "validate representative real PES structures");
+    check(!program_packets(first_packs, packets).times && !packets.empty(), "validate representative real PES structures");
+    const std::vector<ProgramPacket> first(packets);
+    // All of it, in the game's own chunks: nothing in a whole film may be taken for damage.
+    {
+        std::vector<uint8_t> chunk(65536);
+        file.clear();
+        file.seekg(2048);
+        size_t chunks = 0;
+        while (file.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size())) || file.gcount() > 0) {
+            check(!program_packets(std::span(chunk).first(static_cast<size_t>(file.gcount())), packets).times, "a whole film has no damaged packet");
+            ++chunks;
+        }
+        std::printf("%zu chunks of %s whole\n", chunks, path.filename().string().c_str());
+    }
     g_readers.clear();
 
     std::vector<uint8_t> stream;
-    for (const auto& pack : packets)
+    for (const auto& pack : first)
         if (pack.code == 0xe0) stream.insert(stream.end(), pack.payload.begin(), pack.payload.end());
     const size_t input_bytes = stream.size();
     check(input_bytes > 0, "read video bytes from the real PAMF");
@@ -425,7 +493,7 @@ void real_pamf(const std::filesystem::path& path) {
           "open the real MPEG-2 parser and decoder");
     size_t offset = 0;
     unsigned frames = 0;
-    for (unsigned attempts = 0; attempts < 4096 && offset < input_bytes && frames < 6; ++attempts) {
+    for (unsigned attempts = 0; attempts < 65536 && offset < input_bytes && frames < 200; ++attempts) {
         AVPacket packet{};
         const int used = av_parser_parse2(parser.get(), context.get(), &packet.data, &packet.size,
                                          stream.data() + offset, static_cast<int>(input_bytes - offset),
@@ -437,6 +505,7 @@ void real_pamf(const std::filesystem::path& path) {
             continue;
         }
         check(avcodec_send_packet(context.get(), &packet) == 0, "send a real MPEG-2 access unit");
+        const unsigned before = frames;
         while (avcodec_receive_frame(context.get(), decoded.get()) == 0) {
             check(decoded->format == AV_PIX_FMT_YUV420P && decoded->buf[0], "real MPEG-2 planes are reference counted");
             const auto* source = decoded->data[0];
@@ -456,6 +525,7 @@ void real_pamf(const std::filesystem::path& path) {
             av_frame_unref(queued.get());
             ++frames;
         }
+        check(!before || frames == before + 1, "each access unit after the first picture gives one picture");
     }
     check(frames > 0, "decode a sequence of real MPEG-2 pictures");
     std::printf("decoded %u real MPEG-2 pictures from %s\n", frames, path.filename().string().c_str());
@@ -716,15 +786,18 @@ void corrupt_film_audio() {
     const std::array<uint8_t, 72> unit{0x0f, 0xd0, 0x48, 7, 0, 0, 0, 0, 0xff};
     decoder->units.emplace_back(unit.data(), unit.size());
     g_sound.emplace(decoder->handle, decoder);
-    unsigned done = 0, errors = 0;
+    unsigned done = 0, given = 0;
     descriptor_hook = [&](Cpu& cpu, uint32_t function) {
         check(function == 2 && cpu.r[3] == decoder->handle, "film audio keeps its callback descriptor");
         if (cpu.r[4] == 0) {
             ++done;
             return;
         }
-        check(cpu.r[4] == 2 && cpu.r[5] != 0 && decoder->pcm.empty(), "corrupt film audio reports failure without producing PCM");
-        ++errors;
+        check(cpu.r[4] == 1 && decoder->pcm.size() == 1, "film audio that can't be decoded still gives samples, and no error");
+        const auto& bytes = decoder->pcm.front().bytes;
+        check(bytes.size() == size_t{2048} * 2 * 4 && std::ranges::all_of(bytes, [](uint8_t v) { return v == 0; }),
+              "a frame's length of silence keeps the sound after it in time");
+        ++given;
         const std::lock_guard lock(g_mutex);
         decoder->closing = true;
     };
@@ -732,9 +805,72 @@ void corrupt_film_audio() {
     sound_thread(decoder);
     run_decoder_worker = false;
     descriptor_hook = nullptr;
-    check(done == 1 && errors == 1, "a rejected audio unit is released and reported once");
+    check(done == 1 && given == 1, "a rejected audio unit is released and replaced once");
     avcodec_free_context(&decoder->context);
     g_sound.erase(decoder->handle);
+}
+
+// Three pictures of grey and, between them, one that is damaged: a picture comes for every unit but the one FFmpeg holds
+// back to put them in order.
+void damaged_film_picture() {
+    using namespace rr7;
+    std::vector<uint8_t> unit;
+    unsigned held = 0, bits = 0;
+    const auto put = [&](uint32_t value, unsigned count) {
+        while (count--) {
+            held = held << 1 | (value >> count & 1);
+            if (++bits % 8 == 0) unit.push_back(static_cast<uint8_t>(held));
+        }
+    };
+    const auto align = [&] { while (bits % 8) put(0, 1); };
+    const auto start = [&](uint8_t code) { align(), put(1, 24), put(code, 8); };
+    start(0xb3);                                                         // sequence: 16 by 16, 4:3, 29.97 a second
+    put(16, 12), put(16, 12), put(2, 4), put(4, 4), put(1000, 18), put(1, 1), put(20, 10), put(0, 3);
+    start(0xb5), put(1, 4), put(0x48, 8), put(1, 1), put(1, 2), put(0, 2), put(0, 2), put(0, 12), put(1, 1), put(0, 8), put(0, 1), put(0, 7);
+    start(0x00), put(0, 10), put(1, 3), put(0xffff, 16), put(0, 1);       // an I picture
+    start(0xb5), put(8, 4), put(0xffff, 16), put(0, 2), put(3, 2), put(0, 1), put(1, 1), put(0, 5), put(1, 1), put(1, 1), put(0, 1);
+    start(0x01), put(4, 5), put(0, 1), put(1, 1), put(1, 1);              // a slice of one macroblock, intra
+    for (int block = 0; block < 4; ++block) put(0b100, 3), put(0b10, 2);  // no change of the DC value, the block's end
+    for (int block = 0; block < 2; ++block) put(0b00, 2), put(0b10, 2);
+    align();
+    auto hurt = unit;  // its picture's type made one there is none of
+    const std::array<uint8_t, 4> picture_start{0, 0, 1, 0};
+    const auto at = std::search(hurt.begin(), hurt.end(), picture_start.begin(), picture_start.end());
+    check(at != hurt.end(), "the fixture has a picture header");
+    *(at + 5) = static_cast<uint8_t>(*(at + 5) & ~0x38);
+
+    auto decoder = std::make_shared<Decoder>();
+    decoder->handle = 8;
+    decoder->callback = 2;
+    const auto* codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
+    decoder->context = avcodec_alloc_context3(codec);
+    check(decoder->context && avcodec_open2(decoder->context, codec, nullptr) == 0, "open the film video decoder");
+    g_decoders[decoder->handle] = decoder;
+    for (const auto* bytes : {&unit, &unit, &hurt, &unit}) {
+        decoder->units.emplace_back(bytes->data(), bytes->size());
+        ++decoder->pending_units;
+    }
+    decoder->ending = true;
+    unsigned pictures = 0, errors = 0;
+    descriptor_hook = [&](Cpu& cpu, uint32_t) {
+        const std::lock_guard lock(g_mutex);
+        if (cpu.r[4] == 1) {
+            check(decoder->pictures.size() == 1 && decoder->pictures.front()->width == 16 && decoder->pictures.front()->buf[0],
+                  "a whole picture each time");
+            decoder->pictures.clear();
+            ++pictures;
+        }
+        errors += cpu.r[4] == 3;
+        if (cpu.r[4] == 2) decoder->closing = true;
+    };
+    run_decoder_worker = true;
+    decoder_thread(decoder);
+    run_decoder_worker = false;
+    descriptor_hook = nullptr;
+    avcodec_free_context(&decoder->context);
+    g_decoders.erase(decoder->handle);
+    std::printf("four units, one damaged: %u pictures, %u errors\n", pictures, errors);
+    check(pictures == 4 && errors == 0, "a damaged picture's place is taken by the one before it");
 }
 
 void rejected_film_video() {
@@ -871,6 +1007,7 @@ int main(int argc, char** argv) {
     sound_sequence_format();
     corrupt_film_audio();
     rejected_film_video();
+    damaged_film_picture();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

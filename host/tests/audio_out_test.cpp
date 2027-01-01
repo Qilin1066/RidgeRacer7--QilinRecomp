@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "qilin/host/audio.hpp"
+#include "qilin/host/device_names.hpp"
 
 namespace {
 int g_failures = 0;
@@ -90,9 +91,20 @@ void paced_counts() {
 }
 }  // namespace
 
+// A device chosen by name, after Windows has given it the number of another port.
+void names() {
+    using qilin::host::find_device;
+    const std::vector<std::string> now{"Speakers (Realtek(R) Audio)", "Headset (2- Pad Audio)", "Headphones (Pad Audio)", "Line (3- Box)", "Line (4- Box)"};
+    check(find_device(now, "Headphones (Pad Audio)") == 2 && find_device(now, "Line (4- Box)") == 4, "a device by its very name");
+    check(find_device(now, "Headset (Pad Audio)") == 1 && find_device(now, "Headset (3- Pad Audio)") == 1, "one that came back in another port");
+    check(find_device(now, "Line (Box)") == now.size() && find_device(now, "Headset (Box)") == now.size() && find_device({}, "Headset") == 0,
+          "two that fit, and none: no device");
+}
+
 int main() {
     using qilin::host::AudioOut;
     volume();
+    names();
     paced_counts();
     constexpr size_t kBlock = 256, kPrime = 1024;
     const std::vector<int16_t> block(kBlock * 2, 1000);
@@ -321,6 +333,58 @@ int main() {
             out.put(block.data(), kBlock);
             check(out.playing() && out.take_notes().empty(), "a late removal event leaves the replacement device alone");
         }
+    }
+    {
+        // Another device asked for while the game plays; and a long pause, in which there is none.
+        const std::vector<std::string> devices = AudioOut::playback_devices();
+        check(!devices.empty(), "the dummy device has a name");
+        AudioOut out(48000);
+        out.put(block.data(), kBlock, kPrime);
+        bool silent = false;
+        const auto play_until = [&](auto done) {
+            for (const Uint64 end = SDL_GetTicks() + 10'000; SDL_GetTicks() < end; SDL_Delay(5)) {
+                if (done()) return true;  // (asked once: what is told is told only once)
+                out.put(block.data(), kBlock);
+                silent |= !out.playing();
+            }
+            return false;
+        };
+        std::string line;
+        check(play_until([&] { return !(line = out.take_device_line()).empty(); }) && line.find(devices[0]) != std::string::npos &&
+                  line.find("48000 Hz") != std::string::npos,
+              "what is played on is told, by its name and rate");
+        check(out.take_device_line().empty(), "once");
+        out.set_device(devices[0]);
+        check(out.changing() && play_until([&] { return !out.changing() && out.device() == devices[0]; }), "another device is gone over to");
+        check(!silent, "the one before it plays on until then");
+        check(play_until([&] { return !out.take_device_line().empty(); }), "and the new one is told");
+        out.set_device("A device that isn't there");
+        check(play_until([&] { return !out.changing() && out.device().empty(); }) && !silent, "one that isn't there: the system's default");
+        out.take_notes();
+        out.rest();
+        check(!out.playing() && !out.queue_depth(), "at rest no device is open");
+        out.put(block.data(), kBlock, kPrime);
+        check(play_until([&] { return out.playing(); }) && out.take_notes().empty(), "the next put opens it again, and nothing was wrong");
+        out.take_paced_stats();
+        check(play_until([&] { return out.take_paced_stats().pulls > 0; }), "and it plays");
+    }
+    {
+        // SDL waits for two of the card's buffers, and for its thread, as it closes one (a quarter of a second here): the put
+        // that finds its device gone doesn't.
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "8192");
+        Uint64 fastest = UINT64_MAX;
+        for (int i = 0; i < 3; ++i) {
+            AudioOut out(48000);
+            out.put(block.data(), kBlock, kPrime);
+            SDL_Delay(20);
+            out.device_removed(out.stream_device_for_test());
+            const Uint64 from = SDL_GetTicks();
+            out.put(block.data(), kBlock);
+            fastest = std::min(fastest, SDL_GetTicks() - from);
+        }
+        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+        std::printf("     the put that lost its device: %d ms\n", static_cast<int>(fastest));
+        check(fastest < 50, "a put doesn't wait for a device to close");
     }
     {
         // SDL opens a new default device with the old one held, for as long as that takes (a Bluetooth headset): the mixer

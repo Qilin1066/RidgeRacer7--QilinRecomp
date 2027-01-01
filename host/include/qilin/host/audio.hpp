@@ -49,6 +49,17 @@ public:
     // On the playback device by that name (SDL's), or the system's default where it's empty or not there now. With
     // no playback device at all it is silent (playing() is false) and tries again every three seconds.
     explicit AudioOut(unsigned rate, const std::string& device = {});
+    // Another device, by its name ("" for the system's default), from the next put on: opened on a thread of its own, the one
+    // in use playing on until it has. One that isn't there, or won't open: the system's default, as at the start.
+    void set_device(const std::string& name);
+    // Whether a device is being opened or about to be.
+    bool changing() const { return change_ || opening_ != nullptr; }
+    // For a long pause: the device is closed (an open one, though silent, keeps a computer from sleeping and a wireless
+    // headset or a phone's sound awake), and opened again at the next put.
+    void rest();
+    // What is played on, whenever that is new (opened, or moved to by the system): its name, rate, channels and buffer, for
+    // the log. Empty otherwise.
+    std::string take_device_line();
     // Whether there is a device playing what is put. While there is none, queued_frames() is 0 and means nothing.
     bool playing() const { return stream_ != nullptr; }
     // What happened to the output since the last call, for the log: no device, one lost, one found again.
@@ -134,7 +145,9 @@ public:
 
 private:
     struct Opening;  // a device being opened, on a thread of its own once the game plays (audio.cpp)
-    void open_aside(bool named_only);
+    enum class OpenFor : uint8_t { nothing_plays, named_is_back, another_asked_for };
+    void open_aside(OpenFor why);
+    void close_stream();
     bool take_opened();
     bool adopt(Opening& opening);
     bool start_audio();
@@ -150,6 +163,7 @@ private:
     SDL_AudioStream* stream_ = nullptr;  // null while there is no device to play on
     bool audio_up_ = false;   // SDL's audio subsystem is started (and is this object's to stop)
     bool fallback_ = false;   // the device asked for by name was lost (or not there): the default until it is back
+    bool change_ = false;     // another device was asked for (set_device) and isn't being opened yet
     bool warned_ = false;     // having no device was said (once, until one plays again)
     bool fresh_ = true;       // the stream was just opened: its queue is still to be primed
     unsigned silent_ = 0;     // looks in a row that found the card not asking
@@ -169,6 +183,8 @@ private:
     std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;
     std::unique_ptr<Opening> opening_;
+    struct Closing;  // a stream being closed, on a thread of its own (audio.cpp)
+    std::vector<std::unique_ptr<Closing>> closing_;
     size_t device_frames_ = 0;
     std::array<int16_t, 2> last_{};  // the last frame put
     bool started_ = false;

@@ -178,6 +178,8 @@ int main() {
     check(reaches(d, h::kPadY), "a second controller is read, the first idle");
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
     check(reaches(d, h::kPadY | h::kPadA), "both controllers' buttons together");
+    // (A controller's first press is compared with the others' for a moment: Steam's second self of one takes no place.)
+    for (int i = 0; i < 20; ++i) d.poll(), SDL_Delay(5);
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, 8000);    // inside the dead zone
     SDL_SetJoystickVirtualAxis(jo, SDL_GAMEPAD_AXIS_LEFTX, 32767);  // all the way
     bool pushed = false;

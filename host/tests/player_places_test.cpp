@@ -166,6 +166,19 @@ int main() {
         for (uint64_t now = 2000; now < 2200; now += 8) p.held(b, 1, now);
         check(p.player(b) == 1, "an empty place is taken by a press");
     }
+    {
+        // The game stands still for a second right after the press (it loads).
+        PlayerPlaces p = two();
+        p.held(a, 1, 1000), p.held(b, 0, 1000), p.held(a, 0, 1500), p.held(b, 2, 1500);
+        p.held(a, 0, 2500), p.held(b, 0, 2500);
+        check(p.player(a) == 1 && p.player(b) == 2, "a press before a stall still makes a player");
+    }
+    {
+        PlayerPlaces p = two();
+        p.held(a, 1, 1000), p.held(b, 1, 1010);
+        p.held(a, 0, 2500), p.held(b, 0, 2500);
+        check(p.player(b) == 0, "and one that was another's too still doesn't");
+    }
     std::printf("player places: %s\n", failures ? "FAILED" : "passed");
     return failures ? 1 : 0;
 }

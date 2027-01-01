@@ -47,6 +47,7 @@ public:
     }
     void disconnected(uint32_t id) {
         std::erase_if(pads_, [&](const Pad& p) { return p.id == id; });
+        std::erase_if(presses_, [&](const Press& p) { return p.id == id && !p.looked_at; });
         for (Pad& p : joined_) {
             if (p.id != id) continue;
             p.id = 0;
@@ -76,11 +77,16 @@ public:
     void held(uint32_t id, uint32_t buttons, uint64_t now_ms) {
         const auto pad = std::find_if(pads_.begin(), pads_.end(), [&](const Pad& p) { return p.id == id; });
         if (pad == pads_.end()) return;
-        std::erase_if(presses_, [&](const Press& p) { return now_ms > p.at + 4 * kTogetherMs; });
+        // (None while one is still to be looked at, and may have to be told from them: after a long stall, a loading screen's,
+        // the first press of the one who joins was forgotten.)
+        if (std::all_of(presses_.begin(), presses_.end(), [](const Press& p) { return p.looked_at; }))
+            std::erase_if(presses_, [&](const Press& p) { return now_ms > p.at + 4 * kTogetherMs; });
         const uint32_t pressed = buttons & ~std::exchange(pad->held, buttons);
         const auto own = std::find_if(joined_.begin(), joined_.end(), [&](const Pad& p) { return p.id == id; });
         // (The first there is has its place at once, and one that plays has nothing to gain.)
         if (pad->wheel || joined_.empty() || (own != joined_.end() && plays(own))) {
+            for (Press& p : presses_)
+                if (p.id == id) p.looked_at = true;
             if (pressed) presses_.push_back({id, pressed, now_ms, true}), pad->echoes = 0, used(id);
             return;
         }

@@ -124,11 +124,11 @@ uint64_t lw(const char* name, std::initializer_list<uint64_t> arguments) { retur
 // A guest thread of the test's: a host thread the scheduler knows, holding a token (unless `take` is false) while `body` runs.
 std::thread guest(uint32_t id, int32_t priority, std::function<void()> body, bool take = true) {
     rr7::SchedThread* const sched = rr7::new_sched_thread(id, priority);
-    return std::thread([id, sched, body = std::move(body), take] {
+    return std::thread([id, sched, run = std::move(body), take] {
         thread_id = id;
         rr7::bind_sched_thread(sched);
         if (take) rr7::take_core();
-        body();
+        run();
         rr7::end_sched_thread();
     });
 }

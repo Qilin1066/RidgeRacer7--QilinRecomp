@@ -84,6 +84,7 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 - **A button does nothing:** settings, Controls, **Test the controllers** shows what the controller sends and which of the game's buttons it presses.
 - **The car pulls to one side:** the same page shows a stick that doesn't rest in the middle. Raise the stick's dead zone.
+- **A wheel's pedals do the wrong thing, or nothing:** **Set the pedals** on the same page, and press each as it asks. **Turn for full lock** there sets how far the wheel has to be turned.
 - **No rumble:** the game was made before the DualShock 3 and never asks for it.
 - **"but this account may not read it" (Linux):** install your distribution's `steam-devices` package, then connect the controller again.
 

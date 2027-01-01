@@ -4,6 +4,131 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
+
+### Added
+
+- Replays are picked from a list, as on the console, and writing over one asks first.
+- The game's own messages and questions are shown over its picture, in Japanese, Korean, Chinese and Russian letters too, and can be answered with the controller.
+- A save from your phone or another computer can be brought in as a .zip: put it in the data folder and choose it under Save recovery, which says how old each of the two is. The save it replaces is kept.
+- Save recovery keeps the last save of an earlier day and of an earlier week too, lists saves set aside as damaged, and shows how far each one had got.
+- American and Japanese releases: if you have no save yet and RPCS3 has one, Save recovery offers a copy of it.
+- Steering wheels: show the game which pedal is which by pressing them, also pedals with a plug of their own, and choose how far to turn for full lock.
+- Another sound device is taken at once, without starting the game again.
+- "Play a sound" lets you hear the sound settings, also while the game is paused.
+- The console's clock can follow the computer's time zone, with its summer time; a time zone of your own is chosen as UTC-5:00 and the like.
+- The run's notices can be read again on the settings menu's Game page.
+- A controller that disconnects or runs low is told of over the picture, by its name.
+- When two begin to play, the game says whose controller is whose.
+- If the game shows no new picture for half a minute, it says so on the screen, with where its log is.
+- A game that vanished without an error is mentioned at the next start, and its log is kept.
+- Windows: locking the computer, switching users or losing a remote connection pauses the game, as sleep does ("Pause when the computer sleeps or is locked").
+- Launcher 49: "Save a report" (under More, and where a build or the game failed) packs the logs at any time, not only right after a crash, with those kept of the last failed run and build.
+- The launcher's More page shows what saved reports take on the disk, with a button to remove them.
+- Android: a copy of the disc that was cut off goes on with one button.
+
+### Changed
+
+- With pictures drawn between the game's own, each is shown when it is due, not up to a millisecond late, and a late one of the game's no longer shifts those after it.
+- With vertical sync on a display above 240 Hz (280, 300, 360, 500, 540 Hz), every picture in between is shown for the same time.
+- F3 shows the game's own frame rate beside the one with the pictures in between.
+- On a Windows or Mac computer running on its battery with the battery saver (low power mode) on, the game draws no pictures in between.
+- Minimised, the game no longer draws pictures nobody sees, and the screen may turn off.
+- The frame times of F3 and F9 start afresh when a picture setting changes, and no longer count the time the game was minimised or paused.
+- Screenshots are much smaller files. So is an F9 report at a high render resolution, and the game no longer stands still as its pictures are taken.
+- With a texture pack on, the textures it doesn't replace take as little graphics memory as without one.
+- A texture pack's pictures come in over a few frames instead of all in one, and the newest asked for come first.
+- Turning off the pictures in between gives their graphics memory back after a few seconds.
+- After the graphics driver has stopped twice, the game also leaves out the pictures in between, to keep going, and the menu names everything it leaves out.
+- B (Circle) goes back everywhere in the settings menu: out of a question or list first, then to the game. Start, Escape and Android's Back do the same.
+- LB and RB turn the settings menu's pages.
+- The settings menu names the buttons of the controller in your hands: L1, ZL, Share, Options.
+- A wheel's buttons and D-pad work the settings menu; the wheel itself and its pedals don't.
+- "Test the controllers" shows a steering wheel's turn and pedals as the game gets them, and no longer takes a turned wheel for a worn stick.
+- The settings menu, notices and F3 are larger on a 4K screen whose system reports no scale; a size you set stays.
+- The menu says which quick picture choice is in force, which changes wait for the next start, and which display or sound device isn't connected.
+- A control left without a key is named as another takes its key.
+- Another display chosen by mistake goes back by itself after 15 seconds.
+- The explanations in the menu are easier to read over a bright picture.
+- A sound kept off from the last time is said at the start.
+- The settings file also takes on and off, and yes and no.
+- On the keyboard, of left and right held together the one pressed last counts.
+- The sound device is closed after five minutes of pause, so a wireless headset can go to sleep; it comes back with the game.
+- Names show Polish, Czech, Turkish, Korean and simplified Chinese letters, from the console's own fonts. A character that no font has, such as an emoji, is a question mark, and the rest of the line stays in its place.
+- The game's message about PlayStation Network says that there is no online play here and nothing to repair.
+- A replay that can't be loaded is named.
+- Music and films cut short in your copy of the disc are named when the game starts, and so is a font file cut short, where the game ran without any text.
+- Without a graphics driver, the game says in plain words what to install.
+- "Copy details for a report" and F9 name the disc, the computer, the controllers and the notices of this run. F9's logs no longer name the folders your game, your data and your RPCS3 are in.
+- The log has the time since the start before each line. It names the sound device that plays, the graphics memory in use, and what was drawn when a graphics driver stopped.
+- Reports of a crash or a freeze say much more: threads by name, what each waits for, what the graphics wait for, and the computer's kinds of cores.
+- A report saved in the launcher names the graphics card and its driver and holds the start of long logs as well as their end. It takes your home folder's name out in more places, and the folders your game, your data and your RPCS3 are in. Look through it before you send it.
+- "Copy the message" in the launcher names its version and the system.
+- "Choose your game folder" in the launcher opens a chooser for folders, with "Choose your disc image" beside it for an image. A folder that holds only a disc image gets the advice to choose the image.
+- After a folder is refused, the launcher's "Check again" looks at it again once you have added what was missing.
+- What the launcher says about your game folder or disc image is in German, French, Spanish and Italian too.
+- Started with `--play` (Steam, a frontend), the launcher starts the game by itself once an update is built, and keeps `--play` and the game's options when it updates itself.
+- While the game folder is read at the start, as a network drive can need, the launcher shows how far it is. Setting up from Recomp Launcher or a terminal shows it for a move of the big files, which can be stopped.
+- The launcher says when compiled files couldn't be kept because their drive is full, and which drive is short of room for an update.
+- A failed secure connection, a Vulkan that doesn't start and a launcher inside a Flatpak get advice that fits them.
+- "Play on iPad" copies the PS3's fonts with the game.
+- iPad and iPhone: a fault in the game is told at the next start, and a game folder with something missing says what is missing.
+- Android: the folder above the game's can be chosen too, and the console's updater is no longer copied.
+- Android: a disc folder without its music, a film or RR7.DAT is refused before anything is copied, and the missing file is named.
+- Android: the app says when the PS3's fonts have to be copied into the folder by hand.
+- Android: a backup of the saves is checked before it is said to be made.
+
+### Fixed
+
+- A backup or cloud program holding an old copy of a save no longer stops the game from saving.
+- A save the disk refused is written as soon as it can be, at the latest when you quit.
+- If the drive with your saves is away for a moment, the game says so and never starts anew over your progress.
+- If the drive with the game's files goes away, the game waits for it and goes on once it is back.
+- A copy of the disc with RR7.DAT split in parts (.66600, .66601) is played as it is.
+- Files that Windows and macOS leave in the folder no longer push downloaded music and stickers off the game's list.
+- Disc images without the console's system update are taken, and a short read error no longer ends the unpacking.
+- Windows: a data folder deep in other folders can be saved to.
+- Quitting always ends the program, within 20 seconds, even if the graphics driver no longer answers; a save being written is finished first.
+- The game's sound stops as its window closes, instead of playing on while the last files are written.
+- Started again right after quitting, the game waits for the last run to finish writing its files, with a small window that says so, instead of saying that it is already running.
+- Windows: the game and its log no longer stop when text is selected in its console window.
+- Where the computer refuses the game one more thread, a race goes on with those it has, and the game asks again.
+- At 3x and 4x the glow and the cars' reflections no longer shimmer: thin lights count whole as the picture is made smaller for them.
+- On a graphics card short of memory the game goes on where it ended: kept vertices, pictures in between and single draws too large for it are given up first.
+- The game no longer ends when the graphics driver has no memory for a picture, or for a shader, for a moment.
+- Large texture packs no longer fill the graphics card's memory over a session: textures unused for long are let go of by their size too.
+- The pipelines made while playing are noted on the disk as the game runs, so a game that ended by force doesn't make them anew.
+- "Original" keeps the picture smooth: its lines are even on screens that aren't 1080p.
+- "Move to display" works on a maximised window.
+- The game remembers its window's place and size when it is closed in full screen, maximised or minimised.
+- A window that reaches a little past the edge of the screen, or lies across two screens, opens where it was left, and keeps the size it was given.
+- On a screen scaled to 150% or 200% in Windows, the first window opens as large as it should, with room for the settings menu.
+- In full screen on a display that is switched off and on again, the game goes back to it.
+- Half-written F9 reports, left by a run that ended in the middle of one, are removed.
+- A film with a damaged place plays on, its sound and picture together, where it could stand still.
+- A damaged place in a music file is a moment of silence. The music ended there for the rest of the race.
+- Music loops cleanly: the start of a loop sounds as it does in the music played straight through.
+- No more click where a moment of sound was missing.
+- A sound device you chose is found again after it was plugged into another port.
+- A headset switched off while you play no longer holds up the sound as it goes.
+- Notices show in front of the open settings menu, and several at once; a second one took the first away unread.
+- Closing the settings menu with a button held no longer holds back the other buttons.
+- The settings menu takes no controller's presses while another window is in front.
+- Keyboards other than the American one show the right names for their keys.
+- A steering wheel's two buttons for R2 and L2 work, so the nitrous is there in every configuration; the wheel's other buttons can be set in the controls.
+- Steering wheels that report nothing until they are first touched no longer start with their pedals read as held down.
+- A controller or wheel that another program was holding as the game started is tried again, also when you open the settings' page for controllers.
+- A spare controller that falls asleep no longer pauses the race.
+- Linux: a controller your account may not read is named in the settings also while a wheel or another controller is connected.
+- Touch: a thumb that lands beside the gas takes it as it slides there, and steering goes all the way when the thumb wanders up or down.
+- Phones that list a controller that isn't there show the touch controls.
+- Android: restoring saves puts the ones it replaces into Save recovery, and refuses another game's.
+- Android: a game that the system closed for want of memory says so on more phones.
+- Android: with another window in front, the triggers bring the game back as the other buttons do.
+- Play in the launcher says when the game folder's drive isn't connected and offers to look again, instead of starting a game that stops at once.
+- The launcher's window fits small screens with a large scale, such as handhelds.
+- Ctrl+V of a path that isn't there says so in the launcher.
+
 ## [0.20.0] - 2027-01-01
 
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.

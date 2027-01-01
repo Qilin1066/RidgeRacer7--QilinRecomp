@@ -57,7 +57,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has; with force feedback, the game's own, where its driver offers it
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
-In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The widescreen layout is selected at launch.
+In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The widescreen layout changes at once too.
 
 **Something wrong?** [docs/troubleshooting.md](docs/troubleshooting.md) lists what the launcher and the game say, and what helps.
 

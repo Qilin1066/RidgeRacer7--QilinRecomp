@@ -107,9 +107,9 @@ bool GuestThread::start(std::function<void()> fn, int most, int& error) {
     }
     // Microsoft's runtime keeps the terminate handler per thread, so the new thread takes its maker's: an exception
     // nothing catches is then reported from a guest thread as from the first one.
-    auto arg = std::make_unique<std::function<void()>>([handler = std::get_terminate(), fn = std::move(fn)] {
+    auto arg = std::make_unique<std::function<void()>>([handler = std::get_terminate(), run = std::move(fn)] {
         std::set_terminate(handler);
-        fn();
+        run();
     });
 #if defined(_WIN32)
     uintptr_t h = 0;

@@ -355,8 +355,15 @@ int main() {
                   line.find("48000 Hz") != std::string::npos,
               "what is played on is told, by its name and rate");
         check(out.take_device_line().empty(), "once");
+        out.take_notes();
+        std::vector<uint32_t> played_on{out.stream_device_for_test()};
+        const auto look = [&] {
+            if (const uint32_t on = out.stream_device_for_test(); on && on != played_on.back()) played_on.push_back(on);
+        };
         out.set_device(devices[0]);
-        check(out.changing() && play_until([&] { return !out.changing() && out.device() == devices[0]; }), "another device is gone over to");
+        check(out.changing() && play_until([&] { return look(), !out.changing() && out.device() == devices[0]; }), "another device is gone over to");
+        for (const Uint64 end = SDL_GetTicks() + 200; SDL_GetTicks() < end; SDL_Delay(5)) out.put(block.data(), kBlock), look();
+        check(played_on.size() == 2 && out.take_notes().empty(), "opened once, with no word of playing again");
         check(!silent, "the one before it plays on until then");
         check(play_until([&] { return !out.take_device_line().empty(); }), "and the new one is told");
         out.set_device("A device that isn't there");
@@ -368,6 +375,24 @@ int main() {
         check(play_until([&] { return out.playing(); }) && out.take_notes().empty(), "the next put opens it again, and nothing was wrong");
         out.take_paced_stats();
         check(play_until([&] { return out.take_paced_stats().pulls > 0; }), "and it plays");
+    }
+    {
+        // A device unplugged after it was opened and before it is played on (the game paused between the two): SDL says so
+        // once, and it is left for the default.
+        AudioOut out(48000);
+        out.put(block.data(), kBlock, kPrime);
+        const uint32_t before = out.stream_device_for_test();
+        out.take_notes();
+        out.set_device(AudioOut::playback_devices().at(0));
+        out.put(block.data(), kBlock);  // (its opening begins)
+        for (uint32_t i = 1; i <= 128; ++i) out.device_removed(before + i);  // (its number isn't known out here: among the next)
+        std::vector<std::string> notes;
+        for (const Uint64 end = SDL_GetTicks() + 2'000; SDL_GetTicks() < end && !said(notes, "playing again"); SDL_Delay(5)) {
+            out.put(block.data(), kBlock);
+            for (std::string& note : out.take_notes()) notes.push_back(std::move(note));
+        }
+        check(said(notes, "was disconnected") && said(notes, "playing again, on the system's default") && out.device().empty(),
+              "a device removed between its opening and its first sound is left for the default");
     }
     {
         // What the cards themselves are given as the game goes over to another device, and after a long pause: no step

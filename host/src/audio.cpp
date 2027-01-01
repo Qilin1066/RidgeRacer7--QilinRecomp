@@ -205,6 +205,9 @@ void scale_samples(const int16_t* from, int16_t* to, size_t samples, float gain)
 
 void AudioOut::device_removed(uint32_t which) {
     if (!which) return;
+    const std::lock_guard lock(removed_mutex_);
+    if (removed_.size() >= 256) removed_.erase(removed_.begin());
+    removed_.push_back(which);
     uint64_t expected = which;
     device_state_.compare_exchange_strong(expected, expected | kDeviceRemoved, std::memory_order_relaxed);
 }
@@ -297,6 +300,10 @@ void AudioOut::open_aside(OpenFor why) {
     if (opening_) return;
     retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     if (!start_audio()) return;
+    {
+        const std::lock_guard lock(removed_mutex_);
+        removed_.clear();
+    }
     opening_ = std::make_unique<Opening>();
     opening_->wanted = fallback_ && why == OpenFor::nothing_plays ? std::string() : wanted_;  // (the one lost isn't asked for at once again)
     opening_->rate = rate_, opening_->why = why;
@@ -348,7 +355,12 @@ bool AudioOut::adopt(Opening& opening) {
     device_ = opening.device, exact_ = opening.exact;
     if (!stream_) return unavailable("there is no sound output device", opening.error);
     const SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream_);
-    device_state_.store(opened, std::memory_order_release);
+    bool gone = false;  // (removed since it was opened, a whole pause ago maybe: the next ready() leaves it)
+    {
+        const std::lock_guard lock(removed_mutex_);
+        gone = std::find(removed_.begin(), removed_.end(), opened) != removed_.end();
+        device_state_.store(opened | (gone ? kDeviceRemoved : 0), std::memory_order_release);
+    }
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
     device_frames_ = 0;
     pulls_->card.set(device_of(stream_));  // (just opened)
@@ -370,8 +382,8 @@ bool AudioOut::adopt(Opening& opening) {
     alive_seen_ = pulls_->alive.load(std::memory_order_relaxed);
     smoothed_ms_ = kTargetMs, ratio_ = 1.0;
     ratio_ppm_.store(1000000, std::memory_order_relaxed);
-    if (warned_) notes_.push_back("sound: playing again, on " + (device_.empty() ? std::string("the system's default device") : "\"" + device_ + "\""));
-    warned_ = false;
+    if (warned_ && !gone) notes_.push_back("sound: playing again, on " + (device_.empty() ? std::string("the system's default device") : "\"" + device_ + "\""));
+    if (!gone) warned_ = false;
     return true;
 }
 
@@ -430,17 +442,19 @@ bool AudioOut::ready() {
         if (moved || since > seconds(2)) silent_ = 0;
         else if (++silent_ >= (device_.empty() ? kSilentLooksOnDefault : kSilentLooks)) lost("stopped taking sound (unplugged?)", false);
     }
+    // (Before the look for a device by name below, which would open the one just asked for too.)
+    if (stream_ && change_ && !opening_) {
+        change_ = false;
+        wanted_checked_ = now;
+        open_aside(OpenFor::another_asked_for);
+    }
     // On the default while the device chosen by name is away (lost, or not there at the start): looked for every three
     // seconds and gone back to once it is there again, where the default was kept until the game was restarted.
     // (So is one of the very name, where that of another port was taken for it: two headsets of a kind.)
-    if (stream_ && !wanted_.empty() && (device_.empty() || !exact_) && now - wanted_checked_ >= seconds(3)) {
+    if (stream_ && !opening_ && !wanted_.empty() && (device_.empty() || !exact_) && now - wanted_checked_ >= seconds(3)) {
         wanted_checked_ = now;
         bool exact = false;
         if (device_named(wanted_, exact) && (device_.empty() || exact)) open_aside(OpenFor::named_is_back);  // (the default plays on until it has opened)
-    }
-    if (stream_ && change_ && !opening_) {
-        change_ = false;
-        open_aside(OpenFor::another_asked_for);
     }
     if (!stream_ && !opening_ && now >= retry_at_) open_aside(OpenFor::nothing_plays);
     take_opened();

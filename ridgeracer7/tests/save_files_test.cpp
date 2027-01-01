@@ -89,8 +89,31 @@ int main() {
                       rr7::save_restores_asked(kept).size() == 1 && text(rr7::read_whole_file(its / "4" / "DATA")) == oldest,
                   "and is as it was, with its copies and what was asked back");
             CloseHandle(held);
+            check(rr7::copy_deleted(its / "5") || rr7::copy_deleted(its / "4"), "nor does it bring back a save deleted before");
         }
 #endif
+        // A save kept elsewhere, its folder here a link: what is there stays. And one a file of which is a link has no whole copy.
+        {
+            const stdfs::path elsewhere = root / "elsewhere";
+            stdfs::create_directories(elsewhere);
+            std::ofstream(elsewhere / "DATA") << "mine";
+            const auto link = [](const stdfs::path& to, const stdfs::path& at) {
+                std::error_code error;
+                stdfs::create_directory_symlink(to, at, error);
+#if defined(_WIN32)
+                if (error) return std::system(("mklink /J \"" + at.string() + "\" \"" + to.string() + "\" > nul").c_str()) == 0;
+#endif
+                return !error;
+            };
+            if (link(elsewhere, saves / "LINK")) {
+                check(rr7::delete_save(saves, kept, "LINK", &why) && !stdfs::exists(stdfs::symlink_status(saves / "LINK")) && text(rr7::read_whole_file(elsewhere / "DATA")) == "mine",
+                      "a linked save: the link goes, nothing outside");
+                check(text(rr7::read_whole_file(kept / "LINK" / "1" / "DATA")) == "mine", "its copy is kept");
+                stdfs::create_directories(saves / "PART");
+                std::ofstream(saves / "PART" / "DATA") << "here";
+                check(link(elsewhere, saves / "PART" / "MORE") && !rr7::delete_save(saves, kept, "PART", &why) && stdfs::exists(saves / "PART" / "DATA"), "one that isn't whole in its copy isn't deleted");
+            }
+        }
         stdfs::remove_all(saves), stdfs::remove_all(kept);
     }
 

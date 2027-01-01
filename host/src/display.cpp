@@ -43,6 +43,7 @@
 #include "qilin/host/layout.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/host/driver_ahead.hpp"
+#include "qilin/host/window_place.hpp"
 #include "shaders.inc"
 
 namespace qilin::host {
@@ -188,17 +189,11 @@ SDL_DisplayID display_named(const std::string& name) {
     return found;
 }
 
-// A window's size held to nine tenths of the display's usable area (in the window system's units, points on a scaled
-// desktop), its shape kept: 1280 by 720 on a 1366 by 768 laptop at 125%, or a 1080p screen at 175%, was larger than the
-// screen, its title bar off the top.
-void fit_window(SDL_DisplayID id, int& width, int& height) {
+// A display's usable area, in the window system's units (points on a scaled desktop); empty where it can't say.
+WindowArea usable_area(SDL_DisplayID id) {
     SDL_Rect usable{};
-    if (!id || !SDL_GetDisplayUsableBounds(id, &usable) || usable.w <= 0 || usable.h <= 0 || width <= 0 || height <= 0) return;
-    const double most_w = usable.w * 0.9, most_h = usable.h * 0.9;
-    const double scale = std::min({1.0, most_w / width, most_h / height});
-    if (scale >= 1.0) return;
-    width = std::max(320, static_cast<int>(width * scale));
-    height = std::max(180, static_cast<int>(height * scale));
+    if (!id || !SDL_GetDisplayUsableBounds(id, &usable)) return {};
+    return {usable.x, usable.y, usable.w, usable.h};
 }
 
 }  // namespace
@@ -293,7 +288,10 @@ struct Display::Impl {
     bool acquire_stuck = false;  // the last acquire got no image in time (show)
     ShowWatch show_watch;        // pictures that don't reach the window, said in the log
     void not_shown(const char* why) {
-        if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) return show_watch.idle();
+        if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) {
+            counting = false;  // (the time until the window is back isn't a frame's: it was F3's worst for 20 s)
+            return show_watch.idle();
+        }
         if (const std::string said = show_watch.missed(std::chrono::steady_clock::now(), why); !said.empty()) note("window: %s", said.c_str());
     }
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
@@ -531,6 +529,21 @@ struct Display::Impl {
     std::string mode_note;  // what fullscreen chose, and why (even_mode)
     std::chrono::steady_clock::time_point last_new{};  // when the last new picture was presented
     bool counting = false;                            // last_new is set
+    WindowNormal normal;                              // the window's place and size, seen while it is an ordinary one
+    std::chrono::steady_clock::time_point normal_next{};
+    std::optional<bool> was_maximized;  // as last seen neither minimised nor in full screen
+    ScreenReturn screen_return;         // the display full screen was on, if it went away
+    void look_at_window() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < normal_next) return;
+        normal_next = now + std::chrono::milliseconds(200);
+        const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+        if (!(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) was_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+        WindowArea at;
+        const bool ordinary = !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED)) &&
+                              SDL_GetWindowPosition(window, &at.x, &at.y) && SDL_GetWindowSize(window, &at.w, &at.h) && at.w > 0 && at.h > 0;
+        normal.look(now, ordinary, at);
+    }
     void count_new() {  // a new picture was presented
         const auto now = std::chrono::steady_clock::now();
         if (counting) times.add(std::chrono::duration<double, std::milli>(now - last_new).count());
@@ -538,7 +551,7 @@ struct Display::Impl {
     }
 
     bool show(Src main, const Src* second, bool preserve_views = false);
-    void fullscreen_on(bool on, SDL_DisplayID display);
+    void fullscreen_on(bool on, SDL_DisplayID display, bool chosen = true);  // chosen: by the player, not as the window system moved it
     SDL_DisplayID fullscreen_display = 0;  // the one its mode was last chosen for
     bool valid_frame_size(uint32_t width, uint32_t height) const {
         const uint32_t limit = gpu.properties.limits.maxImageDimension2D;
@@ -775,6 +788,25 @@ struct Display::Impl {
         return true;
     }
 
+    // The same for a picture, as its image is asked for or it is handed over: memory gone for a moment ended the game there
+    // and then. (Counted apart: the images are made anew for the next try, which goes well each time.)
+    detail::FailingFor pictures_refused;
+    bool picture_refused(VkResult result, const char* what) {
+        if (!detail::swapchain_refused_for_now(result)) return false;
+        const auto time = pictures_refused.failed(std::chrono::steady_clock::now());
+        if (time >= kRefusedFor) return false;
+        if (time == time.zero()) note("window: %s failed with %s: tried again for ten seconds", what, result_name(result));
+        need_rebuild = true;
+        return true;
+    }
+    // Out of date time after time: each answer has the images made anew, which waits for the GPU, and the loop went round as
+    // fast as it could. From the third in a row on, one a refresh.
+    unsigned outdated = 0;
+    void out_of_date() {
+        need_rebuild = true;
+        if (++outdated > 2) wait_hidden();
+    }
+
     bool swapchain_retry(VkResult result) {
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
             recreate_surface();
@@ -820,7 +852,7 @@ struct Display::Impl {
         const VkResult formats_result = detail::vulkan_list(formats, [&](uint32_t* count, VkSurfaceFormatKHR* entries) {
             return vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, count, entries);
         });
-        if (swapchain_retry(formats_result)) return false;
+        if (swapchain_retry(formats_result) || swapchain_refused(formats_result, "vkGetPhysicalDeviceSurfaceFormatsKHR")) return false;
         check(formats_result, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         if (formats.empty()) die("the window's surface offers no pixel format (the graphics driver's fault: update it)");
         const VkSurfaceFormatKHR chosen = detail::swapchain_format(formats, swap_format);
@@ -831,7 +863,7 @@ struct Display::Impl {
         const VkResult modes_result = detail::vulkan_list(modes, [&](uint32_t* count, VkPresentModeKHR* entries) {
             return vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, count, entries);
         });
-        if (swapchain_retry(modes_result)) return false;
+        if (swapchain_retry(modes_result) || swapchain_refused(modes_result, "vkGetPhysicalDeviceSurfacePresentModesKHR")) return false;
         check(modes_result, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -1089,21 +1121,29 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
-        int width = options.width, height = options.height;
-#if !defined(QILIN_IOS)
-        fit_window(on, width, height);
+        // Where it was last left, if its title bar can still be reached there, and the monitor setting doesn't name another
+        // display; else centred. Its size is held to the display it opens on.
+        std::vector<SDL_DisplayID> ids;
+        (void)display_names(ids);
+        std::vector<WindowArea> areas;
+        size_t wanted = ids.size();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            areas.push_back(usable_area(ids[i]));
+            if (ids[i] == on) wanted = i;
+        }
+        std::optional<std::pair<int, int>> corner;
+        if (options.x != Options::kCentered && options.y != Options::kCentered) corner.emplace(options.x, options.y);
+#if defined(QILIN_IOS)
+        const int width = static_cast<int>(options.width), height = static_cast<int>(options.height);
+        const bool placed = false;
+#else
+        const WindowOpening opening = open_window(areas, wanted, !options.monitor.empty(), corner, static_cast<int>(options.width),
+                                                  static_cast<int>(options.height), options.remembered);
+        const int width = opening.width, height = opening.height;
+        const bool placed = opening.at_corner;
 #endif
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
-        // Where it was last left, if one display still shows that corner and the window's middle, and the monitor setting
-        // doesn't name another; else centred on the display.
-        bool placed = false;
-        if (options.x != Options::kCentered && options.y != Options::kCentered) {
-            const SDL_Point corner{options.x, options.y};
-            const SDL_Point middle{options.x + width / 2, options.y + height / 2};
-            const SDL_DisplayID at = SDL_GetDisplayForPoint(&corner);
-            placed = at != 0 && at == SDL_GetDisplayForPoint(&middle) && (options.monitor.empty() || at == on);
-        }
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, placed ? options.x : int(SDL_WINDOWPOS_CENTERED_DISPLAY(on)));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, placed ? options.y : int(SDL_WINDOWPOS_CENTERED_DISPLAY(on)));
 #if defined(QILIN_IOS)
@@ -1119,6 +1159,10 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, options.maximized && !full_screen);
         // (Tests: a window nobody sees, drawn to as any other.)
         if (const char* v = std::getenv("QILIN_TEST_HIDDEN_WINDOW"); v && *v == '1') SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+#endif
+#if !defined(QILIN_IOS)
+        // (Without one SDL makes no window for Vulkan, and says so in a library's file name.)
+        if (!SDL_Vulkan_LoadLibrary(nullptr)) die("%s", no_driver(SDL_GetError()).c_str());
 #endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
@@ -1373,7 +1417,19 @@ bool Display::poll() {
         // Full screen taken to another monitor (Windows+Shift+arrow, the first one unplugged): the mode that shows frames
         // evenly is each monitor's own.
         if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED && d.window && fullscreen())
-            if (const SDL_DisplayID now = SDL_GetDisplayForWindow(d.window); now && now != d.fullscreen_display) d.fullscreen_on(true, now);
+            if (const SDL_DisplayID now = SDL_GetDisplayForWindow(d.window); now && now != d.fullscreen_display) d.fullscreen_on(true, now, false);
+        // And back to the one that went away (a television switched off, a dock unplugged), once it is there again.
+        if (e.type == SDL_EVENT_DISPLAY_REMOVED) d.screen_return.gone(e.display.displayID, std::chrono::steady_clock::now());
+        if (e.type == SDL_EVENT_DISPLAY_ADDED && fullscreen() && !steam_game_mode()) {
+            std::vector<SDL_DisplayID> ids;
+            const std::vector<std::string> names = display_names(ids);
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == e.display.displayID && d.screen_return.back(names[i])) {
+                    say("the display \"%s\" is back: the game goes back to it", names[i].c_str());
+                    move_to(names[i]);
+                    break;
+                }
+        }
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
             if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);
             else list_controllers();  // say why it isn't used
@@ -1446,6 +1502,7 @@ bool Display::poll() {
         }
     }
     d.update_idle_cursor(focused());
+    d.look_at_window();
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
     d.left_trigger = d.right_trigger = d.gas = d.brake = 0;
     d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
@@ -1736,6 +1793,12 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     VkResult acquired_result = VK_SUCCESS;
     if (d.window) {
         if (d.background) return false;  // iPadOS and Android: nothing drawn in the background
+        // Minimised, nobody sees it. (Windows gives such a window no size to draw into; elsewhere it was drawn to all the same.)
+        if (SDL_GetWindowFlags(d.window) & SDL_WINDOW_MINIMIZED) {
+            d.not_shown("minimised");
+            d.wait_hidden();
+            return false;
+        }
         // (Not every driver answers a surface whose native window is gone with VK_ERROR_SURFACE_LOST_KHR.)
         if (g_new_surface.exchange(false)) d.surface_stale = true, d.surfaces_lost = 0;
         if (d.surface_stale && d.surface) d.recreate_surface();
@@ -1752,9 +1815,10 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
-                d.need_rebuild = true;
+                d.out_of_date();
                 return false;
             }
+            if (d.picture_refused(w, "vkWaitForPresentKHR")) return d.wait_hidden(), false;
             if (w == VK_ERROR_SURFACE_LOST_KHR) {
                 d.recreate_surface();
                 return false;
@@ -1772,8 +1836,13 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         acquired_result = r;
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            d.need_rebuild = true;
             d.not_shown("the window's images are out of date each time one is asked for");
+            d.out_of_date();
+            return false;
+        }
+        if (d.picture_refused(r, "vkAcquireNextImageKHR")) {  // (the semaphore wasn't signalled)
+            d.not_shown("there is no memory to show it");
+            d.wait_hidden();
             return false;
         }
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
@@ -1834,7 +1903,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     // from here on where the overlay submits work of its own as it draws, a font's upload.)
     std::unique_lock<std::mutex> q;
     if (d.overlay && d.overlay_queue && d.overlay_now() != detail::OverlayUse::none) q = d.lock_queue();
-    bool surface_lost = false;
+    bool surface_lost = false, no_memory = false, stale = false;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1878,15 +1947,22 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         if (d.gpu.present_wait) pi.pNext = &pid;
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
         if (detail::swapchain_needs_refresh(acquired_result, r, d.suboptimal_rebuilds)) d.need_rebuild = true;
-        if (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
+        // (Refused for want of memory, the image is still this program's and its semaphore signalled: both go as the images are
+        // made anew.)
+        no_memory = d.picture_refused(r, "vkQueuePresentKHR");
+        if (!no_memory && r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
         presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
         if (presented) {
-            d.waitable_id = id, d.surfaces_lost = 0;
+            d.waitable_id = id, d.surfaces_lost = 0, d.outdated = 0;
+            d.pictures_refused.worked();
             d.repeats.presented(std::chrono::steady_clock::now(), d.overlay_now());
             d.shown_picture = d.picture, d.shown_inset = d.inset_fraction;
             if (const std::string said = d.show_watch.shown(std::chrono::steady_clock::now()); !said.empty()) note("window: %s", said.c_str());
         } else {
-            d.not_shown(r == VK_ERROR_SURFACE_LOST_KHR ? "the window's surface is lost" : "the window's images are out of date as they are shown");
+            d.not_shown(no_memory                        ? "there is no memory to show it"
+                        : r == VK_ERROR_SURFACE_LOST_KHR ? "the window's surface is lost"
+                                                         : "the window's images are out of date as they are shown");
+            stale = r == VK_ERROR_OUT_OF_DATE_KHR;
         }
         surface_lost = r == VK_ERROR_SURFACE_LOST_KHR;
     } else {
@@ -1895,6 +1971,10 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     if (surface_lost) {  // (it waits for the queue itself)
         if (q.owns_lock()) q.unlock();
         d.recreate_surface();
+    } else if (no_memory || stale) {  // (neither wait with the queue held)
+        if (q.owns_lock()) q.unlock();
+        if (no_memory) d.wait_hidden();
+        else d.out_of_date();
     }
     return presented;
 }
@@ -1976,6 +2056,11 @@ void Display::present_again() {
 }
 
 void Display::pause_frame_times() { impl_->counting = false; }
+void Display::forget_frame_times() { impl_->times.clear(), impl_->counting = false; }
+bool Display::out_of_sight() const {
+    return impl_->window && (SDL_GetWindowFlags(impl_->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) != 0;
+}
+bool Display::minimized() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_MINIMIZED) != 0; }
 
 Gpu& Display::gpu() { return impl_->gpu; }
 
@@ -2116,7 +2201,7 @@ void Display::set_fullscreen(bool on) {
     impl_->fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
 }
 // A mode is its display's: SDL takes the window to the display of the mode it's given.
-void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
+void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display, [[maybe_unused]] bool chosen) {
 #if defined(QILIN_IOS)
     return;  // the whole screen, always: no modes to choose
 #elif defined(__ANDROID__)
@@ -2128,7 +2213,15 @@ void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
     // (Steam's game mode has the screen itself and only pretends to change its mode.)
     const SDL_DisplayMode* mode = on && !steam_game_mode() ? even_mode(display, picture, why) : nullptr;
     mode_note = why;
-    if (on) fullscreen_display = display;
+    if (on) {
+        fullscreen_display = display;
+        std::vector<SDL_DisplayID> ids;
+        const std::vector<std::string> names = display_names(ids);
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (ids[i] == display) screen_return.on(display, names[i], std::chrono::steady_clock::now(), chosen);
+    } else {
+        screen_return.left();
+    }
     SDL_SetWindowFullscreenMode(window, mode);  // nullptr: borderless, at the desktop's mode
     SDL_SetWindowFullscreen(window, on);
 }
@@ -2155,26 +2248,48 @@ void Display::move_to(const std::string& monitor) {
     const bool full = fullscreen();
     if (full) SDL_SetWindowFullscreen(w, false);
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
+    // (A maximised window stays where it is whatever place it is given: an ordinary one for the way. Its size there is the one
+    // it had before, which a window system may tell late.)
+    const bool maximized = !full && (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) != 0;
+    if (maximized) {
+        SDL_RestoreWindow(w);
+        SDL_SyncWindow(w);
+    }
     // (Fitted to the display it goes to: a window the size of a large monitor's, moved to a smaller one, had its
     // title bar off the screen.)
     int width = 0, height = 0;
     if (!full && SDL_GetWindowSize(w, &width, &height)) {
         const int was_w = width, was_h = height;
-        fit_window(id, width, height);
+        fit_window(usable_area(id), true, width, height);
         if (width != was_w || height != was_h) SDL_SetWindowSize(w, width, height);
     }
     SDL_SetWindowPosition(w, at, at);
     // (Not the mode chosen before: that is the old display's, and would take the window back there.)
     if (full) impl_->fullscreen_on(true, id);
+    if (maximized) {
+        SDL_SyncWindow(w);
+        SDL_MaximizeWindow(w);
+    }
 }
 
 bool Display::window_geometry(int& x, int& y, int& width, int& height, bool& maximized) const {
     SDL_Window* w = impl_->window;
     if (!w) return false;
     const SDL_WindowFlags flags = SDL_GetWindowFlags(w);
-    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) return false;
-    maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
-    if (maximized) return true;
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED)) {
+        // As it was before: the next start, out of full screen or no longer maximised, has the window the player knows.
+        if (!(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) maximized = true;
+        else if (impl_->was_maximized) maximized = *impl_->was_maximized;
+        if (const auto& before = impl_->normal.kept()) x = before->x, y = before->y, width = before->w, height = before->h;
+        // (Maximised on another display than the one it was on before: to open there.)
+        if ((flags & SDL_WINDOW_MAXIMIZED) && !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) {
+            const WindowArea now = usable_area(SDL_GetDisplayForWindow(w));
+            if (now.w > 0 && !display_of_window(std::span(&now, 1), x, y, width))
+                x = now.x + std::max(0, (now.w - width) / 2), y = now.y + std::max(kTitleBar, (now.h - height) / 2);
+        }
+        return true;
+    }
+    maximized = false;
     int px = 0, py = 0, pw = 0, ph = 0;
     if (!SDL_GetWindowPosition(w, &px, &py) || !SDL_GetWindowSize(w, &pw, &ph) || pw <= 0 || ph <= 0) return false;
     x = px, y = py, width = pw, height = ph;

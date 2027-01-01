@@ -831,6 +831,7 @@ int main(int argc, char** argv) {
     o.x = settings.window_x == rr7::kWindowCentered ? o.kCentered : settings.window_x;
     o.y = settings.window_y == rr7::kWindowCentered ? o.kCentered : settings.window_y;
     o.maximized = settings.window_maximized;
+    o.remembered = settings.window_width >= 320 && settings.window_height >= 200;
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would;
     // ,<w>x<h>@<flip> after it: another size from that flip on, as a window dragged to it), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
@@ -997,8 +998,7 @@ int main(int argc, char** argv) {
     static std::array<rr7::Frame, rr7::InterpolationCadence::kMaxExtraFrames> between_frames{};
     static size_t between_count = 0;
     static rr7::PictureSchedule<rr7::Frame> due_frames;
-    static FrameClock::time_point last_flip{};
-    static FrameClock::duration flip_period = std::chrono::microseconds(16683);
+    static rr7::FlipPeriod flip_period;
     // frame_mutex is held. A stalled window needs only the newest due picture.
     const auto publish_due = [](FrameClock::time_point now) {
         due_frames.take_due(now, [](const rr7::Frame& image) {
@@ -1025,16 +1025,12 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            if (last_flip != FrameClock::time_point{}) {
-                const auto measured = std::clamp<FrameClock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
-                flip_period += (measured - flip_period) / 8;
-            }
-            last_flip = now;
+            flip_period.flip(now);
             publish_due(now);
             if (f.paced && !f.rgba) {
                 for (size_t i = 0; i < between_count; ++i)
-                    due_frames.add(between_frames[i], now, flip_period, double{between_frames[i].phase}, double{between_frames[i].lead});
-                if (!f.between_samples) due_frames.add(f, now, flip_period, 1.0, double{f.lead});
+                    due_frames.add(between_frames[i], now, flip_period.period(), double{between_frames[i].phase}, double{between_frames[i].lead});
+                if (!f.between_samples) due_frames.add(f, now, flip_period.period(), 1.0, double{f.lead});
                 publish_due(now);
             } else {
                 due_frames.clear();  // (nothing between: shown at once)
@@ -1201,7 +1197,7 @@ int main(int argc, char** argv) {
             display.resize_headless(w, h), o.width = static_cast<int>(w), o.height = static_cast<int>(h);
             shown_sizes.erase(shown_sizes.begin());
         }
-        if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
+        if (rr7::pause_requested()) display.pause_frame_times();  // the pause (the menu's, another window's) isn't a frame time
         {
             const std::lock_guard lock(frame_mutex);
             publish_due(FrameClock::now());
@@ -1269,7 +1265,7 @@ int main(int argc, char** argv) {
             gpu_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
             due_frames.clear();
             between_count = 0;
-            last_flip = {};
+            flip_period.forget_last();
         }
         shown_gpu_frame = -1;
         menu.graphics_gone();
@@ -1329,6 +1325,19 @@ int main(int argc, char** argv) {
         if (quiet && now - gone_since > std::chrono::seconds(90)) qilin::rt::fatal("no graphics device came back within 90 seconds (%s)", why.c_str());
         return false;
     };
+    // A picture that is in the window already isn't presented again: the loop waits for the game's next one, or until the next
+    // of those between is due. (It looked for one every millisecond: up to that much late, and a thousand wakes a second, also
+    // where none are made.)
+    if (!quiet)
+        display.set_idle_wait([](std::chrono::nanoseconds most) {
+            std::optional<FrameClock::time_point> due;
+            {
+                const std::lock_guard lock(frame_mutex);
+                due = due_frames.next_due();
+            }
+            if (due) most = std::clamp<std::chrono::nanoseconds>(*due - FrameClock::now(), std::chrono::nanoseconds(0), most);
+            rr7::wait_for_flip(most);
+        });
     if (!quiet)
         display.set_live_resize([&] {
             main_passes.fetch_add(1, std::memory_order_relaxed);
@@ -1407,7 +1416,7 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS)
         qilin::host::rest_screen(menu.is_open());  // (the game and its sound wait: the screen may go off)
 #else
-        qilin::host::rest_screen(menu.is_open() || away);
+        qilin::host::rest_screen(menu.is_open() || away || display.minimized());  // (minimised, it is another program's screen)
 #endif
         // The pipelines made since the last time, to disk while the game waits (asked once a second: most find nothing to do).
 #if defined(QILIN_IOS)
@@ -1486,12 +1495,19 @@ int main(int argc, char** argv) {
             if (const bool is = rr7::phone::sparing(); is != sparing) {
                 sparing = is;
                 qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+                static bool told = false;
+                if (is && settings.interpolate && !std::exchange(told, true))
+                    menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in.", 8000);
+#endif
             }
         }
         // Headless replay runs can exercise the same cadence without a high-refresh monitor.
         static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
         const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
-        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? std::min(240.0, display_hz) : 120.0;
+        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? rr7::InterpolationCadence::for_display(display_hz) : 120.0;
+        // Minimised, or wholly behind other windows, the game goes on but draws nothing between its own pictures.
+        const bool unseen = !quiet && display.out_of_sight();
         // Fewer where drawing them all makes the game itself late (a second of play at a time: none while it is paused).
         static rr7::InterpolationEase ease;
         static double eased_hz = 0;
@@ -1500,7 +1516,7 @@ int main(int argc, char** argv) {
         const double wanted_hz = settings.interpolate && !sparing ? interpolation_hz : 0.0;
         static double eased_from = -1;
         rr7::renderer_expect_interpolation(wanted_hz);
-        if (const auto now = std::chrono::steady_clock::now(); waiting || wanted_hz != eased_from) {
+        if (const auto now = std::chrono::steady_clock::now(); waiting || unseen || wanted_hz != eased_from) {
             if (wanted_hz != eased_from) eased_hz = ease.next(wanted_hz, 0), eased_from = wanted_hz;
             eased_flips = flips, eased_films = rr7::renderer_film_pictures(), eased_at = now;
         } else if (now - eased_at >= std::chrono::seconds(1)) {
@@ -1512,7 +1528,15 @@ int main(int argc, char** argv) {
                                eased_hz < before ? " (the game itself was late with more)" : "");
             eased_flips = made, eased_films = films, eased_at = now;
         }
-        rr7::renderer_set_interpolation(eased_hz > 0, eased_hz);
+        rr7::renderer_set_interpolation(eased_hz > 0 && !unseen, eased_hz);
+        // What F3 and F9 say of the frame times is of the picture as it is shown now: it held twenty seconds of the one before.
+        static auto timed = std::tuple<bool, bool, bool, unsigned, double, std::string, bool, bool, double>{};
+        if (auto now = std::tuple<bool, bool, bool, unsigned, double, std::string, bool, bool, double>{
+                settings.vsync, settings.variable_refresh, settings.low_latency, settings.render_resolution, eased_hz, settings.fsr3, settings.smaa, settings.fsr, display_hz};
+            now != timed) {
+            timed = std::move(now);
+            display.forget_frame_times();
+        }
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
         const bool generated = fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;

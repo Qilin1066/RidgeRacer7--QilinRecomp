@@ -13,6 +13,23 @@
 #elif defined(QILIN_IOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
+#else
+#include <SDL3/SDL_power.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#else
+#include <array>
+#include <cstdio>
+#endif
 #endif
 
 namespace rr7::phone {
@@ -52,6 +69,32 @@ bool sparing() {
     hot = hot_after(hot, thermal_status());
     return hot || saving();
 }
+#else
+namespace {
+bool saving() {
+#if defined(_WIN32)
+    SYSTEM_POWER_STATUS power{};
+    return GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1;
+#elif defined(__APPLE__)
+    // (macOS 12 and later have it: older ones aren't asked.)
+    static const id info = [] {
+        const auto type = objc_getClass("NSProcessInfo");
+        const id it = type ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(type), sel_registerName("processInfo")) : id{};
+        return it && class_respondsToSelector(object_getClass(it), sel_registerName("isLowPowerModeEnabled")) ? it : id{};
+    }();
+    return info && reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled"));
+#else
+    std::FILE* const file = std::fopen("/sys/firmware/acpi/platform_profile", "rb");
+    if (!file) return false;
+    std::array<char, 32> text;
+    const size_t n = std::fread(text.data(), 1, text.size(), file);
+    std::fclose(file);
+    return saving_profile({text.data(), n});
+#endif
+}
+}  // namespace
+
+bool sparing() { return saving() && computer_spares(true, SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY); }
 #endif
 
 #if defined(__ANDROID__)

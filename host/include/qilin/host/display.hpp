@@ -38,6 +38,7 @@ public:
         static constexpr int kCentered = INT32_MIN;
         int x = kCentered, y = kCentered;     // the window's corner on the desktop, where a display still shows it; else centred
         bool maximized = false;
+        bool remembered = false;              // the size is the one the player left: kept, if the display has room for it at all
         bool stick_as_dpad = true;            // the left stick also presses the D-pad's bits past half way
         bool gyro = false;                    // read the pads' gyroscopes (gyro(), below): this game has no use for them
         Picture picture;
@@ -206,6 +207,11 @@ public:
     void present_again();
     // The time until the next new picture isn't a frame time (a pause).
     void pause_frame_times();
+    // The frame times so far forgotten: what comes is drawn or shown another way (a setting changed).
+    void forget_frame_times();
+    // Nobody can see the window: minimised, or, where the window system says so, wholly covered. And minimised alone.
+    bool out_of_sight() const;
+    bool minimized() const;
     // The intervals between new pictures presented (present and
     // present_image), over the last 20 s (frame_times.hpp).
     const FrameTimes& frame_times() const;
@@ -249,8 +255,8 @@ public:
     const Picture& picture() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
-    // The window as it is now, for the next start: false (nothing set) without a window, in full screen or minimised.
-    // Maximised, only `maximized` is set: its place and size then aren't the ones to come back to.
+    // The window for the next start: its place and size as it is, or as it last was before it was maximised, minimised or
+    // in full screen (what isn't known is left as given). False without a window.
     bool window_geometry(int& x, int& y, int& width, int& height, bool& maximized) const;
     // Whether the window went into or out of full screen since the last call
     // (F11, Alt+Enter, the window system's own way): for the settings to keep.

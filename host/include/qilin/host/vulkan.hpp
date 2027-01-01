@@ -57,6 +57,8 @@ public:
     Attempt(const Attempt&) = delete;
     Attempt& operator=(const Attempt&) = delete;
 };
+// What a player is told who has no graphics driver to draw with, and what to do; `why`: what was missing, if known.
+std::string no_driver(const std::string& why);
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
@@ -126,6 +128,10 @@ struct Gpu {
     // VK_KHR_maintenance5: a point drawn by a vertex program that writes no point size is 1 pixel (the RSX's own size
     // when nothing sets one); without it Vulkan leaves that size undefined.
     bool maintenance5 = false;
+    // VK_EXT_custom_border_color with colours given without a format: how many samplers may have one; 0: none.
+    uint32_t custom_border_samplers = 0;
+    // A sampler's mip bias counts. (Not so on a Mac whose driver doesn't offer it: VK_KHR_portability_subset.)
+    bool sampler_lod_bias = true;
     // How carefully it was made (careful_with): 1, reads of a buffer checked against its end (robustBufferAccess, which every
     // device has: one past it is otherwise a page fault, which some drivers answer by resetting the GPU) and without
     // dynamic_blend's extension; 2, what the renderer leaves out besides.

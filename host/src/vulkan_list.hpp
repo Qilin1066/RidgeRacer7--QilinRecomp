@@ -27,4 +27,16 @@ VkResult vulkan_list(std::vector<T>& entries, Query&& query) {
     return VK_INCOMPLETE;
 }
 
+// Whether a graphics device is to be taken over the best so far: by its kind, and of two of a kind (two cards, where the
+// first listed was taken, even the weaker) the one with more memory of its own.
+inline bool better_device(int score, VkDeviceSize memory, int best_score, VkDeviceSize best_memory) {
+    return score != best_score ? score > best_score : memory > best_memory;
+}
+inline VkDeviceSize own_memory(const VkPhysicalDeviceMemoryProperties& m) {
+    VkDeviceSize most = 0;
+    for (uint32_t i = 0; i < m.memoryHeapCount; ++i)
+        if ((m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && m.memoryHeaps[i].size > most) most = m.memoryHeaps[i].size;
+    return most;
+}
+
 }  // namespace qilin::host::detail

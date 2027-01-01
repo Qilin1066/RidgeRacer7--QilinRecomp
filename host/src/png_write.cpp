@@ -342,7 +342,7 @@ void put32(std::vector<uint8_t>& v, uint32_t x) {
 
 }  // namespace
 
-std::vector<uint8_t> png_file(const uint8_t* rgba, uint32_t width, uint32_t height, bool alpha) {
+std::vector<uint8_t> png_file(const uint8_t* rgba, uint32_t width, uint32_t height, bool alpha, bool srgb) {
     const size_t pixel = alpha ? 4 : 3, bytes = size_t{width} * pixel, stride = bytes + 1;
     std::vector<uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     png.reserve(stride * height / 3 + 4096);
@@ -352,6 +352,12 @@ std::vector<uint8_t> png_file(const uint8_t* rgba, uint32_t width, uint32_t heig
     put32(png, width), put32(png, height);
     png.insert(png.end(), {8, uint8_t(alpha ? 6 : 2), 0, 0, 0});  // 8 bits a channel, deflate, the one filter set, not interlaced
     put32(png, crc32(png.data() + header, png.size() - header));
+    if (srgb) {
+        put32(png, 1);
+        const size_t from = png.size();
+        png.insert(png.end(), {'s', 'R', 'G', 'B', 0});
+        put32(png, crc32(png.data() + from, 5));
+    }
     put32(png, 0);  // (the length, below)
     const size_t idat = png.size();
     png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});

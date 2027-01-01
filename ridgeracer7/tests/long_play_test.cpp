@@ -76,6 +76,55 @@ int main() {
         }
     }
     {
+        // Displays faster than 240 Hz: as many pictures as a whole share of their refreshes, 240 at the most.
+        for (const double hz : {60.0, 90.0, 119.88, 144.0, 165.0, 239.76, 240.0, 240.08})
+            check(std::abs(InterpolationCadence::for_display(hz) - hz) < 0.1, "up to 240 Hz: as many as the display shows");
+        for (const double hz : {280.0, 300.0, 359.97, 360.0, 480.0, 480.1, 500.0, 540.0, 1000.0}) {
+            const double made = InterpolationCadence::for_display(hz), each = hz / made;
+            check(made <= 240.1 && made > 119.9 && std::abs(each - std::round(each)) < 1e-9, "above 240 Hz: each picture stands for as many refreshes as the next");
+        }
+        check(InterpolationCadence::for_display(360) == 180 && InterpolationCadence::for_display(480) == 240, "360 Hz: 180, 480 Hz: 240");
+    }
+    {
+        // How long a flip lasts: a late one, a load and a pause say nothing of the next; a film's rate is taken up.
+        using std::chrono::microseconds;
+        const auto off = [](const FlipPeriod& p, int us) { return std::chrono::abs(p.period() - microseconds(us)); };
+        FlipPeriod p;
+        auto now = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+        const auto flips = [&](int us, int n) {
+            for (int i = 0; i < n; ++i) p.flip(now += microseconds(us));
+        };
+        flips(16683, 60);
+        for (const int late : {33366, 50049, 250000, 60'000'000}) {
+            flips(late, 1);
+            check(off(p, 16683) < microseconds(50), "one late flip: the pictures after it are due as before");
+            flips(16683, 5);
+        }
+        flips(33366, 2);
+        check(off(p, 16683) < microseconds(50), "two late ones too");
+        flips(33366, 1);
+        check(off(p, 33366) < microseconds(50), "thirty a second for good: followed at the third");
+        flips(16683, 3);
+        check(off(p, 16683) < microseconds(50), "and back");
+        flips(17400, 60);
+        check(off(p, 17400) < microseconds(50), "a slow drift is followed");
+    }
+    {
+        // Between two flips the window's loop wakes when a picture is due, and no oftener.
+        PictureSchedule<int> schedule;
+        const auto flip = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+        const auto period = std::chrono::microseconds(16680);
+        check(!schedule.next_due(), "none waits: nothing to wake for");
+        for (int k = 1; k <= 4; ++k) schedule.add(k, flip, period, k / 4.0, 0.25);
+        int shown = 0, wakes = 0;
+        for (; schedule.next_due() && wakes < 100; ++wakes) {
+            const auto due = *schedule.next_due();
+            schedule.take_due(due, [&](int k) { shown = k; });
+            check(due == flip + (shown - 1) * period / 4, "shown at the moment it is due");
+        }
+        check(wakes == 4 && shown == 4, "240 Hz: four wakes for a flip's four pictures");
+    }
+    {
         // Pictures handed over for ten hours: none is left waiting.
         PictureSchedule<int> schedule;
         const auto start = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);

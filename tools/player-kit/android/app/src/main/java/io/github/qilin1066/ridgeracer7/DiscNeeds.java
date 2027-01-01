@@ -20,6 +20,25 @@ final class DiscNeeds {
     // doesn't know it says, and a whole folder was refused for it. The copy finds an empty file.)
     static boolean is(String listed, String name) { return listed.equalsIgnoreCase(name); }
 
+    // The folder that is the game's: the one chosen, or the only one in it that holds a PS3_GAME. The folder above the game's
+    // ("Games", a card's) was refused, where the computers take it. None or several: the one chosen, and problem() says why not.
+    static String discFolder(String chosen, List<String> inside, Discs disc) throws java.io.IOException {
+        if (disc.in(chosen)) return chosen;
+        String found = null;
+        for (String folder : inside) {
+            if (!disc.in(folder)) continue;
+            if (found != null) return chosen;
+            found = folder;
+        }
+        return found != null ? found : chosen;
+    }
+    interface Discs {
+        boolean in(String folder) throws java.io.IOException;  // whether PS3_GAME is right in it
+    }
+
+    // The console's own updater, beside the game on the disc: no game reads it, and it is hundreds of megabytes.
+    static boolean leftOut(String place, String listed) { return place.isEmpty() && is(listed, "PS3_UPDATE"); }
+
     // The name a copy gives an entry of `place` ("" or "PS3_GAME/"): the PS3's own letters for the files above and the folders
     // they are in, which are looked for by them, whatever a PC or another app made of them.
     static String name(String place, String listed) {

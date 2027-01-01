@@ -45,6 +45,28 @@ final class LauncherRulesTest {
         check(GameExit.text(1, 0, 100).isEmpty() && GameExit.text(2, 9, 100).isEmpty(), "the game was left");
         check(!GameExit.text(5, 11, 100).isEmpty() && !GameExit.text(1, 1, 100).isEmpty() && !GameExit.text(6, 0, 100).isEmpty(), "it stopped");
         check(!GameExit.text(3, 0, 100).isEmpty() && GameExit.text(3, 0, 400).isEmpty(), "memory: said only when it was on screen");
+        check(GameExit.text(2, 9, 100, false, false).equals(GameExit.text(3, 0, 100)), "killed in front, on a phone that doesn't record why: memory");
+        check(GameExit.text(2, 9, 100, false, true).isEmpty() && GameExit.text(2, 9, 100, true, false).isEmpty() && GameExit.text(2, 9, 400, false, false).isEmpty(),
+            "the game's own end, a phone that would have said memory, and the player elsewhere: nothing");
+        Path home = Files.createTempDirectory("left");
+        check(!GameExit.left(home.toFile(), 41), "no end noted");
+        GameExit.leaving(home.toFile(), 41);
+        check(GameExit.left(home.toFile(), 41) && !GameExit.left(home.toFile(), 42), "one process's own end");
+        DiscImport.remove(home);
+
+        check(DiscNeeds.discFolder("a", List.of("b", "c"), "a"::equals).equals("a"), "the game's folder chosen");
+        check(DiscNeeds.discFolder("a", List.of("b", "c"), "c"::equals).equals("c"), "the folder above it");
+        check(DiscNeeds.discFolder("a", List.of("b", "c"), one -> !one.equals("a")).equals("a"), "two games in it: neither is taken");
+        check(DiscNeeds.leftOut("", "ps3_update") && !DiscNeeds.leftOut("PS3_GAME/", "PS3_UPDATE") && !DiscNeeds.leftOut("", "PS3_GAME"), "the console's updater isn't copied");
+        check(CopyMarks.chosen(CopyMarks.of("content://x/tree/a%23b", "primary:Games/RR7")).equals("content://x/tree/a%23b")
+            && CopyMarks.chosen(CopyMarks.of("content://x", null)).equals("content://x") && CopyMarks.chosen(null) == null, "the folder to go on from");
+        check(!Room.explainSaves(new IOException("ENOSPC (No space left on device)")).contains("compiled") && Room.explainSaves(new IOException()).contains("IOException"),
+            "a backup that failed, in words");
+        Path zip = Files.createTempFile("backup", ".zip");
+        Files.write(zip, new byte[] { 1, 2, 3 });
+        check(WholeCopy.same(zip, new java.io.ByteArrayInputStream(new byte[] { 1, 2, 3 })), "a backup that arrived whole");
+        check(!WholeCopy.same(zip, new java.io.ByteArrayInputStream(new byte[] { 1, 2 })) && !WholeCopy.same(zip, new java.io.ByteArrayInputStream(new byte[0])), "one cut short");
+        Files.delete(zip);
 
         List<String> whole = List.of("PS3_GAME", "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF");
         check(DiscNeeds.problem(whole::contains, false) == null && DiscNeeds.problem(whole::contains, true) == null, "a whole folder, an image beside it or not");

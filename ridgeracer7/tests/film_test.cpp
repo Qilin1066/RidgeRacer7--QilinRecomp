@@ -349,15 +349,16 @@ void demux_audio_frames() {
     demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input);
     check(e->ready == 5 && e->pending.empty() && std::memcmp(last_unit(1), frame.data(), frame.size()) == 0,
           "only the frame that lost a byte is left out");
-    // Damage before any frame was seen whole: the first good one is found by its header alone.
+    // Damage before any frame was seen whole.
     e->header = -1;
     bad = packet;
     bad[13] = 0;
     demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input);
-    check(e->ready == 6 && e->pending.empty(), "the first whole frame of a stream is found");
+    demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input);
+    check(e->ready == 9 && e->pending.empty(), "the stream's header is known by two whole frames, and the first put right");
     e->memory_size = 24;
     demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input);
-    check(e->ready == 6 && e->pending.empty() && streams.empty(),
+    check(e->ready == 9 && e->pending.empty() && streams.empty(),
           "an access unit larger than the stream buffer is left out without waiting for room");
     // The worker, given a chunk with a damaged packet before a good one: the chunk is done (0), or the game waits for good.
     e->memory_size = 4096;
@@ -386,6 +387,44 @@ void demux_audio_frames() {
     descriptor_hook = nullptr;
     g_es.clear();
     g_demuxers.clear();
+}
+
+// One bit of the header of any of a film's first frames damaged: that frame at most is lost.
+void damaged_first_sound_frames() {
+    using namespace rr7;
+    constexpr size_t kFrames = 40, kBytes = 72;
+    std::vector<uint8_t> film(kFrames * kBytes);
+    uint32_t noise = 1;
+    for (uint8_t& byte : film) byte = static_cast<uint8_t>((noise = noise * 1664525 + 1013904223) >> 24);
+    for (size_t i = 0; i < kFrames; ++i) film[i * kBytes] = 0x0f, film[i * kBytes + 1] = 0xd0, film[i * kBytes + 2] = 0x48, film[i * kBytes + 3] = 7;
+    descriptor_hook = [](Cpu&, uint32_t) {};
+    size_t fewest = kFrames;
+    for (size_t bit = 0; bit < 5 * 32; ++bit) {
+        auto damaged = film;
+        damaged[bit / 32 * kBytes + bit % 32 / 8] ^= static_cast<uint8_t>(1u << bit % 8);
+        Demuxer d;
+        Es e;
+        e.demuxer = &d;
+        e.memory = 0x20000, e.memory_size = 4096, e.info_slots = 0x22000, e.message = 0x23000;
+        Cpu cpu;
+        std::unique_lock lock(g_mutex);
+        size_t whole = 0;
+        for (size_t at = 0; at < damaged.size();) {
+            const size_t size = std::min<size_t>(701, damaged.size() - at);
+            cut_sound(cpu, d, e, damaged.data() + at, size, lock);
+            at += size;
+            for (uint32_t back = e.ready; back; --back) {  // (taken at once)
+                const uint8_t* const unit = memory + e.unit_addresses[(e.next_slot - back) % kInfoSlots];
+                for (size_t i = 0; i < kFrames; ++i) whole += !std::memcmp(unit, film.data() + i * kBytes, kBytes);
+            }
+            e.ready = 0;
+        }
+        e.message = 0;  // (not a record of the demultiplexer's)
+        fewest = std::min(fewest, whole);
+    }
+    std::printf("a damaged header in the first frames: %zu of %zu frames whole\n", fewest, kFrames);
+    descriptor_hook = nullptr;
+    check(fewest >= kFrames - 1, "a damaged header costs its own frame at most");
 }
 
 void pamf_reader() {
@@ -1003,6 +1042,7 @@ int main(int argc, char** argv) {
     program_stream();
     demux_state();
     demux_audio_frames();
+    damaged_first_sound_frames();
     film_pcm();
     sound_sequence_format();
     corrupt_film_audio();

@@ -124,7 +124,7 @@ public final class LauncherActivity extends Activity {
         view.addView(help);
         help.setOnClickListener(v -> message("Playing Ridge Racer 7",
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
-            + "dev_flash fonts. On a PC, this project's launcher makes the whole folder from your disc image or disc folder and your RPCS3: "
+            + "dev_flash fonts. On a PC, this project's launcher makes the whole folder from your disc image, with your RPCS3 beside it: "
             + "copy that folder to this device. In a disc folder of your own, put RPCS3's dev_flash folder beside PS3_GAME first. "
             + "Import that folder here. Play it by touch or with a game controller.\n\nAndroid lets no app use the Download folder itself, or the top of a "
             + "memory card: put the game's folder in them, and choose that one."));

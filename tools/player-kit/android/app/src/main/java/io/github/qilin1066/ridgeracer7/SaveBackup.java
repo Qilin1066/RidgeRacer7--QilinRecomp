@@ -20,7 +20,8 @@ import java.util.zip.ZipOutputStream;
 // reaches it, so a new phone or an uninstall lost them. The zip holds the savedata folder of the console's hard disk, as
 // a PC's data folder has it (dev_hdd0/home/00000001/savedata), so saves can be moved between a PC and a phone.
 final class SaveBackup {
-    private static final String SAVES = "savedata", KEPT = "savedata.before-restore", STAGED = "savedata.restoring";
+    private static final String SAVES = "savedata", KEPT = "savedata.before-restore", STAGED = "savedata.restoring",
+        BEGUN = "savedata.restore-begun";
     private static final long LIMIT = 1L << 30;  // far above any saves: a wrong or broken zip can't fill the device
 
     // What the game's saves' folders begin with: each release's number (a save may keep another's), then GAME or REPLAY and more.
@@ -110,8 +111,9 @@ final class SaveBackup {
         for (Path save : folders(kept)) {
             boolean empty;
             try (Stream<Path> files = Files.list(save)) { empty = files.noneMatch(Files::isRegularFile); }
-            if (empty) continue;
             Path history = histories(home).resolve(save.getFileName());
+            // (Kept already: the same backup restored again and again pushed the good copies out, one for each time.)
+            if (empty || same(save, new File(home, SAVES).toPath().resolve(save.getFileName())) || keptAlready(save, history)) continue;
             Path stage;
             for (int n = 0; Files.exists(stage = history.resolve(".history-" + System.currentTimeMillis() + "-" + n)); ) ++n;
             Files.createDirectories(stage);
@@ -119,6 +121,29 @@ final class SaveBackup {
             step.done("kept " + save.getFileName());
         }
         DiscImport.remove(kept);
+    }
+
+    private static List<Path> files(Path folder) throws IOException {
+        if (!Files.isDirectory(folder)) return List.of();
+        try (Stream<Path> files = Files.list(folder)) { return files.filter(Files::isRegularFile).sorted().collect(Collectors.toList()); }
+    }
+
+    private static boolean same(Path a, Path b) throws IOException {
+        List<Path> ours = files(a), theirs = files(b);
+        if (ours.size() != theirs.size()) return false;
+        for (Path file : ours) {
+            Path other = b.resolve(file.getFileName());
+            if (!Files.isRegularFile(other) || Files.mismatch(file, other) != -1) return false;
+        }
+        return true;
+    }
+
+    // As the newest copy (not of a save the player deleted: its mark is a file more), or as one that waits.
+    private static boolean keptAlready(Path save, Path history) throws IOException {
+        if (same(save, history.resolve("1"))) return true;
+        for (Path stage : folders(history))
+            if (stage.getFileName().toString().startsWith(".history-") && same(save, stage.resolve("whole"))) return true;
+        return false;
     }
 
     // Save recovery's requests, made before the restore: carried out at the next start, one put an older copy over the save just
@@ -171,11 +196,12 @@ final class SaveBackup {
             Durable.force(staged);
             step.done("unpacked");
             keepReplaced(home);
+            Files.write(new File(home, BEGUN).toPath(), new byte[0]);
+            step.done("begun");
             if (Files.exists(saves)) Files.move(saves, kept, StandardCopyOption.ATOMIC_MOVE);
             step.done("set aside");
             Files.move(staged, saves, StandardCopyOption.ATOMIC_MOVE);
             step.done("in place");
-            forgetRequests(home);
         } finally {
             recover(home);
         }
@@ -193,15 +219,19 @@ final class SaveBackup {
         }
     }
 
-    // After a restore that stopped: the saves set aside go back if nothing took their place, and to the history if the restored
-    // ones did (with what was asked of Save recovery before); its unpacked files go.
+    // What ends a restore, also one that stopped: the saves set aside go back if nothing took their place, and to the history if the
+    // restored ones did; its unpacked files go. What was asked of Save recovery before is forgotten only after a restore that put its
+    // saves in place, which its mark says and its unpacked files gone: version 0.19 left the saves it had set aside for good, and a
+    // request made since then went with them at the first start after an update.
     static void recover(File home) throws IOException {
         Path saves = new File(home, SAVES).toPath(), kept = new File(home, KEPT).toPath();
+        Path staged = new File(home, STAGED).toPath(), begun = new File(home, BEGUN).toPath();
         if (Files.exists(kept) && !Files.exists(saves)) Files.move(kept, saves, StandardCopyOption.ATOMIC_MOVE);
-        else if (Files.exists(kept)) {
-            forgetRequests(home);
-            keepReplaced(home);
+        else {
+            if (Files.exists(begun) && !Files.exists(staged) && Files.exists(saves)) forgetRequests(home);
+            if (Files.exists(kept)) keepReplaced(home);
         }
-        DiscImport.remove(new File(home, STAGED).toPath());
+        Files.deleteIfExists(begun);  // (before the unpacked files: without them it says that they are in place)
+        DiscImport.remove(staged);
     }
 }

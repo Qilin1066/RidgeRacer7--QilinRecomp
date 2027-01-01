@@ -607,9 +607,9 @@ public final class LauncherActivity extends Activity {
                             bytes -> progress("Preparing your game… " + (bytes >> 20) + (size >= bytes ? " of " + (size >> 20) : "") + " MB copied"));
                         marks.finish();
                         copied = true;
-                        if (!DiscImport.complete(temporary))
-                            throw new IOException("The disc folder needs PS3_GAME/USRDIR/EBOOT.elf and both PS3 fonts "
-                                + "(SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF) in dev_flash/data/font.");
+                        String missing = DiscImport.missing(temporary);
+                        if (missing != null)
+                            throw new IOException("Missing from the folder, or empty: " + missing + ". Copy the game's folder to this device again, whole, then choose it.");
                         DeviceBuild.checkDisc(context, temporary.toFile());
                         progress("Finishing the copy…");
                         DiscImport.publish(temporary, disc);

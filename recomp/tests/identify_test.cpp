@@ -474,6 +474,8 @@ int main(int argc, char** argv) {
         CHECK(has(check_disc_files(usrdir, 2), "the copy is incomplete"));
         write(usrdir / "RR7.DAT", Bytes{1, 2});
         CHECK(check_disc_files(usrdir, 2).empty() && has(check_disc_files(usrdir, 1), "longer than"));
+        std::string longer;
+        CHECK(check_disc_files(usrdir, 1, &longer).empty() && has(longer, "longer than"));  // (a disc nobody has measured)
         // Music and films cut short: named where the disc is known.
         constexpr std::string_view usa = "689f9704ee9dbd982c48de646f07d69c193a46513d75b6f95f20a206c7754831";
         CHECK(short_disc_files(usrdir, "another").empty() && short_disc_files(usrdir, usa).starts_with("BGM.nub, Game_DJ.nub, title.pam"));

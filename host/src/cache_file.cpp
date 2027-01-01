@@ -57,18 +57,21 @@ bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
 
-// 0, or errno's number.
+}  // namespace
+
 int sync_file(std::FILE* file) {
     if (const auto other = g_sync.load()) return other(file);
 #ifdef _WIN32
     if (_commit(_fileno(file)) == 0) return 0;
     // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED: errno has the same number for these as for others.
     const unsigned long why = _doserrno;
-    return why == 1 || why == 50 || why == 120 ? ENOTSUP : errno ? errno : EIO;
+    return why == 1 || why == 50 || why == 120 ? ENOTSUP : why == ERROR_DISK_FULL ? ENOSPC : EIO;  // (errno says EBADF for any)
 #else
     return sync_descriptor(fileno(file)) ? 0 : errno ? errno : EIO;
 #endif
 }
+
+namespace {
 
 constexpr std::string_view kTemporary = ".qilin.tmp.cache.";
 

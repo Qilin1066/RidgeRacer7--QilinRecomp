@@ -27,7 +27,7 @@ struct PickScreen {
     size_t cursor = 0;
 };
 // Whether somebody draws it. Until then (and in runs without a player) the one at the cursor is taken at once; false takes it
-// for a game that waits.
+// for a game that waits, or goes back where it would be written over.
 void pick_screen_drawn(bool can);
 bool pick_screen(PickScreen& shown);
 void answer_pick_screen(uint64_t id, const std::string& name);

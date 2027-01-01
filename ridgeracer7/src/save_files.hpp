@@ -63,9 +63,11 @@ std::optional<std::string> read_whole_file(const std::filesystem::path& path);
 // `may_wait`: true also if the copy is whole and the older ones can't be moved now (commit).
 bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies, std::string* why = nullptr, bool may_wait = false);
 // Puts the copies in `history` in order: those waiting beside them, or left there as the program ended in the middle of a
-// save, go back among the others by when they were made, the gaps are filled, and what is over `copies` or only half made
-// goes. Only renames until every copy has its place; false if another program holds one (tried again the next time).
+// save, go before the others, the last made first (by their files' times among themselves, never against the others': the clock may
+// have been put back), the gaps are filled, and what is over `copies` or only half made goes. Only renames until every copy has its place; false if another program holds one (tried again the next time).
 bool settle_save_history(const std::filesystem::path& history, int copies);
+// The copies in `history` that wait to be put among the others, the newest first: all of them are newer than `history`/1.
+std::vector<std::filesystem::path> waiting_copies(const std::filesystem::path& history);
 
 // A copy the game has just taken in the place of the damaged save in `folder`: that one's files are kept in `damaged`/1 (the
 // three last such) before any is written over, then each of the copy's takes its place whole, PARAM.SFO last. Cut short, it
@@ -96,14 +98,16 @@ std::string time_words(std::filesystem::file_time_type time);
 // found: one of another program's, offer_found_save).
 struct SaveCopy {
     std::string save;   // the save's folder's name
-    int number = 0;     // 1 the newest; past 5 the others, in the list's order
+    int number = 0;     // 1 the newest, 0 one that waits to be it; past 5 the others, in the list's order
     std::string label;  // save_words, then "replaced 2026-12-22 18:04:05" (or "deleted", "the last of an earlier day, saved"...)
     std::filesystem::path folder;
     bool damaged = false;  // set aside as damaged (or another disc's): the game may not take it
+    std::filesystem::file_time_type time = std::filesystem::file_time_type::min();  // copy_time, as it was listed
 };
 std::vector<SaveCopy> save_copies(const std::filesystem::path& histories);
 // Asks for `copy` at the next start, before the game: it is copied aside now (<name>/restore), since the copies move
-// down one at each save the game makes until then. False with `why` if it can't be.
+// down one at each save the game makes until then. That may also be while the list is on the screen (a save tried again): the copy
+// is the one that was listed, wherever it is by now. False with `why` if it can't be.
 bool ask_save_restore(const std::filesystem::path& histories, const SaveCopy& copy, std::string* why = nullptr);
 std::vector<std::string> save_restores_asked(const std::filesystem::path& histories);  // the saves' names
 bool cancel_save_restore(const std::filesystem::path& histories, const std::string& save);

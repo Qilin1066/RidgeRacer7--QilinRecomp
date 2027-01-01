@@ -261,8 +261,11 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     // The disc's data files, whole: RR7.DAT as long as the program's own directory of it says (archive.hpp).
     {
         const auto archive = find_archive(*elf);
-        if (const std::string problems = check_disc_files(files->usrdir, archive ? archive->size() : 0); !problems.empty())
+        std::string longer;
+        const bool measured = known_disc_file_size(program_hash, "RR7.DAT") != 0;
+        if (const std::string problems = check_disc_files(files->usrdir, archive ? archive->size() : 0, measured ? nullptr : &longer); !problems.empty())
             return with(3, "This is " + what + ", but its game files aren't all there. " + problems);
+        if (!longer.empty()) std::println(stderr, "qilin identify: {}", longer);
     }
     // The console's fonts.
     if (!options.flash || options.flash(*files).empty())

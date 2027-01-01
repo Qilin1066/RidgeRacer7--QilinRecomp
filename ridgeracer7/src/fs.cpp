@@ -67,6 +67,7 @@
 #include "disturb.hpp"
 #include "file_time.hpp"
 #include "held_save.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "kernel.hpp"
 #include "left_out.hpp"
 #include "load_hold.hpp"
@@ -115,7 +116,8 @@ struct Handle {
     std::string short_name;  // its name alone (stop_state.hpp's reads)
     bool readable = true, writable = false, read_only = true;
     bool disc = false;     // one of the disc's own: its drive may go away and come back
-    bool steady = true;    // no one writes to it while it is open (the disc's, and the game's own install of its archive)
+    std::vector<std::pair<int64_t, int64_t>> looks;  // of the disc's: its size and time as it was opened (each part's)
+    bool steady = true;    // no one writes to it while it is open (the disc's, and an archive in the game's data folder)
     bool written = false;  // written to since it was opened
     // A file only read from: read by position, straight from the host (read_direct), its place kept here and nothing
     // of the C stream's used but its open file. A seek costs no call of the host's, and a read isn't split at the stream's
@@ -205,21 +207,27 @@ std::vector<Handle> g_handles(kDescriptors);  // by descriptor; 0 to 2 are never
 // a file another program holds for a moment is still waited for.) One count for all files, before, was ended by any read
 // of another file (a film's or the music's, on the game's other threads) and by opens of two files in turn: such a wait
 // then went on for ever with nothing said.
+// So do opens that fail slowly (a share's each take seconds: never 10,000 of them) for ten seconds, and reads that do: the same
+// place of a file again and again, or any of it with none that succeeds between.
 class DiscRetries {
 public:
-    void opened(const std::string& path, const stdfs::path& host, const std::string& why_not) {
+    using Time = std::chrono::steady_clock::time_point;
+    void opened(const std::string& path, const stdfs::path& host, const std::string& why_not, Time started) {
         using namespace std::chrono_literals;
         const auto now = std::chrono::steady_clock::now();
         const std::lock_guard lock(mutex_);
         counting_.store(true, std::memory_order_relaxed);
         // (A file not asked for in a second is not being waited for: forgotten, so that the list stays short.)
-        std::erase_if(files_, [&](const auto& item) { return now - item.second.last > 1s; });
+        std::erase_if(files_, [&](const auto& item) { return started - item.second.last > 1s; });
         Asked& asked = files_[host];
-        if (asked.count == 0) asked.first = now;
+        if (asked.count == 0) asked.first = started, asked.failing = {};
         asked.last = now;
         ++asked.count;
+        if (!why_not.empty()) asked.failing += now - started;
         if (now - asked.first < 10s) return;
-        if (asked.count < kTries) {
+        const bool slow = !why_not.empty() && asked.failing * 2 >= now - asked.first;
+        if (slow && asked.count < kSlowTries) return;
+        if (!slow && asked.count < kTries) {
             // (Slower than the game's wait: a look now and then, such as once a picture. A new ten seconds.)
             asked.count = 0;
             return;
@@ -233,36 +241,74 @@ public:
             fatal("the game can't start: %s can't be opened (%s). Check that the file is there and can be read, and that no other program holds it; "
                   "or copy PS3_GAME from your disc again.", name.c_str(), why_not.c_str());
         if (!asked.read_error.empty())
-            fatal("%s can't be read (%s): the drive or the copy is damaged, or the drive was removed. Copy PS3_GAME from your disc again.", name.c_str(),
-                  asked.read_error.c_str());
+            unreadable(host, asked.read_error);
         fatal("the game won't take %s, which is %llu bytes: its program expects another size. The copy is incomplete, changed, or from another release "
               "than EBOOT.elf. Copy PS3_GAME from your disc again, whole.", name.c_str(), static_cast<unsigned long long>(error ? 0 : size));
     }
-    void read(const stdfs::path& host, size_t got, const std::string& error) {
+    // A read of `got` bytes from `at`; or one that failed at `at`, begun at `started`.
+    void read(const stdfs::path& host, int64_t at, size_t got, const std::string& error, Time started) {
+        using namespace std::chrono_literals;
         if (error.empty() && !got) return;
         if (error.empty() && !counting_.load(std::memory_order_relaxed)) return;  // (nothing opened since the last read)
         const std::lock_guard lock(mutex_);
         const auto it = files_.find(host);
         if (error.empty()) {
             if (it != files_.end()) files_.erase(it);
-            if (files_.empty()) counting_.store(false, std::memory_order_relaxed);
+            if (const auto bad = failing_.find(host); bad != failing_.end()) {
+                bad->second.run = 0;
+                if (bad->second.at >= at && bad->second.at < at + static_cast<int64_t>(got)) failing_.erase(bad);
+            }
+            if (files_.empty() && failing_.empty()) counting_.store(false, std::memory_order_relaxed);
             return;
         }
         if (it != files_.end()) it->second.read_error = error;
         if (logged_.insert(host).second) qilin::rt::log("reading %s failed: %s", qilin::utf8_path(host).c_str(), error.c_str());
+        counting_.store(true, std::memory_order_relaxed);
+        const auto now = std::chrono::steady_clock::now();
+        Failing& bad = failing_[host];
+        if (started - bad.last > kForgotten) bad = Failing{};
+        if (bad.run++ == 0) bad.run_since = now;
+        if (bad.at != at) bad.at = at, bad.here = 0;
+        if (bad.here++ == 0) bad.here_since = now;
+        bad.last = now;
+        if ((bad.run >= kSlowTries && now - bad.run_since >= 10s) || (bad.here >= kSlowTries && now - bad.here_since >= 10s)) unreadable(host, error);
+    }
+    // Whether a read at `at` has failed lately for good, or any of the file with none that succeeded since: not waited for again.
+    bool failing(const stdfs::path& host, int64_t at) {
+        const std::lock_guard lock(mutex_);
+        const auto bad = failing_.find(host);
+        return bad != failing_.end() && std::chrono::steady_clock::now() - bad->second.last <= kForgotten && (bad->second.run > 0 || bad->second.at == at);
+    }
+    // (Its drive was away: what failed before says nothing now.)
+    void forget(const stdfs::path& host) {
+        const std::lock_guard lock(mutex_);
+        failing_.erase(host);
     }
 
 private:
     // Far more than a look for an optional file once a picture comes to in ten seconds (600 at 60, 2,400 at 240).
     static constexpr uint64_t kTries = 10000;
+    static constexpr uint64_t kSlowTries = 3;  // fewest of those that fail for ten seconds
+    static constexpr std::chrono::seconds kForgotten{5};
+    [[noreturn]] static void unreadable(const stdfs::path& host, const std::string& error) {
+        fatal("%s can't be read (%s): the drive or the copy is damaged, or the drive was removed. Copy PS3_GAME from your disc again.",
+              qilin::utf8_path(host).c_str(), error.c_str());
+    }
+    struct Failing {
+        int64_t at = -1;                       // where the last read failed
+        uint64_t here = 0, run = 0;            // reads that failed there; that failed with none that succeeded between
+        Time here_since, run_since, last;
+    };
     struct Asked {
         uint64_t count = 0;  // opens in the ten seconds from `first`
-        std::chrono::steady_clock::time_point first, last;
+        Time first, last;
+        std::chrono::steady_clock::duration failing{};  // in opens that failed
         std::string read_error;
     };
     std::mutex mutex_;
     std::atomic<bool> counting_{false};  // (an open is counted: a read that brings something has it to end)
     std::map<stdfs::path, Asked> files_;  // the disc files being opened again and again, by their host path
+    std::map<stdfs::path, Failing> failing_;
     std::set<stdfs::path> logged_;
 } g_disc_retries;
 
@@ -432,21 +478,24 @@ bool disc_there() {
     std::error_code error;
     return stdfs::is_directory(game().usrdir, error);
 }
+// What the player is told while a call waits for the disc's drive, every fifteen seconds (the game's threads may all wait).
+void tell_of_disc(const char* text) {
+    static std::mutex telling;
+    static std::chrono::steady_clock::time_point told{};
+    static std::string said;
+    const std::lock_guard lock(telling);
+    const auto now = std::chrono::steady_clock::now();
+    if (said == text && now - told <= std::chrono::seconds(15)) return;
+    told = now, said = text;
+    add_player_note(text);
+}
 // Until the disc's folder is back, the player told meanwhile. The calling thread holds no core token.
 void wait_for_disc() {
     using namespace std::chrono_literals;
-    static std::mutex telling;
-    static std::chrono::steady_clock::time_point told{};
     const auto from = std::chrono::steady_clock::now();
     qilin::rt::log("the disc's folder %s isn't there (its drive gone?): waiting for it", qilin::utf8_path(game().usrdir).c_str());
     while (!disc_there()) {
-        {
-            const std::lock_guard lock(telling);
-            if (const auto now = std::chrono::steady_clock::now(); told == std::chrono::steady_clock::time_point{} || now - told > 15s) {
-                told = now;
-                add_player_note("The drive with the game's files isn't there. Connect it again: the game goes on from here once it is back.");
-            }
-        }
+        tell_of_disc("The drive with the game's files isn't there. Connect it again: the game goes on from here once it is back.");
         std::this_thread::sleep_for(100ms);
     }
     {
@@ -602,25 +651,30 @@ bool status_whole(const Handle& h, int64_t& size, int64_t& seconds) {
     if (!h.parts.empty()) size = h.parts.back().end;
     return true;
 }
+// The size and the time of a file, of each of its parts if it has any.
+std::vector<std::pair<int64_t, int64_t>> looks_of(std::FILE* file, const std::vector<Part>& parts) {
+    std::vector<std::pair<int64_t, int64_t>> looks;
+    const auto add = [&](std::FILE* one) {
+        int64_t size = -1, seconds = 0;
+        if (status_host(one, size, seconds)) looks.emplace_back(size, seconds);
+    };
+    if (parts.empty()) add(file);
+    for (const Part& part : parts) add(part.file);
+    return looks;
+}
+// (A FAT32 drive keeps its times to two seconds and by the local clock, which may have gone to summer time meanwhile.)
+bool same_looks(const std::vector<std::pair<int64_t, int64_t>>& a, const std::vector<std::pair<int64_t, int64_t>>& b) {
+    return std::ranges::equal(a, b, [](const auto& x, const auto& y) {
+        const int64_t apart = std::max(x.second, y.second) - std::min(x.second, y.second);
+        return x.first == y.first && (apart <= 2 || (apart >= 3598 && apart <= 3602));
+    });
+}
 int close_whole(std::FILE* file, const std::vector<Part>& parts) {
     if (parts.empty()) return std::fclose(file);
     int result = 0;
     for (const Part& part : parts) result |= std::fclose(part.file);
     return result;
 }
-// What was written, on the disk itself. A file system that has no such call has nothing to wait for.
-bool sync_host(std::FILE* file) {
-#ifdef _WIN32
-    if (_commit(_fileno(file)) == 0) return true;
-#else
-    int result = 0;
-    do result = fsync(fileno(file));
-    while (result != 0 && errno == EINTR);
-    if (result == 0) return true;
-#endif
-    return errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP;
-}
-
 // ---- Reading ahead (read_ahead.hpp) ----
 //
 // Of the disc's files only: they don't change under the game. RR7_READ_AHEAD=0 leaves it out (a development aid: what it
@@ -686,13 +740,17 @@ void read_on(Handle& h, uint32_t to, int64_t from, uint64_t bytes, bool follows)
     read_ahead().want(h.ahead, ranges, window);
 }
 
-// The next `bytes` of a file read by position (Handle::direct), its place moved on: as read_at.
-int64_t read_direct(Handle& h, uint8_t* to, size_t bytes) {
+// The next `bytes` of a file read by position (Handle::direct), its place moved on: how many. Fewer at the file's end, or with
+// `failed` (errno's number, else 0) where a read failed: what came before it is read, and the place is there.
+size_t read_direct(Handle& h, uint8_t* to, size_t bytes, int& failed) {
+    failed = 0;
     constexpr size_t kRecent = 4096;
     if (bytes >= kRecent || !h.steady) {  // (the disc's files don't change under the game; the hard disk's may)
         const int64_t got = read_whole(h, to, bytes, h.at);
-        if (got > 0) h.at += got;
-        return got;
+        if (got < 0) failed = errno ? errno : EIO;
+        if (got <= 0) return 0;
+        h.at += got;
+        return static_cast<size_t>(got);
     }
     size_t got = 0;
     while (got < bytes) {
@@ -700,7 +758,10 @@ int64_t read_direct(Handle& h, uint8_t* to, size_t bytes) {
             if (!h.recent) h.recent = std::make_unique_for_overwrite<uint8_t[]>(kRecent);
             h.recent_size = 0;
             const int64_t read = read_whole(h, h.recent.get(), kRecent, h.at);
-            if (read < 0) return got ? static_cast<int64_t>(got) : -1;
+            if (read < 0) {
+                failed = errno ? errno : EIO;
+                break;
+            }
             if (read == 0) break;
             h.recent_at = h.at, h.recent_size = static_cast<size_t>(read);
         }
@@ -708,16 +769,25 @@ int64_t read_direct(Handle& h, uint8_t* to, size_t bytes) {
         std::memcpy(to + got, h.recent.get() + from, n);
         got += n, h.at += static_cast<int64_t>(n);
     }
-    return static_cast<int64_t>(got);
+    return got;
 }
 
 // A disc file opened again by its name: after its drive was away, the opening there was stays dead. (The descriptor's own lock held.)
-bool open_again(Handle& h) {
+// One of its name that isn't the same (another drive with a copy of its own, or one still being made) isn't taken: the game would go
+// on in the middle of it.
+enum class Again { opened, not_there, another };
+Again open_again(Handle& h) {
     std::vector<Part> parts;
     std::FILE* file = nullptr;
     if (h.parts.empty()) file = open_regular(h.path, 0);
     else if (parts = open_parts(h.path); !parts.empty()) file = parts.front().file;
-    if (!file) return false;
+    if (!file) return Again::not_there;
+    const auto looks = looks_of(file, parts);
+    const bool said = looks.size() == std::max<size_t>(parts.size(), 1);
+    if (!said || (!h.looks.empty() && !same_looks(looks, h.looks))) {
+        close_whole(file, parts);
+        return said ? Again::another : Again::not_there;
+    }
     if (h.ahead) read_ahead().forget(h.ahead);
     h.ahead.reset(), h.ahead_tried = false;
     {
@@ -725,24 +795,32 @@ bool open_again(Handle& h) {
         std::swap(h.file, file), std::swap(h.parts, parts);
     }
     close_whole(file, parts);
-    return true;
+    return Again::opened;
 }
 // read_direct, for a disc file whose drive may be away: waited for, and the read made again. One that fails with the drive there
-// (a scanner has a part of it locked, a bad place on the disk) is tried for a second and a half more, then fails as it did.
-int64_t read_disc(Handle& h, uint8_t* to, size_t bytes) {
-    int64_t got = read_direct(h, to, bytes);
-    for (int tries = 0; got < 0 && h.disc; ++tries) {
-        const int failed = errno;
+// (a scanner has a part of it locked, a bad place on the disk) is tried for a second and a half more, then fails as it did, and from
+// then on at once until it has been read (DiscRetries::failing): a damaged copy took that long for each of the game's endless tries,
+// and never came to its message.
+size_t read_disc(Handle& h, uint8_t* to, size_t bytes, int& failed) {
+    size_t got = read_direct(h, to, bytes, failed);
+    for (int tries = 0; failed && h.disc; ++tries) {
         if (!disc_there()) {
             wait_for_disc();
+            g_disc_retries.forget(h.path);
             tries = 0;
-        } else if (tries > 3) {
-            errno = failed;
+        } else if (tries > 3 || g_disc_retries.failing(h.path, h.at)) {
             break;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(250 * tries));
         }
-        if (open_again(h)) got = read_direct(h, to, bytes);
+        const Again again = open_again(h);
+        if (again == Again::opened) {
+            got += read_direct(h, to + got, bytes - got, failed);
+        } else if (again == Again::another) {
+            tell_of_disc("The game's files there aren't the ones it was started with. Connect the drive it was started from: the game goes on from here then.");
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            tries = -1;
+        }
     }
     return got;
 }
@@ -918,12 +996,14 @@ void cellFsOpen(Cpu& c) {
     std::FILE* file = nullptr;
     std::vector<Part> split;
     int failed = 0;
+    auto started = std::chrono::steady_clock::now();
     for (;;) {
         file = open_regular(where.host, flags);
         failed = errno;
         if (file || !only_reads || !where.disc) break;
         if (!disc_there()) {
             wait_for_disc();
+            started = std::chrono::steady_clock::now();
             continue;
         }
         if (failed != ENOENT) break;
@@ -949,7 +1029,8 @@ void cellFsOpen(Cpu& c) {
             return;
         }
     }
-    if (where.read_only) g_disc_retries.opened(path, where.host, file ? std::string() : std::string(std::strerror(failed)));
+    if (where.read_only) g_disc_retries.opened(path, where.host, file ? std::string() : std::string(std::strerror(failed)), started);
+    auto looks = file && where.disc ? looks_of(file, split) : std::vector<std::pair<int64_t, int64_t>>{};
     const FileLock table(g_table, "open", 0);
     // (Another descriptor writes to it: its bytes may still change.)
     const bool being_written = std::ranges::any_of(g_handles, [&](const Handle& other) { return other.file && other.writable && other.path == where.host; });
@@ -968,13 +1049,13 @@ void cellFsOpen(Cpu& c) {
     h.parts = std::move(split);
     h.path = where.host;
     h.disc = where.disc;
+    h.looks = std::move(looks);
     h.readable = access != kWriteOnly;
     h.writable = writing;
     h.read_only = where.read_only;
     h.direct = !writing;
     h.short_name = qilin::utf8_path(h.path.filename());
-    // (The game's own install copies it to the hard disk and reads it there from then on, with nothing read ahead: slower than from the
-    // disc.)
+    // (The game looks for it in its data folder first, then on the disc: read ahead from either.)
     h.archive = !writing && !being_written && path.ends_with("/RR7.DAT");
     h.steady = where.read_only || h.archive;
     store32(out, fd);
@@ -1006,7 +1087,8 @@ void cellFsClose(Cpu& c) {
     // after left a file as long as it should be with holes in it, which the game then took at every start.)
     int failed = 0;
     if (written) {
-        if (std::fflush(file) != 0 || !sync_host(file)) failed = errno ? errno : EIO;
+        if (std::fflush(file) != 0) failed = errno ? errno : EIO;
+        else if (const int error = qilin::host::cache_file::sync_file(file); error && !qilin::host::cache_file::has_no_sync(error)) failed = error;
         ++fs_files_synced;
     }
     if (close_whole(file, parts) != 0 && !failed) failed = errno ? errno : EIO;
@@ -1053,9 +1135,8 @@ void cellFsRead(Cpu& c) {
     do {
         const size_t wanted = std::min(most, static_cast<size_t>(bytes) - got);
         const auto disk_from = std::chrono::steady_clock::now();
-        const int64_t direct = h->direct ? read_disc(*h, staging, wanted) : 0;
-        const int direct_error = direct < 0 ? errno : 0;
-        const size_t read = h->direct ? static_cast<size_t>(std::max<int64_t>(direct, 0)) : std::fread(staging, 1, wanted, file);
+        int direct_error = 0;
+        const size_t read = h->direct ? read_disc(*h, staging, wanted, direct_error) : std::fread(staging, 1, wanted, file);
         if (h->read_only) disturb::disk_read(disk_from, read, got || follows);
         const auto disk_to = std::chrono::steady_clock::now();
         g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
@@ -1063,7 +1144,7 @@ void cellFsRead(Cpu& c) {
             const int failed = direct_error ? direct_error : errno;
             result = file_error(failed);
             if (!h->direct) std::clearerr(file);
-            if (h->read_only) g_disc_retries.read(h->path, 0, std::strerror(failed));
+            if (h->read_only) g_disc_retries.read(h->path, h->at, 0, std::strerror(failed), disk_from);
         }
         if (read) {
             const uint32_t address = buffer + static_cast<uint32_t>(got);
@@ -1074,7 +1155,7 @@ void cellFsRead(Cpu& c) {
         }
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
-    if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
+    if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, from, got, {}, {});
     if (got && h->direct) stop_state::reads.add(h->short_name, static_cast<uint64_t>(from), got);
     if (h->direct && got && got == bytes) {
         h->last_end = h->at;

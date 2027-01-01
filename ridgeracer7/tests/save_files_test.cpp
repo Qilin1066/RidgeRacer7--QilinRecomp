@@ -436,7 +436,16 @@ int main() {
         starts({"one", "two", "", "", "three"});
         check(start() && copies_hold(kept, 9) == Held{"one", "two", "three"}, "gaps alone too");
         starts({"one", "", "three"}), copy(kept / ".history-2-0" / "whole", "two", 2);
-        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three"}, "one that waited goes among the others by its time");
+        check(start() && copies_hold(kept, 9) == Held{"two", "one", "three"}, "one that waited is newer than the others, whatever its time");
+        // The clock put back, and a full history: the newest was taken for the oldest, and dropped.
+        starts({"one", "two", "three", "four", "five"}), copy(kept / ".history-1-0" / "whole", "new", 99), copy(kept / ".history-2-0" / "whole", "newer", 98);
+        check(rr7::save_copies(base / "save-history").size() == 7 && rr7::save_copies(base / "save-history")[0].folder.parent_path().filename() == ".history-2-0", "those that wait are listed, the newest first");
+        check(start() && copies_hold(kept, 9) == Held{"newer", "new", "one", "two", "three"}, "two that waited, by a clock put back");
+        // One of those that waited in its place already, the other not: (cut, or held, in the middle of that).
+        starts({"", "new", "one", "two", "three"}), copy(kept / ".history-2-0" / "whole", "newer", 98), copy(kept / ".dropped-1-0", "four", 9);
+        check(start() && copies_hold(kept, 9) == Held{"newer", "new", "one", "two", "three"}, "and cut in the middle of that");
+        starts({"one"}), copy(kept / ".dropped-1-0", "old", 9);
+        check(start() && copies_hold(kept, 9) == Held{"one"}, "a copy dropped and not yet gone goes");
         starts({"", "one"}), copy(stage / "incoming", "new", 0);
         check(start() && copies_hold(kept, 9) == Held{"new", "one"}, "an earlier version's, cut as the copies moved");
         starts({"one"}), copy(stage / "incoming", "half", 0);
@@ -463,6 +472,23 @@ int main() {
         const auto copies = rr7::save_copies(root / "days" / "save-history");
         check(copies.size() == 7 && copies[5].label.find("RACE, the last of an earlier day, saved ") == 0 && copies[6].label.find("earlier week") != std::string::npos, "both are listed");
         check(leftovers(kept) == 0, "nothing left over of them");
+    }
+
+    // An older copy put back: the save it replaces is kept as its day's and week's too, and a list on the screen while the copies move
+    // still asks for the copy it shows.
+    {
+        const stdfs::path base = root / "moved", save = base / "savedata" / "RACE", kept = base / "save-history" / "RACE";
+        for (const char* const data : {"one", "two", "three"}) check(save_as(save, kept, data), "a save"), std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto list = rr7::save_copies(base / "save-history");
+        check(list.size() == 2 && save_as(save, kept, "four"), "listed, and then the game saves");
+        check(list.size() == 2 && rr7::ask_save_restore(base / "save-history", list[1]) && text(rr7::read_whole_file(kept / "restore" / "DATA")) == "one", "the copy that was listed, not the one in its place now");
+        for (const char* const data : {"5", "6", "7", "8", "9"}) check(save_as(save, kept, data), "a save");
+        std::string why;
+        check(list.size() == 2 && !rr7::ask_save_restore(base / "save-history", list[1], &why) && why.find("look at the list again") != std::string::npos, "one pushed out since isn't another");
+        check(text(rr7::read_whole_file(kept / "restore" / "DATA")) == "one", "what was asked before stays");
+        stdfs::last_write_time(save / "DATA", stdfs::file_time_type::clock::now() - std::chrono::hours(24 * 15));
+        check(rr7::apply_save_restores(base / "savedata", base / "save-history").size() == 1 && text(rr7::read_whole_file(save / "DATA")) == "one", "put back");
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "9" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "9", "the one it replaced is its day's and its week's last");
     }
 
     // What the list says of a copy: the save's own words, and the damaged ones, called so.
@@ -518,6 +544,10 @@ int main() {
         check(!error && save_as(save, kept, "one") && save_as(save, kept, "two") && text(rr7::read_whole_file(save / "DATA")) == "two" &&
                   copies_hold(kept, 5) == Held{"one"}, "a save and its copy in a folder of 230 characters");
         check(qilin::deep_folder("short") == "short", "a short one is as it was");
+        check(qilin::shown_path(deep).find('?') == std::string::npos && qilin::shown_path("short") == "short", "shown without what only the system takes");
+#if defined(_WIN32)
+        check(qilin::shown_path(L"\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x", "a share's too");
+#endif
         stdfs::remove_all(qilin::deep_folder(root / "deep" / std::string(120, 'x')).parent_path(), error);
     }
 

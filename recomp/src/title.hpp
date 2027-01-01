@@ -65,8 +65,9 @@ inline constexpr std::string_view kDiscFiles[] = {"RR7.DAT",   "BGM.nub",       
 std::vector<std::filesystem::path> split_parts(const std::filesystem::path& usrdir, std::string_view name);
 // What is wrong with the disc's files in `usrdir` (PS3_GAME/USRDIR), and what to do; empty if nothing is. A file missing,
 // or empty, or a part of it empty; with `archive_size` (the size the program's own directory of RR7.DAT gives, if known), an
-// RR7.DAT of another size, whole or in parts.
-std::string check_disc_files(const std::filesystem::path& usrdir, uint64_t archive_size = 0);
+// RR7.DAT of another size, whole or in parts. `longer`: given, one that is longer is said there and not in the answer (a release whose
+// disc nobody here has measured may have more behind what its directory names).
+std::string check_disc_files(const std::filesystem::path& usrdir, uint64_t archive_size = 0, std::string* longer = nullptr);
 // The length of a disc file where the program's disc is known and has been measured (the American and the Japanese, which are the
 // same), else 0. `sha256`: the decrypted program's.
 uint64_t known_disc_file_size(std::string_view sha256, std::string_view name);

@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.20.0] - 2027-01-01
+
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - Linux, Mac, iPhone and iPad: everything under 0.19.2 below is new here too. That version was made for Windows and Android only.
 

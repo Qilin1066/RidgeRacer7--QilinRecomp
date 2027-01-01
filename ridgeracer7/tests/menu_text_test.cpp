@@ -214,7 +214,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // stays English).
     const std::set<std::string_view> unseen = {
         "SELECT", "START", "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
-        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms",
+        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms", "UTC%c%d:%02d",
         "off", "native", "quality", "balanced", "performance", "auto", "edges", "middle", "stretched", "original", "custom", "cross", "circle",
         "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ", " Hz\nSettings not at their defaults:\n", "graphics device: ", "render resolution: ", "x active, ", "x configured\n", "aspect ratio: %.3f:1 active, %s configured\n",
         "x (as set; it takes effect at a start)\n", "frames captured: ", " (the settings menu was open: the paused picture)\n",
@@ -288,8 +288,10 @@ void test_messages() {
        "ridgeracer7.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
     is("This graphics device cannot use the requested render resolution. Using 2x.",
        "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
-    is("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).",
-       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen (Esc).");
+    is("A controller was disconnected: the game is paused. Connect it again, then close this menu.",
+       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen.");
+    is("Left Shift moved here from X.", "Umschalt links wurde von \"X\" hierher verschoben.");
+    is("R moved here from X. X has nothing to press it now.", "R wurde von \"X\" hierher verschoben. X hat jetzt keine Taste mehr.");
 }
 
 // The names on the player's controller stand in for an Xbox 360 pad's (pad_words.hpp).
@@ -300,6 +302,11 @@ void test_button_names() {
     say::g_buttons = &kPad;
     check(say::say("(controller: Back + Start)") == "(controller: Create + Options)", "a controller's own Back and Start");
     check(say::say("Pad A") == "Pad Cross" && say::say("Pad B") == "Pad B" && say::say("Pad Back") == "Pad Back", "a controller's own letters");
+    static constexpr say::ButtonWords kOwnNames{"Create + Options", {"Cross", nullptr, nullptr, nullptr}, "Create", "Options", {"L1", "R1", "L2", "R2"}};
+    say::g_buttons = &kOwnNames;
+    check(say::say("Pad LB, Pad RT (Pad Back) Pad Start.") == "Pad L1, Pad R2 (Pad Create) Pad Options.", "a controller's own shoulders, Back and Start");
+    check(say::say("Pad Left, Pad Alpha") == "Pad Left, Pad Alpha", "no other word is taken for one");
+    say::g_buttons = &kPad;
     say::g_language = Language::German;
     check(say::say("Pad A") == "Pad Kreuz", "a controller's own letters in German");
     say::g_buttons = nullptr;

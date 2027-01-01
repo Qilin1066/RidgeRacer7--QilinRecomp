@@ -1221,7 +1221,7 @@ int main(int argc, char** argv) {
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
-            menu.frame_shown();  // (F9: a capture takes it)
+            menu.frame_shown(flips);  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
             // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
             if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
@@ -1356,7 +1356,7 @@ int main(int argc, char** argv) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         rr7::clock_beat();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
-        if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
+        if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu to go on.");
 #endif
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
         if (const bool gone = !quiet && settings.pause_unfocused && !display.focused() && (away || flips > 0); gone != away) {
@@ -1373,7 +1373,7 @@ int main(int argc, char** argv) {
 #endif
         if (const unsigned pads = display.pad_count(); pads != pads_there) {
             if (pads < pads_there && !quiet && settings.pause_on_disconnect)
-                menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
+                menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu.");
             pads_there = pads;
         }
 #if defined(QILIN_IOS) || defined(__ANDROID__)
@@ -1672,7 +1672,7 @@ int main(int argc, char** argv) {
         if (capture_at && !captured && flips >= capture_at) captured = true, menu.request_capture();
         if (quiet && save_shown.empty()) {
             static uint64_t seen = 0;
-            if (const uint64_t now = flips; now != seen) seen = now, menu.frame_shown();
+            if (const uint64_t now = flips; now != seen) seen = now, menu.frame_shown(now);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }

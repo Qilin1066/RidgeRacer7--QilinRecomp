@@ -45,6 +45,7 @@
 struct ImDrawList;
 struct ImFont;
 union SDL_Event;
+enum ImGuiKey : int;
 
 namespace rr7 {
 
@@ -98,7 +99,7 @@ public:
     // the settings and what the program knows of the machine). `source` gives the game's last picture (RGBA8, its size)
     // or false when there is none yet; the main loop calls frame_shown() after each new one is shown.
     void set_frame_source(std::function<bool(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height)> source) { frame_source_ = std::move(source); }
-    void frame_shown();
+    void frame_shown(uint64_t flips);  // `flips`: the game's so far, without the pictures made between them
     // As F9 does (RR7_CAPTURE, a development aid, asks so at a flip).
     void request_capture();
 
@@ -120,6 +121,12 @@ private:
     void screenshot();
     void copy_details();
     bool key_bound(const char* name) const;
+    // Escape, Android's Back and a controller's Start with a list, a question, a field or a slider in use, or the controls
+    // being moved: they close that, not the menu. True: done.
+    bool close_what_is_on_top();
+    ImGuiKey back_button() const;         // the controller's that goes back: B (Circle), or Cross on a console set so
+    bool answered_no(const char* label);  // a question's first answer, the one that loses nothing, by every way back too
+    std::string close_label() const;
     uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);
     bool take_capture_frame();
     void finish_capture();
@@ -159,6 +166,7 @@ private:
     void overlay_use();
     bool capture_stuck_ = false;
     Banner banner_;
+    float banner_height_ = 0;  // the notice over the open menu's foot, whose last rows scroll clear of it
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
     std::string width_refused_;
     uint64_t opening_since_ = 0;
@@ -226,11 +234,31 @@ private:
     const bool touch_device_ = false;
 #endif
     bool touch_last_ = false;       // the player's last input was a finger's
+    bool pad_last_ = false;         // ... or a controller's, and which one's
+    uint32_t last_pad_ = 0;
+    bool pad_menu_ = false;         // the menu was opened by one: it says which buttons work it
+    // The game's own rate, for F3 beside the pictures made between its own: over the last second or so.
+    uint64_t rate_from_ms_ = 0, rate_from_flips_ = 0;
+    double game_fps_ = 0;
+    bool page_free_ = false, page_back_ = false;  // as the last picture of the page ended: LB and RB, and B, were the page's
+    int page_ = 0, page_asked_ = -1;              // the page shown, and the one a button asks for (until it's there)
+    // The display the window was on, until the player says that they see the new one: it goes back by itself.
+    std::string display_before_;
+    uint64_t display_until_ = 0;
+    void display_back();
+    // What waits for the next start: as the game has it, and as it was when the menu opened.
+    Settings started_;
+    std::string waiting_at_open_;
+    std::string waiting() const;
+    std::vector<std::string> sound_devices_;
+    bool sound_devices_read_ = false;
+    void time_zone_row();
     bool finger_menu_ = false;      // the menu was opened by one: laid out for fingers until it closes
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool finger_sized_ = false;     // the style is
     uint64_t touch_try_until_ = 0;  // the controls shown over the menu while their settings change
-    std::string note_;           // said under the table (what moved where)
+    std::string note_;           // said in the table, at the row it is of (what moved where)
+    int note_row_ = -1;
     // What the file worker's jobs have to say (a failed save, where a capture went), shown by tick().
     struct Mailbox {
         std::mutex mutex;

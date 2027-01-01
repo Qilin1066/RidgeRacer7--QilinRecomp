@@ -34,7 +34,6 @@
 #include "save_screens.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
-#include "menu_pads.hpp"
 #include "menu_touch.hpp"
 #include "touch_controls.hpp"
 
@@ -50,6 +49,8 @@ union SDL_Event;
 enum ImGuiKey : int;
 
 namespace rr7 {
+
+class MenuPads;  // (menu_pads.hpp: not here, as it has ImGui with it)
 
 // The settings written on the file worker's thread (qilin/host/file_worker.hpp), not the caller's: the main loop polls
 // the window and presents, and the write's sync stopped the picture each time F3, F11, the window's size or closing the
@@ -143,7 +144,7 @@ private:
     bool controller_connected() const;
     bool controller_in_use() const;
     void menu_controllers();
-    MenuPads menu_pads_;
+    std::unique_ptr<MenuPads> menu_pads_;
     void pedals();
     const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now

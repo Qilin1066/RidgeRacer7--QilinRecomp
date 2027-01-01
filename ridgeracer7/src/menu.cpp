@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "menu_language.hpp"
+#include "menu_pads.hpp"
 #include "menu_widgets.hpp"
 #include "interpolation_cadence.hpp"
 #include "computer.hpp"
@@ -232,7 +233,7 @@ ShownPads shown_pads(const host::Display& display) {
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, std::mutex& queue)
-    : display_(display), s_(settings), folder_(std::move(folder)), queue_(queue) {
+    : display_(display), s_(settings), folder_(std::move(folder)), menu_pads_(std::make_unique<MenuPads>()), queue_(queue) {
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
     IMGUI_CHECKVERSION();
@@ -686,7 +687,7 @@ void Menu::menu_controllers() {
         if (SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]))  // (those the game has open)
             now.push_back(read_menu_pad(pad, std::ranges::find(no_wheels, pad) == no_wheels.end()));
     SDL_free(ids);
-    menu_pads_.feed(ImGui::GetIO(), now, display_.focused(), float(s_.stick_deadzone) / 100.0f);
+    menu_pads_->feed(ImGui::GetIO(), now, display_.focused(), float(s_.stick_deadzone) / 100.0f);
 }
 
 void Menu::toggle() {

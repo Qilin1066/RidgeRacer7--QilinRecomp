@@ -301,8 +301,8 @@ void renderer_vertices_converted();
 // drawn in it overlaps them (so the bytes land after what was drawn); otherwise textures the batch has read from them
 // are read again at their next use.
 void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
-// The RSX has copied a picture of `rows` rows of `bytes` from one place in guest memory to another: one copied off the screen, all
-// its width, is a screen's in a wider picture too, not one of the game's files (hud_groups.hpp's ScreenCopies). As the draws.
+// The RSX has copied a picture of `rows` rows of `bytes` from one place in guest memory to another: one copied off the screen,
+// all its width, is a screen's in a wider picture too, not one of the game's files (hud_groups.hpp's ScreenCopies). As the draws.
 void renderer_screen_copied(uint32_t from, uint32_t from_pitch, uint32_t to, uint32_t to_pitch, uint32_t bytes, uint32_t rows);
 // The film decoder has written a picture to these guest bytes (after its RendererGuestWrite has ended): a texture wholly
 // inside them is decoded at its next use without its bytes being hashed to see that they changed, and watched from then

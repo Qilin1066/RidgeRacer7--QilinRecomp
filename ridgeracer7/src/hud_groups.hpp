@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 namespace rr7 {
@@ -38,17 +39,31 @@ inline bool split_pass(const HudWindow& w, uint32_t width, uint32_t height, cons
 // is right only where it is stretched again. On the split screen each frame draws one player's half anew and puts the other's
 // there as the frame before left it, by such a copy: kept in its shape, as a picture of the game's files is, it stood in the
 // middle with nothing at its sides, each half in turn. What tells the two apart is that the copy was seen being made, and that
-// what the texture is read from still holds it: some of its bytes are compared, as the game can load a file there later.
+// what the texture is read from still holds it: some of its bytes are compared, as the game can load a file there later. (The
+// game's library copies 1,024 pixels across at most: such a picture comes in two strips, side by side.)
 class ScreenCopies {
 public:
     struct Picture {
         uint32_t address = 0, pitch = 0, bytes = 0, rows = 0;  // `bytes` to a row
         bool operator==(const Picture&) const = default;
     };
+    // Where on the screen a strip was copied from: how far into its rows, of how many bytes, and where the first of those is.
+    struct Strip {
+        uint32_t across = 0, width = 0, row = 0;
+    };
     // `memory`: where guest address 0 is; `wide`: how much wider than the game's the screen was.
-    void copied(const uint8_t* memory, const Picture& picture, float wide) {
-        forget(picture);
-        kept_[next_++ % kept_.size()] = {picture, mark(memory, picture), wide};
+    void copied(const uint8_t* memory, const Picture& strip, const Strip& from, float wide) {
+        if (from.across != 0) {
+            Kept& k = kept_[(next_ - 1) % kept_.size()];  // (the strip before it, just copied)
+            if (k.picture.rows != strip.rows || k.picture.pitch != strip.pitch || k.picture.bytes != from.across || k.picture.address + from.across != strip.address ||
+                k.row != from.row || k.width != from.width || k.wide != wide)
+                return forget(strip);
+            k.picture.bytes += strip.bytes;
+            if (k.picture.bytes == k.width) k.mark = mark(memory, k.picture);
+            return;
+        }
+        forget(strip);
+        kept_[next_++ % kept_.size()] = {strip, strip.bytes == from.width ? mark(memory, strip) : 0, from.width, from.row, wide};
     }
     // Something else was written over it.
     void forget(const Picture& over) {
@@ -59,14 +74,15 @@ public:
     // Whether a texture is such a picture, of a screen as wide as the one it is now drawn on.
     bool holds(const uint8_t* memory, const Picture& texture, float wide) const {
         for (const Kept& k : kept_)
-            if (k.picture.rows && k.picture == texture) return k.wide == wide && k.mark == mark(memory, texture);
+            if (k.picture.rows && k.picture.bytes == k.width && k.picture == texture) return k.wide == wide && k.mark == mark(memory, texture);
         return false;
     }
 
 private:
     struct Kept {
         Picture picture;
-        uint64_t mark = 0;
+        uint64_t mark = 0;  // (once all its width is there)
+        uint32_t width = 0, row = 0;
         float wide = 1.0f;
     };
     std::array<Kept, 8> kept_{};
@@ -83,10 +99,13 @@ private:
         return h;
     }
 };
-// A copy's rows, all of a surface's width of them, off the surface at `address`.
-inline bool rows_of_screen(uint32_t from, uint32_t from_pitch, uint32_t bytes, uint32_t rows, uint32_t address, uint32_t pitch, uint32_t width_bytes, uint32_t height) {
-    if (from < address || from_pitch != pitch || !pitch || bytes != width_bytes || !rows || (from - address) % pitch != 0) return false;
-    return uint64_t{(from - address) / pitch} + rows <= height;
+// Where on the surface at `address` a copy's rows are from; nothing if they aren't rows of it.
+inline std::optional<ScreenCopies::Strip> strip_of_screen(uint32_t from, uint32_t from_pitch, uint32_t bytes, uint32_t rows, uint32_t address, uint32_t pitch,
+                                                          uint32_t width_bytes, uint32_t height) {
+    if (from < address || from_pitch != pitch || !pitch || !bytes || !rows) return std::nullopt;
+    const uint32_t across = (from - address) % pitch, down = (from - address) / pitch;
+    if (uint64_t{across} + bytes > width_bytes || uint64_t{down} + rows > height) return std::nullopt;
+    return ScreenCopies::Strip{across, width_bytes, from - across};
 }
 inline bool hud_touch(const HudRect& a, const HudRect& b) {
     return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;

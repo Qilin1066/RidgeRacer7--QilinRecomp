@@ -4364,9 +4364,9 @@ void renderer_screen_copied(uint32_t from, uint32_t from_pitch, uint32_t to, uin
         if (!g_renderer || !bytes || !rows) return;
         const ScreenCopies::Picture picture{to, to_pitch, bytes, rows};
         for (const auto& [key, s] : g_renderer->surfaces)
-            if (s.desc.format == 8 && is_display_size(s.desc) &&
-                rows_of_screen(from, from_pitch, bytes, rows, s.desc.address, s.desc.pitch, s.desc.width * 4, s.desc.height))
-                return g_screen_copies.copied(guest_memory(), picture, s.wide ? g_renderer->wide : 1.0f);
+            if (s.desc.format == 8 && is_display_size(s.desc))
+                if (const auto strip = strip_of_screen(from, from_pitch, bytes, rows, s.desc.address, s.desc.pitch, s.desc.width * 4, s.desc.height))
+                    return g_screen_copies.copied(guest_memory(), picture, *strip, s.wide ? g_renderer->wide : 1.0f);
         g_screen_copies.forget(picture);
     });
 }

@@ -280,25 +280,34 @@ void screen_copies() {
     std::vector<uint8_t> memory(1 << 20);
     for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 7 + (i >> 9));
     rr7::ScreenCopies copies;
-    const rr7::ScreenCopies::Picture half{0x10000, 1024, 1024, 64}, other{0x40000, 1024, 1024, 64};
+    // The game's two strips of a half: 1,024 pixels across and what is left, from a screen of 1,792 by 128 (pitch 8,192) at 0x1000.
+    const auto off_screen = [](uint32_t across, uint32_t down, uint32_t bytes, uint32_t rows) {
+        return rr7::strip_of_screen(0x1000 + down * 8192 + across, 8192, bytes, rows, 0x1000, 8192, 7168, 128);
+    };
+    const rr7::ScreenCopies::Picture half{0x10000, 7168, 7168, 64}, other{0x90000, 7168, 7168, 64}, left{0x10000, 7168, 4096, 64}, right{0x11000, 7168, 3072, 64};
+    const auto copy_half = [&](uint32_t down, float wide) {
+        copies.copied(memory.data(), left, off_screen(0, down, 4096, 64).value(), wide), copies.copied(memory.data(), right, off_screen(4096, down, 3072, 64).value(), wide);
+    };
     check(!copies.holds(memory.data(), half, 1.0f), "a picture nobody saw copied is the game's own");
-    copies.copied(memory.data(), half, 1.5f);
-    check(copies.holds(memory.data(), half, 1.5f) && !copies.holds(memory.data(), other, 1.5f) && !copies.holds(memory.data(), {0x10000, 1024, 512, 64}, 1.5f),
-          "one copied off the screen is the screen's, and no other");
+    copies.copied(memory.data(), left, off_screen(0, 0, 4096, 64).value(), 1.5f);
+    check(!copies.holds(memory.data(), half, 1.5f) && !copies.holds(memory.data(), left, 1.5f), "one strip isn't yet the screen's width");
+    copies.copied(memory.data(), right, off_screen(4096, 0, 3072, 64).value(), 1.5f);
+    check(copies.holds(memory.data(), half, 1.5f) && !copies.holds(memory.data(), other, 1.5f) && !copies.holds(memory.data(), left, 1.5f),
+          "one copied off the screen in two strips is the screen's, and no other");
     check(!copies.holds(memory.data(), half, 1.0f) && !copies.holds(memory.data(), half, 2.0f), "but not on a screen of another width than it was taken from");
-    std::fill_n(memory.begin() + 0x10000, 65536, uint8_t{0x55});
+    std::fill_n(memory.begin() + 0x10000, 64 * 7168, uint8_t{0x55});
     check(!copies.holds(memory.data(), half, 1.5f), "nor once the game has loaded another there");
-    copies.copied(memory.data(), half, 1.5f);
-    copies.forget({0x1ff00, 1024, 1024, 4});
+    copy_half(64, 1.5f);
+    check(copies.holds(memory.data(), half, 1.5f), "the other player's half the same");
+    copies.forget({0x10000 + 63 * 7168, 1024, 1024, 4});
     check(!copies.holds(memory.data(), half, 1.5f), "nor once something else was copied over its end");
-    for (uint32_t i = 0; i < 20; ++i) copies.copied(memory.data(), i % 2 ? half : other, 1.5f);
+    copies.copied(memory.data(), left, off_screen(0, 0, 4096, 64).value(), 1.5f), copies.copied(memory.data(), right, off_screen(4096, 64, 3072, 64).value(), 1.5f);
+    check(!copies.holds(memory.data(), half, 1.5f), "nor of two strips from different rows");
+    for (uint32_t i = 0; i < 20; ++i) copies.copied(memory.data(), other, off_screen(0, 0, 7168, 64).value(), 1.5f), copy_half(i % 2 * 64, 1.5f);
     check(copies.holds(memory.data(), half, 1.5f) && copies.holds(memory.data(), other, 1.5f), "two of them in turn are both kept");
-    check(rr7::rows_of_screen(0x1000, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) && rr7::rows_of_screen(0x1000 + 540 * 8192, 8192, 7680, 540, 0x1000, 8192, 7680, 1080),
-          "either player's half is copied off the screen");
-    check(!rr7::rows_of_screen(0x1000 + 541 * 8192, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) && !rr7::rows_of_screen(0x1400, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) &&
-              !rr7::rows_of_screen(0x1000, 8192, 3840, 540, 0x1000, 8192, 7680, 1080) && !rr7::rows_of_screen(0x800, 8192, 7680, 540, 0x1000, 8192, 7680, 1080) &&
-              !rr7::rows_of_screen(0x1000, 7680, 7680, 540, 0x1000, 8192, 7680, 1080),
-          "but not rows past its end, or a part of its width, or from somewhere else");
+    check(!off_screen(0, 65, 7168, 64) && !off_screen(4096, 0, 4096, 64) && !rr7::strip_of_screen(0x800, 8192, 7168, 64, 0x1000, 8192, 7168, 128) &&
+              !rr7::strip_of_screen(0x1000, 7168, 7168, 64, 0x1000, 8192, 7168, 128),
+          "and what runs past the screen's rows, or is from somewhere else, is none of it");
 }
 // The log's words around a spoiled mark never leave the 64 KB page the mark is in.
 void mark_words() {

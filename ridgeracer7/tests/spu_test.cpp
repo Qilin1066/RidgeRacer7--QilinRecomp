@@ -39,6 +39,7 @@
 #endif
 
 #include "events.hpp"
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/spu.hpp"
@@ -316,9 +317,11 @@ void tasks() {
         const std::lock_guard lock(seen_mutex);
         check(hosts.size() <= 20, "host threads are kept for the next task");
     }
-    // Many at once.
+    // Many at once, with the system giving no more threads: those there are take them all.
+    rr7::refuse_guest_threads(1000);
     for (uint32_t i = 0; i < 24; ++i) rr7::start_spu_task(setup(i));
     wait_exits(64);
+    rr7::refuse_guest_threads(0);
     check(be32(memory.data() + kLine) == 64, "every task's atomic increment counted once");
     // Each started by the one before: on its host thread, if that one ends; on another, if it could be waiting for it.
     uint32_t ended = 64;
@@ -503,7 +506,8 @@ void store32(uint32_t address, uint32_t value) {
     for (int i = 0; i < 4; ++i) memory[address + static_cast<uint32_t>(i)] = static_cast<uint8_t>(value >> (24 - 8 * i));
 }
 void store64(uint32_t address, uint64_t value) { store32(address, static_cast<uint32_t>(value >> 32)), store32(address + 4, static_cast<uint32_t>(value)); }
-void set_current_thread(uint32_t) {}
+void set_current_thread(uint32_t, const char*) {}
+void thread_waits_in(const char*) {}
 std::span<const qilin::rt::LiftedSpuProgram> spu_programs() { return programs; }
 uint64_t send_event(uint32_t, const Event&) { return kOk; }
 uint64_t receive_event(uint32_t, Event&) { return kEinval; }

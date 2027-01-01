@@ -18,6 +18,7 @@
 
 #include "kernel.hpp"
 #include "owner_word.hpp"
+#include "poll_loops.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -429,21 +430,24 @@ void sys_semaphore_get_value(Cpu& c) {
 // A short sleep is how the game polls (its wait for the RSX's reference, the loop at 0x3a7120, sleeps 30 us a time): it is slept
 // precisely, not as the host's plain sleep, which on Windows is a millisecond or more.
 //
-// Two of its sleeps wait for a word the RSX writes, and end as it has (ReportPoll), at the latest when they would have. By
-// what LR holds in each loop (its function's last call before it); the registers are those the loop reads the word by:
-// - 0xbd928, 5 ms, at each frame's start: until the back-end label (the word at the word at r31) is not 0. The label is
-//   written at the blank the game's thread is woken by; written just after its look, the frame came 5 ms late.
-// - 0x3a7128, 30 us at a time: the SDK's wait for its reference (r30), at the control register's (r31) third word. Slept
-//   on for a millisecond at most rather than woken, and the token taken back, every 30 us.
-constexpr uint32_t kLabelPoll = 0x000BD904, kReferencePoll = 0x003A710C;  // (LR)
+// Two of its sleeps wait for a word the RSX writes, and end as it has (ReportPoll), at the latest when they would have. Known
+// by the loop's own code, in whichever program it is (poll_loops.hpp); the registers are those the loop reads the word by:
+// - the label's (0xbd928 in the USA's), 5 ms, at each frame's start: until the back-end label (the word at the word at r31)
+//   is not 0. The label is written at the blank the game's thread is woken by; written just after its look, the frame came
+//   5 ms late.
+// - the reference's (0x3a7128), 30 us at a time: the SDK's wait for its reference (r30), at the control register's (r31)
+//   third word. Slept on for a millisecond at most rather than woken, and the token taken back, every 30 us.
 void sys_timer_usleep(Cpu& c) {
     constexpr uint64_t kYear = uint64_t{366} * 24 * 3600 * 1000000;  // (longer is as good as for ever, and can't overflow)
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(std::min(c.r[3], kYear));
     const auto r30 = static_cast<uint32_t>(c.r[30]), r31 = static_cast<uint32_t>(c.r[31]);
+    const auto lr = static_cast<uint32_t>(c.lr);
+    // (A thread's first function may have called nothing yet: where it returns to is no code.)
+    const PollLoop loop = lr < 0x10000 || lr == kReturnToHost ? PollLoop::none : poll_loop(lr, [](uint32_t at) { return load32(at); });
     const ScopedBlocking blocking;
-    if (c.lr == kLabelPoll && guest_span(r31, 4) && guest_span(load32(r31), 4))
+    if (loop == PollLoop::label && guest_span(r31, 4) && guest_span(load32(r31), 4))
         ReportPoll::sleep([label = load32(r31)] { return load32(label) != 0; }, until);
-    else if (c.lr == kReferencePoll && guest_span(r31, 12))
+    else if (loop == PollLoop::reference && guest_span(r31, 12))
         ReportPoll::sleep([=] { return load32(r31 + 8) == r30; }, std::max(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
     else
         sleep_until_precisely(until);

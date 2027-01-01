@@ -25,6 +25,7 @@
 #include "machine.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "syscall_names.hpp"
 #include "trace.hpp"
 
@@ -35,7 +36,12 @@ namespace {
 struct Where {
     uint32_t thread = 0;
     std::atomic<const char*> what{nullptr};
-    std::atomic<uint32_t> number{0}, from{0};
+    std::atomic<uint32_t> number{0}, from{0}, first{0};
+    std::atomic<const char*> last_what{nullptr};  // the last call it made (`what` and `number` say only what it is in now)
+    std::atomic<uint32_t> last_number{0};
+    uint64_t listed = 0;  // its calls at the last list (log_guest_threads; g_where_mutex)
+    uint32_t host = 0;    // its host thread, for the system (Windows: where it is in the game's code)
+    char name[32] = "";   // (g_where_mutex; read without it by the thread itself)
     std::atomic<uint64_t> calls{0};
     PastCall past[16] = {};  // a ring of the thread's last calls (written by the thread itself)
     std::atomic<const Cpu*> cpu{nullptr};  // its registers, when it is a PPU thread (for its instruction: RR7_PROFILE)
@@ -59,6 +65,10 @@ void reset_where(Where& w, uint32_t id) {
     w.what.store(nullptr, std::memory_order_relaxed);
     w.number.store(0, std::memory_order_relaxed);
     w.from.store(0, std::memory_order_relaxed);
+    w.first.store(0, std::memory_order_relaxed);
+    w.last_what.store(nullptr, std::memory_order_relaxed);
+    w.last_number.store(0, std::memory_order_relaxed);
+    w.listed = 0;
     w.calls.store(0, std::memory_order_relaxed);
     std::fill(std::begin(w.past), std::end(w.past), PastCall{});
     w.cpu.store(nullptr, std::memory_order_relaxed);
@@ -88,7 +98,8 @@ struct EndOnExit {
 thread_local EndOnExit t_end_on_exit;
 
 uint32_t current_thread() { return t_thread; }
-void set_current_thread(uint32_t id) {
+const char* current_thread_name() { return t_where && t_where->name[0] ? t_where->name : qilin::rt::this_thread_name(); }
+void set_current_thread(uint32_t id, const char* name) {
     t_thread = id;
     trace::t_thread = id;
     static_cast<void>(&t_end_on_exit);  // (made, so that it is destroyed with the thread)
@@ -108,6 +119,8 @@ void set_current_thread(uint32_t id) {
         }
     }
     reset_where(*t_where, id);
+    std::snprintf(t_where->name, sizeof t_where->name, "%s", name ? name : "");
+    t_where->host = host_thread_id();
     t_wait_mark = &t_where->mark;
 }
 
@@ -122,17 +135,25 @@ EndOnExit::~EndOnExit() {
 constexpr const char* kRingingTheRsx = "the RSX's check at a call (rsx_poke)";
 constexpr const char* kBackOnACore = "taking a core back, or giving way, after a call";
 
-void thread_enters(const char* what, uint32_t number, uint32_t from) {
+void thread_enters(const char* what, uint32_t number, uint32_t from, uint32_t first) {
     ++t_native_depth;
     if (t_where) t_where->number.store(0, std::memory_order_relaxed), t_where->what.store(kRingingTheRsx, std::memory_order_relaxed);
     rsx_poke();  // (the RSX may be waiting for a word this thread has just written: put, a label)
     if (!t_where) return;
     t_where->number.store(number, std::memory_order_relaxed);
     t_where->from.store(from, std::memory_order_relaxed);
+    t_where->first.store(first, std::memory_order_relaxed);
+    t_where->last_number.store(number, std::memory_order_relaxed);
+    t_where->last_what.store(what, std::memory_order_relaxed);
     t_where->what.store(what, std::memory_order_relaxed);
     const uint64_t calls = t_where->calls.load(std::memory_order_relaxed);
     t_where->past[calls % 16] = {number ? nullptr : what, number, from};
     t_where->calls.store(calls + 1, std::memory_order_relaxed);  // (only its own thread counts: no locked addition)
+}
+
+void thread_waits_in(const char* what) {
+    if (!t_where) return;
+    t_where->what.store(what, std::memory_order_relaxed);
 }
 
 size_t past_calls(PastCall* out, size_t most) {
@@ -167,12 +188,40 @@ void thread_leaves() {
     if (t_where) t_where->what.store(nullptr, std::memory_order_relaxed);
 }
 
+namespace {
+// A call by name: an import's, or a system call's number and name.
+std::string named_call(const char* what, uint32_t number) {
+    if (!number) return what ? what : "nothing";
+    const qilin::SystemCallName* const known = qilin::system_call_name(number);
+    return "system call " + std::to_string(number) + (known ? " (" + std::string(known->name) + ")" : std::string());
+}
+}  // namespace
+
+// One line a thread: its name, whether it moves (its calls since the list before), and what it is in: a call and what that
+// waits for (the call's first argument names the object of most that wait), or the game's own code and where there.
 void log_guest_threads() {
     const std::lock_guard lock(g_where_mutex);
-    for (const Where& w : g_where) {
-        const char* const what = w.what.load();
-        qilin::rt::log("watch: thread %08x, %llu calls to the system; %s%s (%u), called from %08x", w.thread, static_cast<unsigned long long>(w.calls.load()),
-                       what ? "inside " : "in the game's own code, last out of ", what ? what : "its last call", w.number.load(), w.from.load());
+    for (Where& w : g_where) {
+        if (!w.thread || w.ended.load(std::memory_order_relaxed)) continue;
+        const char* const what = w.what.load(std::memory_order_relaxed);
+        const uint32_t number = w.number.load(std::memory_order_relaxed), from = w.from.load(std::memory_order_relaxed), first = w.first.load(std::memory_order_relaxed);
+        const auto mark = static_cast<WaitMark>(w.mark.load(std::memory_order_relaxed));
+        const uint64_t calls = w.calls.load(std::memory_order_relaxed);
+        char text[192], caller[40] = "";
+        std::string where;
+        if (calls) std::snprintf(caller, sizeof caller, ", called from %08x", from);
+        if (what) {
+            where = "inside " + named_call(what, number);
+            if (calls) std::snprintf(text, sizeof text, " on %08x%s", first, caller), where += text;
+            where += mark == WaitMark::blocked ? ": it waits" : mark == WaitMark::core ? ": it waits for a core" : "";
+        } else {
+            where = "in the game's own code" + places_in_game(w.host);
+            if (calls) where += ", last out of " + named_call(w.last_what.load(std::memory_order_relaxed), w.last_number.load(std::memory_order_relaxed)) + caller;
+        }
+        std::snprintf(text, sizeof text, "watch: thread %08x%s%s%s, %llu calls to the system (%llu since the last list); ", w.thread, w.name[0] ? " (" : "", w.name,
+                      w.name[0] ? ")" : "", static_cast<unsigned long long>(calls), static_cast<unsigned long long>(calls - w.listed));
+        w.listed = calls;
+        qilin::rt::log("%s%s", text, where.c_str());
     }
 }
 

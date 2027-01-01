@@ -8,22 +8,29 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "camera_constants.hpp"
 #include "camera_width.hpp"
+#include "exit_limit.hpp"
+#include "gcm.hpp"
 #include "guest_clock.hpp"
 #include "import_names.hpp"
 #include "kernel.hpp"
+#include "kernel_sched.hpp"
 #include "left_out.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/quit_request.hpp"
 #include "qilin/rt/dispatch.hpp"
 #include "qilin/rt/memory.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "renderer.hpp"
 #include "syscall_names.hpp"
 #include "trace.hpp"
@@ -54,6 +61,7 @@ struct Machine {
     std::array<std::atomic<void (*)(Cpu&)>, kNativeFunctions> natives{};
     std::mutex natives_mutex;
     uint32_t natives_count = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> segments;  // the program's: where, and how many bytes
 };
 Machine* g_machine = nullptr;
 // What every call through a register needs, by itself: the functions by address, and of each import only what its calls use
@@ -97,7 +105,7 @@ void on_import(Cpu& c, uint32_t index) {
     const ImportCall import = g_import_calls[index];
     if (!import.handler) not_provided(c, g_machine->imports[index]);
     trace::note(trace::Kind::Enter, trace::kImport | index, static_cast<uint32_t>(c.r[3]));
-    thread_enters(import.name, 0, static_cast<uint32_t>(c.lr));
+    thread_enters(import.name, 0, static_cast<uint32_t>(c.lr), static_cast<uint32_t>(c.r[3]));
     if (!g_watch_calls) {
         import.handler(c);
         thread_leaves();
@@ -140,7 +148,7 @@ void on_system_call(Cpu& c, uint32_t pc) {
     const uint32_t number = static_cast<uint32_t>(c.r[11]);
     if (const auto handler = find_native_system_call(number)) {
         trace::note(trace::Kind::Enter, number, static_cast<uint32_t>(c.r[3]));
-        thread_enters("a system call", number, pc);
+        thread_enters("a system call", number, pc, static_cast<uint32_t>(c.r[3]));
         if (!g_watch_calls) {
             handler(c);
             thread_leaves();
@@ -302,10 +310,35 @@ bool camera_aspect_known(const qilin::Elf& elf) {
     return found.known;
 }
 
+void log_where_all_are() {
+    const auto done = std::make_shared<std::atomic<bool>>(false);
+    if (!qilin::rt::wanted_thread("saying where the game's threads are", [&] {
+            std::thread([done] {
+                log_guest_threads();
+                rsx_report();
+                spurs_report();
+                done->store(true);
+            }).detach();
+        }))
+        return;
+    for (int i = 0; i < 300 && !done->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!done->load()) log("(where the game's threads are couldn't be said whole: one of them holds a lock that takes)");
+}
+
 static std::atomic<bool> g_little_time{false};
 void little_time_left() { g_little_time = true; }
 
+void begin_end(int code) {
+    bool soon = false;
+    (void)qilin::host::quit_requested(&soon);
+    (void)code, (void)soon;
+#if !defined(QILIN_PGO_GENERATE)  // (a profiling build's counts, and a trace, take what they take)
+    if (!trace::on()) end_within(std::chrono::milliseconds(soon || g_little_time ? 4500 : 20000), code);
+#endif
+}
+
 void exit_process(int code) {
+    begin_end(code);
     // The settings and an F9 capture asked of the file worker (menu.cpp), written before the end. (Signing out or the console
     // closed: the system ends the game itself after some five seconds, so the waits are shorter and the rest still done.)
     bool soon = false;
@@ -361,6 +394,12 @@ void call_guest(Cpu& c, uint32_t code) {
 TlsImage tls_image() { return g_machine->tls; }
 
 std::span<const qilin::rt::LiftedSpuProgram> spu_programs() { return g_machine->spu_programs; }
+
+uint64_t program_room(uint32_t address) {
+    for (const auto& [at, bytes] : g_machine->segments)
+        if (address >= at && address - at < bytes) return bytes - (address - at);
+    return 0;
+}
 
 uint32_t native_function(void (*handler)(Cpu&)) {
     uint32_t index;
@@ -425,6 +464,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     machine.info = std::move(info);
     machine.functions = functions;
     g_functions = qilin::rt::FunctionIndex(functions);
+    set_stuck_report(log_where_all_are);
     machine.started = std::chrono::steady_clock::now();
     g_clock.on_gap = [](int64_t ns) {
         qilin::rt::log("the game didn't run for %.0f s (the computer slept?): that time is left out of its clock", static_cast<double>(ns) / 1e9);
@@ -438,6 +478,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     for (const qilin::ElfSegment& s : elf.segments()) {
         if (s.type != qilin::kPtLoad || s.memory_size == 0) continue;
         commit(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
+        machine.segments.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
         const auto bytes = elf.bytes_at(s.address, s.file_size);
         if (s.file_size && bytes.empty()) fatal("the program's segment at %08x isn't in the file", static_cast<uint32_t>(s.address));
         std::memcpy(memory + s.address, bytes.data(), bytes.size());
@@ -506,7 +547,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     // The first thread: its stack, the table of contents, and a return address that ends the process.
     const uint32_t stack_size = elf.process_param() ? elf.process_param()->primary_stack_size : 0x10000u;
     commit(kStackTop - stack_size, stack_size);
-    set_current_thread(kFirstThreadId);
+    set_current_thread(kFirstThreadId, "the first");
     profile_guest_thread(kFirstThreadId);
     add_thread(kFirstThreadId, elf.process_param() ? elf.process_param()->primary_priority : 1001);
     cpu.r[1] = kStackTop - 0x80;

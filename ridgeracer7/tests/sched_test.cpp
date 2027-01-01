@@ -11,17 +11,26 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <mutex>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "events.hpp"
 #include "kernel.hpp"
+#include "kernel_sched.hpp"
+#include "poll_loops.hpp"
 #include "video.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 using namespace std::chrono_literals;
@@ -44,6 +53,7 @@ using rr7::Cpu;
 std::vector<uint8_t> memory(1u << 20);
 thread_local uint32_t thread_id = rr7::kFirstThreadId;
 std::pair<uint32_t, uint64_t> video_write{}, video_read{};
+std::atomic<bool> refusal_said{false};  // (the scheduler's line on priorities the system refuses)
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -1627,6 +1637,61 @@ void video_modes() {
           "an unavailable audio format can be rejected without terminating the game");
 }
 
+// A thread let go that never goes on: before the stop, the log is told where the others are.
+void stuck() {
+    std::atomic<uint32_t> word{1};
+    static rr7::Hold h;
+    h.stuck_after = 300ms;
+    rr7::set_stuck_report([] { std::fprintf(stderr, "where the others are\n"); });
+    h.begin(0, 1, true);
+    h.catch_up([&](uint32_t) { return word.load(); }, [] {});
+    check(false, "a hold nobody goes on from stops the game");
+}
+
+// The game's two loops known by their code, at the USA's addresses, Japan's, and anywhere; the game's own words.
+void poll_loops() {
+    constexpr uint32_t kLabel[] = {0xE8410028, 0x817E801C, 0x812B0000, 0x80090000, 0x2FA00000, 0x409E0024, 0x7D7F5B78, 0x38601388,
+                                   0x3960008D, 0x44000002, 0x83BF0000, 0x801D0000, 0x2FA00000, 0x419EFFE8};
+    constexpr uint32_t kReference[] = {0xE8410028, 0x80030008, 0x7C7F1B78, 0x7F9E0040, 0x419E001C, 0x3860001E, 0x3960008D, 0x44000002, 0x83BF0008, 0x7F9EE840, 0x409EFFEC};
+    std::map<uint32_t, uint32_t> program;
+    const auto word = [&](uint32_t at) { return program.contains(at) ? program[at] : 0u; };
+    const auto put = [&](uint32_t at, std::span<const uint32_t> code) { for (const uint32_t w : code) program[at] = w, at += 4; };
+    for (const auto& [label, reference] : {std::pair{0xBD904u, 0x3A710Cu}, std::pair{0xBD9A8u, 0x3A757Cu}, std::pair{0x123450u, 0x345678u}}) {
+        program.clear(), put(label, kLabel), put(reference, kReference);
+        program[label + 4] = 0x817E8A04;  // (another place in the table of contents)
+        check(rr7::poll_loop(label, word) == rr7::PollLoop::label && rr7::poll_loop(reference, word) == rr7::PollLoop::reference, "both loops, wherever they are");
+        check(rr7::poll_loop(label + 4, word) == rr7::PollLoop::none && rr7::poll_loop(0x200000, word) == rr7::PollLoop::none, "and nothing else");
+        program[label + 28] = 0x38601389;
+        check(rr7::poll_loop(label, word) == rr7::PollLoop::none, "nor a loop like it with another sleep");
+    }
+    // And the sleep itself, in the loop at another address than the USA's: the word there already, it ends at once.
+    constexpr uint32_t kAt = 0x12000, kPointer = 0x13000, kWord = 0x13010;
+    uint32_t at = kAt;
+    for (const uint32_t w : kLabel) rr7::store32(at, w), at += 4;
+    rr7::store32(kPointer, kWord), rr7::store32(kWord, 1);
+    Cpu c;
+    c.lr = kAt, c.r[31] = kPointer, c.r[3] = 2'000'000, c.r[11] = 141;
+    const auto from = std::chrono::steady_clock::now();
+    system_call(141)(c);
+    check(std::chrono::steady_clock::now() - from < 1s, "the label's sleep ends with the label in any program");
+}
+
+// A system that lets no thread be raised is said to, once.
+void raised() {
+#if defined(__linux__)
+    std::thread([] {
+        rr7::raise_frame_thread("the test");
+        check(getpriority(PRIO_PROCESS, 0) < 0 || refusal_said.load(), "raised, or said that it isn't");
+        check(std::string_view(qilin::rt::this_thread_name()) == "the test", "named");
+    }).join();
+#else
+    std::thread([] {
+        rr7::raise_frame_thread("the test");
+        check(std::string_view(qilin::rt::this_thread_name()) == "the test", "named");
+    }).join();
+#endif
+}
+
 }  // namespace
 
 namespace rr7 {
@@ -1656,7 +1721,9 @@ void renderer_guest_access(uint32_t address, uint64_t bytes) { video_read = {add
 }  // namespace rr7
 
 namespace qilin::rt {
-void log(const char*, ...) {}
+void log(const char* format, ...) {
+    if (std::string_view(format).starts_with("(scheduler) the system lets")) refusal_said = true;
+}
 [[noreturn]] void fatal(const char* format, ...) {
     std::fprintf(stderr, "unexpected fatal: %s\n", format);
     std::_Exit(1);
@@ -1703,6 +1770,9 @@ int main(int argc, char** argv) {
     else if (name == "events-attributes") events_attributes();
     else if (name == "stress") stress();
     else if (name == "hold") hold();
+    else if (name == "stuck") stuck();
+    else if (name == "poll-loops") poll_loops();
+    else if (name == "raised") raised();
     else if (name == "wait-spans") wait_spans();
     else if (name == "video") video_modes();
     else check(false, "no such case");

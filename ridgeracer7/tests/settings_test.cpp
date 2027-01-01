@@ -14,6 +14,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <tuple>
 #include <thread>
 
 #include "last_stop.hpp"
@@ -559,6 +560,47 @@ int main() {
                       stop_report(dir / "none.log").empty() && !std::filesystem::exists(dir / "crash.log.new"),
                   "a run that ended as asked leaves the last stop's log");
             check(std::filesystem::last_write_time(dir / "crash.log") == std::filesystem::last_write_time(dir / "a.log") && log_time(dir / "crash.log").starts_with("20"), "with its time");
+            // A run that ended without a word is told from one that ended as asked, with a stop, or is still at its last files.
+            {
+                {
+                    // A start during the last run's end: as it is each second, who has the folder and what the log says.
+                    const auto start = [](std::string_view ends, size_t free_at, size_t given_up_at = 99) {
+                        size_t second = 0, shown = 0;
+                        const Restart is = take_over([&] { return ++second == free_at; },
+                                                     [&] {
+                                                         const char at = ends[std::min(second, ends.size()) - 1];
+                                                         return at == 'e' ? LogEnd::ending : at == 'r' ? LogEnd::cut : at == 'n' ? LogEnd::none : LogEnd::asked;
+                                                     },
+                                                     [&] { return ++shown < given_up_at; });
+                        return std::tuple(is, second, shown);
+                    };
+                    check(start("e", 2) == std::tuple(Restart::had, size_t{2}, size_t{0}), "a short end: nothing to see");
+                    check(start("eeeeea", 9) == std::tuple(Restart::had, size_t{9}, size_t{6}), "a long one is shown from the third second");
+                    check(start("r", 99) == std::tuple(Restart::running, size_t{3}, size_t{0}), "a game that runs is said to");
+                    check(start("eeeenr", 99) == std::tuple(Restart::leave, size_t{6}, size_t{3}), "another start had it first: left without a word");
+                    check(start("e", 99, 4) == std::tuple(Restart::leave, size_t{6}, size_t{4}), "given up by the player");
+                    check(std::get<0>(start("e", 99)) == Restart::still_ending, "not for ever");
+                }
+                const auto log = [&](const char* name, std::string_view written) { std::ofstream(dir / name, std::ios::binary) << written; return dir / name; };
+                const std::string first = "Ridge Racer 7 QilinRecomp 0.20.0 (Windows x86-64)\n";
+                const auto cut = log("cut.log", first + "[   1.234] flip 600: 1280x720\r\n[  12.345] watchdog: the game has shown no new frame for 10 s\n");
+                check(log_end(cut) == LogEnd::cut && log_end(dir / "a.log") == LogEnd::stopped && log_end(dir / "b.log") == LogEnd::asked && log_end(dir / "none.log") == LogEnd::none,
+                      "how a run ended, from its log");
+                check(log_end(log("timed.log", first + "stopped: RR7_SECONDS's 5 seconds are over\nthe process ended with code 0\n")) == LogEnd::asked, "a timed run ends as asked");
+                check(log_end(log("ending.log", first + "[  61.002] " + std::string(kEnding) + "\n")) == LogEnd::ending, "a run at its last files");
+                check(log_end(log("two.log", first + "the process ended with code 0\n\n" + first + "[   0.100] on it goes\n")) == LogEnd::cut, "the last run of a log two are in");
+                check(last_lines(cut) == std::vector<std::string>{"Ridge Racer 7 QilinRecomp 0.20.0 (Windows x86-64)", "[   1.234] flip 600: 1280x720",
+                                                                  "[  12.345] watchdog: the game has shown no new frame for 10 s"},
+                      "its last lines");
+                check(without_time("[  12.345] a") == "a" && without_time("[x] a") == "[x] a" && without_time("a") == "a", "a line without its time");
+                keep_stop_log(cut, dir / "crash.log", true);
+                check(stop_in_log(dir / "crash.log") == "the disc's gone", "a stop's log isn't given up for one without a word");
+                keep_stop_log(cut, dir / "other.log");
+                check(!std::filesystem::exists(dir / "other.log"), "not kept where it isn't asked for (a phone's)");
+                keep_stop_log(cut, dir / "other.log", true);
+                check(log_end(dir / "other.log") == LogEnd::cut, "kept where there is no other");
+                check(stop_was_shown(log("shown.log", "stopped: x\n  (said on the screen)\n")) && !stop_was_shown(dir / "a.log"), "whether a stop was shown");
+            }
         }
         {
             // What a report says of the run: hours in, a clock and counts as large as they come, and only a line's room of each.

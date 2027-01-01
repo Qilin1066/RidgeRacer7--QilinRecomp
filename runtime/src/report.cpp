@@ -153,13 +153,26 @@ void writer() {
     }
 }
 void flush_at_exit() { flush_log(); }
+const std::chrono::steady_clock::time_point g_started = std::chrono::steady_clock::now();
+// The time since the start, before a line of the log's: what a player tells by the clock ("it stuttered after ten minutes")
+// can be found in it. Not before the lines that are looked for as they are (the build's, a stop's, the end's), nor before
+// those that go with the one above them (they begin with a space).
+std::string time_before(const char* text) {
+    for (const char* plain : {" ", "stopped: ", "the process ended with code "})
+        if (std::strncmp(text, plain, std::strlen(plain)) == 0) return {};
+    if (!*text || (g_build[0] && std::strcmp(text, g_build) == 0)) return {};
+    char time[32];
+    std::snprintf(time, sizeof time, "[%8.3f] ", std::chrono::duration<double>(std::chrono::steady_clock::now() - g_started).count());
+    return time;
+}
 void write_line(const char* prefix, const char* format, std::va_list arguments) {
     char text[1024];
     std::va_list copy;
     va_copy(copy, arguments);
     const int length = std::vsnprintf(text, sizeof text, format, copy);
     va_end(copy);
-    std::string line = prefix;
+    if (length < 0) text[0] = '\0';
+    std::string line = time_before(text) + prefix;
     if (length >= 0 && static_cast<size_t>(length) < sizeof text) {
         line += text;
     } else if (length >= 0) {
@@ -416,7 +429,10 @@ void fatal(const char* format, ...) {
     va_end(arguments);
     if (void (*const tell)() = g_after_fatal.exchange(nullptr, std::memory_order_acq_rel)) tell();
 #if defined(QILIN_IOS)
-    if (g_fatal_hook) g_fatal_hook(text);
+    if (g_fatal_hook) {
+        crash_line("  (said on the screen)");  // (a fault's report can't be, there: the next start tells of one without this line)
+        g_fatal_hook(text);
+    }
 #else
     show_stop(text);
 #endif

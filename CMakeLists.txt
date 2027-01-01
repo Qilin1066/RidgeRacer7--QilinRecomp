@@ -150,6 +150,7 @@ qilin_tool(qilin_recomp)
 add_library(qilin_rt STATIC
     runtime/src/memory.cpp
     runtime/src/report.cpp
+    runtime/src/thread_name.cpp
     runtime/src/unwind.cpp
 )
 target_include_directories(qilin_rt PUBLIC runtime/include)
@@ -188,7 +189,25 @@ target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Th
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
 set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
 add_test(NAME ridgeracer7_report_fatal COMMAND ridgeracer7_report_test fatal)
+add_test(NAME ridgeracer7_report_times COMMAND ridgeracer7_report_test times)
+set_tests_properties(ridgeracer7_report_times PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION
+    "^The test QilinRecomp 1[^\n]*\n\\[ +0\\.[0-9][0-9][0-9]\\] a line\r?\n  under it\r?\nstopped: as it is\r?\nthe process ended with code 0\r?\nnamed: the test")
 set_tests_properties(ridgeracer7_report_fatal PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "stopped: the reason 7\r?\n  what is known")
+# The limit over the program's end: a last step that hangs, and a file still being written.
+add_executable(ridgeracer7_exit_limit_test ridgeracer7/tests/exit_limit_test.cpp ridgeracer7/src/exit_limit.cpp host/src/writes_under_way.cpp)
+target_include_directories(ridgeracer7_exit_limit_test PRIVATE ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_exit_limit_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_exit_hang COMMAND ridgeracer7_exit_limit_test hang)
+add_test(NAME ridgeracer7_exit_files COMMAND ridgeracer7_exit_limit_test files)
+add_test(NAME ridgeracer7_exit_stop COMMAND ridgeracer7_exit_limit_test stop)
+set_tests_properties(ridgeracer7_exit_hang ridgeracer7_exit_files ridgeracer7_exit_stop PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_exit_stop PROPERTIES PASS_REGULAR_EXPRESSION "the stop was told whole" FAIL_REGULAR_EXPRESSION "the end took longer")
+set_tests_properties(ridgeracer7_exit_hang PROPERTIES PASS_REGULAR_EXPRESSION "the end took longer than 1 s[^\n]*\n[^\n]*the process ended with code 0")
+set_tests_properties(ridgeracer7_exit_files PROPERTIES PASS_REGULAR_EXPRESSION "the save is whole[^\n]*\n[^\n]*the end took longer than 1 s")
+add_executable(ridgeracer7_watch_test ridgeracer7/tests/watch_test.cpp ridgeracer7/src/computer.cpp)
+target_include_directories(ridgeracer7_watch_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_watch_test PRIVATE qilin_game qilin_warnings)
+add_test(NAME ridgeracer7_watch_test COMMAND ridgeracer7_watch_test)
 # The guest's clock: time the computer slept left out of it.
 add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
 target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
@@ -225,7 +244,7 @@ target_include_directories(ridgeracer7_two_players_test PRIVATE recomp/src runti
 target_link_libraries(ridgeracer7_two_players_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_two_players_test COMMAND ridgeracer7_two_players_test)
 add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_test.cpp
-    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/computer.cpp
+    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/computer.cpp
     runtime/src/memory.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
@@ -288,7 +307,7 @@ target_link_libraries(ridgeracer7_fault_retry_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_fault_retry_test COMMAND ridgeracer7_fault_retry_test)
 set_tests_properties(ridgeracer7_fault_retry_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
-    ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
+    ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp runtime/src/thread_name.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_timer_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_timer_test COMMAND ridgeracer7_timer_test)
@@ -323,7 +342,7 @@ add_test(NAME ridgeracer7_test_driver_test COMMAND ridgeracer7_test_driver_test)
 set(QILIN_LAUNCHER_QILIN qilin)
 include(tools/player-kit/launcher/launcher.cmake)
 add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
-    ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/tty.cpp)
+    ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/tty.cpp)
 target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_game qilin_warnings Threads::Threads)  # (qilin_game: title.hpp's content helpers, for fs.cpp)
 foreach(case open read-close read-other files content disc-retries read-ahead threads stack tty)
@@ -332,16 +351,17 @@ foreach(case open read-close read-other files content disc-retries read-ahead th
 endforeach()
 # SPU threads and SPURS tasks (spu.cpp) with made-up programs, no game.
 add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp ridgeracer7/src/guest_thread.cpp
-    ridgeracer7/src/host_profile.cpp)
+    ridgeracer7/src/host_profile.cpp runtime/src/thread_name.cpp)
 if(WIN32)
     target_link_libraries(ridgeracer7_spu_test PRIVATE dbghelp)
 endif()
 target_include_directories(ridgeracer7_spu_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spu_test PRIVATE qilin_game qilin_host qilin_warnings Threads::Threads)  # (qilin_host: the sound core's thread priority)
-foreach(case tasks group)
+foreach(case tasks group refused no-threads)
     add_test(NAME ridgeracer7_spu_${case} COMMAND ridgeracer7_spu_test ${case})
     set_tests_properties(ridgeracer7_spu_${case} PROPERTIES TIMEOUT 60)
 endforeach()
+set_tests_properties(ridgeracer7_spu_no-threads PROPERTIES PASS_REGULAR_EXPRESSION "the host won't start a thread[^\n]*1 SPU tasks wait")
 add_executable(ridgeracer7_spurs_test ridgeracer7/tests/spurs_test.cpp ridgeracer7/src/spurs.cpp)
 target_include_directories(ridgeracer7_spurs_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spurs_test PRIVATE qilin_warnings Threads::Threads)
@@ -350,14 +370,15 @@ add_test(NAME ridgeracer7_spurs_marks COMMAND ridgeracer7_spurs_test marks)
 set_tests_properties(ridgeracer7_spurs_capacity ridgeracer7_spurs_marks PROPERTIES TIMEOUT 60)
 # The scheduler and the synchronisation objects' waking orders, with guest memory stood in.
 add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
-    ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
+    ridgeracer7/src/kernel_sched.cpp runtime/src/thread_name.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
 target_include_directories(ridgeracer7_sched_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Threads)
 foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking behind timer-floor free mutex-fifo mutex-priority semaphore-fifo
-        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold wait-spans video)
+        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold stuck poll-loops raised wait-spans video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
     set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 60)
 endforeach()
+set_tests_properties(ridgeracer7_sched_stuck PROPERTIES PASS_REGULAR_EXPRESSION "where the others are\r?\nunexpected fatal: a thread was let go")
 # The sound mixer's pacing against a fake sound card and a fake game, and its ports' blocks: no window, card or game.
 add_executable(ridgeracer7_audio_test ridgeracer7/tests/audio_test.cpp)
 target_include_directories(ridgeracer7_audio_test PRIVATE host/include ridgeracer7/src)
@@ -740,6 +761,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
     ridgeracer7/src/audio.cpp
     ridgeracer7/src/computer.cpp
+    ridgeracer7/src/exit_limit.cpp
     ridgeracer7/src/fault.cpp
     ridgeracer7/src/font.cpp
     ridgeracer7/src/fs.cpp
@@ -817,11 +839,37 @@ target_link_libraries(ridgeracer7_machine PUBLIC qilin_game qilin_rt qilin_host 
 # are left as a report has them.
 add_executable(ridgeracer7_machine_test ridgeracer7/tests/machine_test.cpp)
 target_link_libraries(ridgeracer7_machine_test PRIVATE ridgeracer7_machine qilin_warnings Threads::Threads)
-foreach(case calls commands lost exit)
+set(RR7_MACHINE_CASES calls commands lost exit list leaf)
+if(WIN32)
+    list(APPEND RR7_MACHINE_CASES null heap)
+endif()
+# (Where the system says which function of the program an address is in, or the code between two shows it: not Apple's, nor
+# Windows on ARM64.)
+if(NOT APPLE AND NOT (WIN32 AND QILIN_ARM64))
+    list(APPEND RR7_MACHINE_CASES native)
+endif()
+foreach(case ${RR7_MACHINE_CASES})
     add_test(NAME ridgeracer7_machine_${case} COMMAND ridgeracer7_machine_test ${case})
     set_tests_properties(ridgeracer7_machine_${case} PROPERTIES TIMEOUT 60 ENVIRONMENT "RR7_QUIET=1")
 endforeach()
 set_tests_properties(ridgeracer7_machine_lost PROPERTIES PASS_REGULAR_EXPRESSION "stopped: The game's list of what to draw was damaged[^\n]*deadbeef")
+# (The second list: nothing has moved since the first. Where a thread is in the game's own code is known on Windows alone.)
+if(WIN32)
+    set(RR7_IN_GAME " at 00010010, under 00010030")
+endif()
+set_tests_properties(ridgeracer7_machine_list PROPERTIES PASS_REGULAR_EXPRESSION
+    "thread 00000077 .waiter., 1 calls to the system .0 since the last list.; inside system call 92 .sys_semaphore_wait. on 96000012, called from 12345678.*thread 00000078 .runner.[^\n]*in the game's own code${RR7_IN_GAME}.*the RSX: get [0-9a-f]+, put [0-9a-f]+")
+set_tests_properties(ridgeracer7_machine_leaf PROPERTIES PASS_REGULAR_EXPRESSION
+    "stopped: a[^\n]*guest address 50000000[^\n]*the first[^\n]*\n(  [^\n]*\n)*  in the game's function 00010020\r?\n  called from the game's function 00010030\r?\n(  [^\n]*\n)*  host:[^\n]*.50000000.")
+if(TEST ridgeracer7_machine_native)
+set_tests_properties(ridgeracer7_machine_native PROPERTIES PASS_REGULAR_EXPRESSION
+    "in the runtime's own code, called by the game's.\r?\n  in ridgeracer7_machine_test[^\n]*\n  called from the game's function 00010030")
+endif()
+if(WIN32)
+    set_tests_properties(ridgeracer7_machine_null PROPERTIES PASS_REGULAR_EXPRESSION "stopped: running code[^\n]*\n(  [^\n]*\n)*  called from the game's function 00010030")
+    set_tests_properties(ridgeracer7_machine_heap PROPERTIES PASS_REGULAR_EXPRESSION
+        "stopped: the program's own memory .its heap. was found damaged(.*)  called from the game's function 00010000(.*)no message could be shown")
+endif()
 set_tests_properties(ridgeracer7_machine_exit PROPERTIES
     PASS_REGULAR_EXPRESSION "stopped: the game ended itself with code 1[^\n]*\n.*  after 0:00:.*the computer had refused the game memory before"
     FAIL_REGULAR_EXPRESSION "stopped: .*stopped: ;refused the game memory.*refused the game memory;after 0:00:.*after 0:00:")

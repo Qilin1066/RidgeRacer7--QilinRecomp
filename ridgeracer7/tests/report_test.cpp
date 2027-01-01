@@ -11,6 +11,7 @@
 
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/thread.hpp"
+#include "qilin/rt/thread_name.hpp"
 
 namespace {
 int failures = 0;
@@ -27,6 +28,15 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "fatal") == 0) {
         set_after_fatal([] { crash_line("  what is known"); });
         fatal("the reason %d", 7);
+    }
+    // "times": a line has the time since the start before it, but for those looked for as they are and those under another.
+    if (argc > 1 && std::strcmp(argv[1], "times") == 0) {
+        set_build("The test", "1.0");
+        log("a %s", "line"), log("  under it"), log("stopped: as it is"), log("the process ended with code 0");
+        flush_log();
+        name_this_thread("the test");
+        std::fprintf(stderr, "named: %s\n", this_thread_name());
+        return 0;
     }
     using Clock = std::chrono::steady_clock;
     // A thread refused twice is had the third time; one that isn't needed is done without.

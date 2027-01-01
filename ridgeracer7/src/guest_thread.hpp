@@ -30,6 +30,9 @@ class GuestThread {
 public:
     GuestThread() noexcept = default;
     explicit GuestThread(std::function<void()> fn);
+    // The same, where the game can do without: one that isn't joinable if the system refuses the thread `tries` times, a
+    // tenth of a second apart (`why`: errno's number for it).
+    static GuestThread if_given(std::function<void()> fn, int tries, int* why = nullptr);
     GuestThread(GuestThread&& other) noexcept;
     GuestThread& operator=(GuestThread&& other) noexcept;
     GuestThread(const GuestThread&) = delete;
@@ -40,6 +43,7 @@ public:
     void detach();
 
 private:
+    bool start(std::function<void()> fn, int tries, int& error);
 #if defined(_WIN32)
     void* handle_ = nullptr;  // (a HANDLE)
 #else
@@ -47,6 +51,9 @@ private:
 #endif
     bool joinable_ = false;
 };
+
+// Tests: the next `starts` threads asked for are refused, as the system refuses them.
+void refuse_guest_threads(int starts);
 
 // The calling thread's stack as the system reserved it, in bytes; 0 where the system can't say.
 size_t current_stack_bytes();

@@ -34,6 +34,7 @@ struct DriverHost {
     std::function<void(const std::string& text)> say;
     std::function<bool(int times)> speed;  // the game's frames so many times as often, or if negative as seldom
     std::function<void(const std::string& setting)> set;  // <name>=<value>, as the settings' menu would
+    std::function<void(unsigned many)> pair;  // writes the next pictures, each with the one drawn between it and the one before
     std::function<void()> end;  // ends the run as closing the window does
 };
 
@@ -200,6 +201,10 @@ private:
         } else if (what == "set") {  // <setting>=<value>
             if (c.size() != 2 || c[1].find('=') == std::string::npos) return false;
             host_.set(c[1]);
+        } else if (what == "pair") {  // [<how many>]
+            const auto many = count(1, 1);
+            if (!many || *many < 1 || *many > 60) return false;
+            host_.pair(static_cast<unsigned>(*many));
         } else if (what == "end") {
             host_.end();
         } else {

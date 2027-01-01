@@ -132,6 +132,7 @@ std::set<uint64_t> flips_asked(const char* variable) {
     }
     return s;
 }
+std::atomic<unsigned> g_pairs_wanted{0};  // RR7_DRIVER's: of the next flips so many written as RR7_SAVE_FRAME's are
 
 // A whole number from the environment variable `variable` (RR7_SECONDS, RR7_CAPTURE), or `otherwise` if it isn't set. A
 // value that isn't one stops the run, naming it: read as 0, RR7_SECONDS's run ended at once and RR7_CAPTURE's never came.
@@ -444,6 +445,7 @@ private:
                                            .say = [](const std::string& text) { qilin::rt::log("driver: %s", text.c_str()); },
                                            .speed = rr7::set_vblank_scale,
                                            .set = [](const std::string& setting) { asked_settings().emplace_back(0, setting); },
+                                           .pair = [](unsigned many) { g_pairs_wanted = many; },
                                            .end = [] { qilin::host::request_quit(); }},
                                           names()) {}
     static std::vector<std::string> names() {
@@ -994,7 +996,7 @@ int main(int argc, char** argv) {
             const auto now = std::chrono::steady_clock::now();
             if (f.between) {
                 if (between_count < between_frames.size()) between_frames[between_count++] = f;
-                if (between_count == 1 && save_frames.contains(flips + 1)) {
+                if (between_count == 1 && (g_pairs_wanted || save_frames.contains(flips + 1))) {
                     std::vector<uint8_t> pixels;
                     uint32_t width = 0, height = 0;
                     rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
@@ -1034,7 +1036,9 @@ int main(int argc, char** argv) {
                     std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
                 });
             }
-            if (save_frames.contains(n)) {
+            const bool of_pair = g_pairs_wanted != 0;
+            if (of_pair) --g_pairs_wanted;
+            if (of_pair || save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
                 uint32_t width = f.width, height = f.height;
                 if (f.rgba) pixels.assign(f.rgba, f.rgba + size_t{width} * height * 4);
@@ -1106,7 +1110,7 @@ int main(int argc, char** argv) {
     static std::atomic<bool> slept{false};  // (it woke more than ten seconds late: the computer slept)
     const auto watch = [] {
         uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
-        unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0;
+        unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0, still_logged = 0;
         for (;;) {
             const double before = clock_with_sleep();
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -1130,6 +1134,7 @@ int main(int argc, char** argv) {
                 seen_flips = f, game_still = 0;
             } else if (++game_still == 10) {
                 qilin::rt::log("watchdog: the game has shown no new frame for 10 s (stuck, or a long load), at flip %llu", static_cast<unsigned long long>(f));
+                if (++still_logged <= 3) rr7::log_guest_threads();  // (where they are: what a stuck game waits for)
             }
             if (const uint64_t p = main_passes.load(); p != seen_passes || in_dialog.load()) {
                 if (main_still >= 5) qilin::rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);

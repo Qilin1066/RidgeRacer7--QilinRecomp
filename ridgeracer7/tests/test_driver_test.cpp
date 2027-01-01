@@ -32,6 +32,7 @@ int main() {
                             .say = [&](const std::string& text) { said.push_back(text); },
                             .speed = [&](int times) { return (times == 3 || times == -2) && (said.push_back("speed"), true); },
                             .set = [&](const std::string& setting) { said.push_back("set " + setting); },
+                            .pair = [&](unsigned many) { said.push_back("pair " + std::to_string(many)); },
                             .end = [&] { ended = true; }},
                            {"cross", "start", "left"});
     check(driver.step(1).empty(), "nothing asked for, nothing held");
@@ -76,5 +77,8 @@ int main() {
     driver.add("drop\nset fsr3=quality\nset fsr3\n");
     driver.step(80);
     check(said.size() > 1 && said[said.size() - 2] == "set fsr3=quality" && said.back() == "not a command: set fsr3", "a setting, with its value");
+    driver.add("pair\npair 6\npair 0\n");
+    driver.step(90);
+    check(said.size() > 2 && said[said.size() - 3] == "pair 1" && said[said.size() - 2] == "pair 6" && said.back() == "not a command: pair 0", "pictures with those between them");
     return 0;
 }

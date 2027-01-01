@@ -72,6 +72,17 @@ inline std::string utf8_path(const std::filesystem::path& path) {
     return {text.begin(), text.end()};
 #endif
 }
+// A path of deep_folder's for the player or another program: without the beginning that only the system's calls take (a file://
+// address can't have it, and nobody types it). shown_path: its text.
+inline std::filesystem::path plain_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    const std::wstring& name = path.native();
+    if (name.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + name.substr(8);
+    if (name.starts_with(L"\\\\?\\")) return name.substr(4);
+#endif
+    return path;
+}
+inline std::string shown_path(const std::filesystem::path& path) { return utf8_path(plain_path(path)); }
 
 // An environment variable as a path (on Windows read as UTF-16, so a name with any
 // letters survives); empty if unset or empty.

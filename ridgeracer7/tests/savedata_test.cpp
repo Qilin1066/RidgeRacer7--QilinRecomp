@@ -676,6 +676,10 @@ int main() {
         check(save("one") == 0 && save("two") == 0, "another release's save");
         std::ofstream(saves() / "BCES00009GAME" / "GAME", std::ios::binary) << std::string(200, '\0');
         check(load() == 0 && read_back == "one" && rr7::take_save_note().find("was damaged") != std::string::npos, "its zeros are followed by the copy");
+        // (Zeros where the game reads first and its own bytes after them: a whole save.)
+        const std::string later = std::string(0x100, '\0') + "the rest";
+        std::ofstream(saves() / "BCES00009GAME" / "GAME", std::ios::binary) << later;
+        check(load() == 0 && read_back == later.substr(0, 0x100) && rr7::take_save_note().empty(), "a file that only begins with zeros is no damaged one");
         // The play data alone, without its description and with no copy: it is the player's progress all the same.
         const auto folder = saves() / "BLJS10001GAME";
         stdfs::remove_all(folder), stdfs::remove_all(hdd.parent_path() / "save-history" / "BLJS10001GAME");
@@ -687,6 +691,11 @@ int main() {
         std::ofstream(folder / "GAME", std::ios::binary) << "something else";
         check(load() == 0x8002b40bu && rr7::take_save_note().find("PARAM.SFO is missing") != std::string::npos, "what isn't the game's is no save, and the player is told");
         check(save("\x77 anew") == 0 && file(hdd.parent_path() / "save-history" / "BLJS10001GAME" / "1" / "GAME") == "something else", "it is kept as the game saves");
+        // With copies there too: what it holds is newer than any of them.
+        (void)rr7::take_save_note();
+        std::ofstream(folder / "GAME", std::ios::binary) << play;
+        stdfs::remove(folder / "PARAM.SFO");
+        check(load() == 0 && !read_back.empty() && play.starts_with(read_back) && file(folder / "GAME") == play && rr7::take_save_note().empty(), "its copies don't take the place of a GAME that is good");
         written_name = load_file = "DATA.BIN";
         (void)rr7::take_save_note();
     }
@@ -707,6 +716,20 @@ int main() {
         stdfs::rename(away, hdd);
         check(save("a new game's") == 0x8002b402u && file(saves() / "BLUS30001AWAY" / "DATA.BIN") == "the player's", "back, it isn't written over before it was read");
         check(load() == 0 && read_back == "the player's" && save("played on") == 0, "and then as ever");
+        // Away as the game saves what it has read: kept, and written once it is back.
+        rr7::refused_save_wait_ms = 100000;
+        (void)rr7::take_save_note();
+        stdfs::rename(hdd, away);
+        check(save("played away") == 0x8002b402u && !stdfs::exists(hdd) && rr7::take_save_note().find("couldn't be saved") != std::string::npos, "the drive away as the game saves");
+        stdfs::rename(away, hdd);
+        check(rr7::write_refused_saves() && file(saves() / "BLUS30001AWAY" / "DATA.BIN") == "played away", "what it saved is written once it is back");
+        check(load() == 0 && read_back == "played away", "and is a whole save");
+        // A new player's, with no save on the drive: away at the load, back at the save.
+        put_text(kFixedName, "BLUS30001NEW");
+        stdfs::rename(hdd, away);
+        check(load() == 0x8002b402u, "the drive away at a new player's first load");
+        stdfs::rename(away, hdd);
+        check(save("the first") == 0 && file(saves() / "BLUS30001NEW" / "DATA.BIN") == "the first", "back, with no such save on it: it is made");
         (void)rr7::take_save_note();
     }
 
@@ -744,6 +767,37 @@ int main() {
         check(save("six") == 0x8002b402u, "and again");
         let_go();
         check(load() == 0 && read_back == "six", "a load has it, not the one before");
+        // Two refused one after the other, each with a file of its own: both files are written.
+        refuse();
+        written_name = "MORE.BIN";
+        check(save("more") == 0x8002b402u, "refused, one file");
+        written_name = "DATA.BIN";
+        check(save("seven") == 0x8002b402u, "refused, another");
+        let_go();
+        check(rr7::write_refused_saves() && file(folder / "MORE.BIN") == "more" && file(folder / "DATA.BIN") == "seven", "the first one's file isn't lost with it");
+        // Deleted while it waits to be tried again: it stays deleted. (The other thread stands at the lock as the save goes.)
+        for (int n = 0; n < 12; ++n) {
+            check(save("to go") == 0, "a save to delete");
+            refuse();
+            check(save("refused") == 0x8002b402u, "and a later one refused");
+            let_go();
+            std::thread again([&] {
+                while (stdfs::exists(folder)) std::this_thread::yield();
+                (void)rr7::write_refused_saves();
+            });
+            std::thread player([&] {
+                rr7::DeleteScreen screen;
+                for (const char* const answer : {"BLUS30001LATER", ""}) {
+                    const uint64_t last = screen.id;
+                    while (!rr7::delete_screen(screen) || screen.id == last) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    rr7::answer_delete_screen(screen.id, answer);
+                }
+            });
+            (void)call("cellSaveDataDelete", {0});
+            player.join(), again.join();
+            check(!stdfs::exists(folder) && rr7::write_refused_saves() && !stdfs::exists(folder), "a deleted save doesn't come back");
+            stdfs::remove_all(folder);
+        }
         (void)rr7::take_save_note();
     }
 
@@ -770,6 +824,16 @@ int main() {
         check(save() == 0 && load() == 0 && read_back == "the player's", "a save to hold");
         (void)rr7::take_save_note();
         qilin::saves::held_wait_ms = 600;
+        {
+            Held held(folder / "PARAM.SFO");
+            payload = "played on";
+            check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's" && rr7::take_save_note().find("BLUS30001HELD") != std::string::npos, "held longer as the game saves");
+            held.release();
+            check(rr7::write_refused_saves() && file(folder / "DATA.BIN") == "played on", "what it saved is written once it is let go");
+            payload = "the player's";
+            check(save() == 0 && load() == 0, "as before");
+            (void)rr7::take_save_note();
+        }
         {
             Held held(folder / "PARAM.SFO");
             std::thread release([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); held.release(); });

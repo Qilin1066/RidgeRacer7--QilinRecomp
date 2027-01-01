@@ -30,6 +30,9 @@ void request_quit(bool soon = false);
 // Once, on any thread, AFTER the program's own window is made: SDL sets the program's DPI awareness as
 // its video starts, and Windows doesn't take that once the program has a window.
 void watch_session_end(std::chrono::milliseconds limit = std::chrono::milliseconds(4800));
+// Once for each time the player went away from a computer that goes on (Windows, from watch_session_end on): it was locked,
+// another user's session came in front, or a remote connection to it ended.
+bool take_session_left();
 // The program is ending and its saves and settings are on the disk: the system is let go, and the window
 // and its thread end (waited for, a second at most). Last before the program ends; a program that ends
 // without it (std::_Exit, a crash) is fine too.

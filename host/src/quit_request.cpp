@@ -12,6 +12,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wtsapi32.h>
 #elif !defined(QILIN_IOS)
 #include <signal.h>
 #include <unistd.h>
@@ -22,6 +23,7 @@ namespace qilin::host {
 namespace {
 std::atomic<int> g_asked{0};  // (lock-free: a signal handler adds to it)
 std::atomic<bool> g_soon{false};
+std::atomic<bool> g_left{false};  // (take_session_left)
 
 #if defined(_WIN32)
 BOOL WINAPI on_console_event(DWORD event) {
@@ -54,6 +56,9 @@ LRESULT CALLBACK session_message(HWND window, UINT message, WPARAM w, LPARAM l) 
             WaitForSingleObject(g_let_go.load(), g_session_limit.load());
         }
         return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_LOCK || w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT) g_left = true;
+        return 0;
     case WM_CLOSE: return 0;  // (the program's own window gets one too, and answers it)
     default: return DefWindowProcW(window, message, w, l);
     }
@@ -61,6 +66,18 @@ LRESULT CALLBACK session_message(HWND window, UINT message, WPARAM w, LPARAM l) 
 
 void no_session_window(const char* what, DWORD error) {
     std::fprintf(stderr, "signing out of Windows won't be noticed: %s (error %lu)\n", what, static_cast<unsigned long>(error));
+}
+
+// The window hears of this session's locks and disconnections, or no longer. (Found by name: one library less to link.)
+void hear_of_session(HWND window, bool on) {
+    static const HMODULE library = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return;
+    const auto named = [](const char* name) { return reinterpret_cast<void*>(GetProcAddress(library, name)); };
+    if (on) {
+        if (const auto hear = reinterpret_cast<BOOL(WINAPI*)(HWND, DWORD)>(named("WTSRegisterSessionNotification"))) hear(window, NOTIFY_FOR_THIS_SESSION);
+    } else if (const auto stop = reinterpret_cast<BOOL(WINAPI*)(HWND)>(named("WTSUnRegisterSessionNotification"))) {
+        stop(window);
+    }
 }
 
 DWORD WINAPI session_thread(void*) {
@@ -78,6 +95,7 @@ DWORD WINAPI session_thread(void*) {
         UnregisterClassW(kSessionClass, program);
         return 0;
     }
+    hear_of_session(window, true);
     g_session_window = window;
     const HANDLE let_go = g_let_go.load();
     while (MsgWaitForMultipleObjectsEx(1, &let_go, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
@@ -85,6 +103,7 @@ DWORD WINAPI session_thread(void*) {
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     }
     g_session_window = nullptr;
+    hear_of_session(window, false);
     DestroyWindow(window);
     UnregisterClassW(kSessionClass, program);
     return 0;
@@ -148,6 +167,8 @@ void watch_session_end(std::chrono::milliseconds) {}
 void quit_done() {}
 void* session_window() { return nullptr; }
 #endif
+
+bool take_session_left() { return g_left.exchange(false); }
 
 bool quit_requested(bool* soon) {
     if (soon) *soon = g_soon.load(std::memory_order_acquire);

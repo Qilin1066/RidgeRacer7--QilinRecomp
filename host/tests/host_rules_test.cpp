@@ -13,6 +13,7 @@
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "pause.hpp"
 #include "phone.hpp"
 #include "qilin/host/window_place.hpp"
 #include "swapchain.hpp"
@@ -237,6 +238,18 @@ int main() {
     {
         using namespace rr7::phone;
         check(computer_spares(true, true) && !computer_spares(true, false) && !computer_spares(false, true), "a computer spares with its saver on, on the battery");
+    }
+    {
+        bool left = false;
+        check(!rr7::pause_for_it(left, true, false, false), "nothing happened");
+        left = true;
+        check(rr7::pause_for_it(left, true, false, false) && !left && !rr7::pause_for_it(left, true, false, false), "locked in a race: paused, once");
+        left = true;
+        check(!rr7::pause_for_it(left, false, false, false) && !left, "the setting is off: nothing, later neither");
+        left = true;
+        check(!rr7::pause_for_it(left, true, true, true) && !left, "the player's own pause is there: no second one");
+        left = true;
+        check(!rr7::pause_for_it(left, true, false, true) && left && rr7::pause_for_it(left, true, false, false), "the graphics device is gone: paused once it is back");
     }
     if (failures) return 1;
     std::puts("host_rules_test: ok");

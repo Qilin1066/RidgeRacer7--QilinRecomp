@@ -1462,6 +1462,15 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
         if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
 #endif
+#if defined(_WIN32)
+        {
+            // (A turn of the loop later: the window may have lost the focus with it, which is a pause of its own.)
+            static bool left = false;
+            if (rr7::pause_for_it(left, !quiet && settings.pause_asleep, menu.is_open() || away, rr7::pause_requested()))
+                menu.pause_for("Paused: the computer was locked. Close this menu to go on.");
+            left |= qilin::host::take_session_left();
+        }
+#endif
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
         if (const bool gone = !quiet && settings.pause_unfocused && !display.focused() && (away || flips > 0); gone != away) {
             // (Not before the first picture: it would stand on a black screen, with nothing to say why.)

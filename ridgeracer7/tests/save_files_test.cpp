@@ -448,6 +448,15 @@ int main() {
         check(start() && copies_hold(kept, 9) == Held{"one"}, "a copy dropped and not yet gone goes");
         starts({"", "one"}), copy(stage / "incoming", "new", 0);
         check(start() && copies_hold(kept, 9) == Held{"new", "one"}, "an earlier version's, cut as the copies moved");
+        // What version 0.19 left, two months ago: by its time, and not for the newest.
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "incoming", "old", 1500), copy(stage / "oldest", "older", 1501);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four", "five"}, "an earlier version's left long ago pushes none out");
+        for (const char* const name : {"incoming", "earlier"}) {
+            starts({"one", "two"}), copy(stage / name, "old", 1500), copy(stage / "oldest", "older", 1501);
+            check(start() && copies_hold(kept, 9) == Held{"one", "two", "old", "older"}, "and comes after the newer ones");
+        }
+        starts({"one", "two"}), copy(stage / "earlier", "old", 1500), copy(kept / ".history-1-0" / "whole", "new", 1600);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "old"}, "this version's own before them, whatever its time");
         starts({"one"}), copy(stage / "incoming", "half", 0);
         check(start() && copies_hold(kept, 9) == Held{"one"}, "and cut before that");
         // The copies of an earlier day: the one made whole takes the place of the one set aside, or that one is back.

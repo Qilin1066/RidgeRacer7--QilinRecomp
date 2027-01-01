@@ -27,8 +27,9 @@ struct PickScreen {
     size_t cursor = 0;
 };
 // Whether somebody draws it. Until then (and in runs without a player) the one at the cursor is taken at once; false takes it
-// for a game that waits, or goes back where it would be written over.
+// for a game that waits. But a save that is there is never written over unasked: undrawn, that is as if the player went back.
 void pick_screen_drawn(bool can);
+inline std::atomic<bool> pick_writes_over_unasked{false};  // (for a test whose list has nobody to ask)
 bool pick_screen(PickScreen& shown);
 void answer_pick_screen(uint64_t id, const std::string& name);
 

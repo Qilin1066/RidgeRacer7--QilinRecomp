@@ -272,8 +272,9 @@ struct Listed {
 
 // The saves whose names start with one of `prefixes` ('|' between them, as the SDK takes several), sorted as the game
 // asks (type 0 by when written, 1 by subtitle; order 0 descending, 1 ascending). A save whose PARAM.SFO is missing
-// or can't be read isn't listed (a console shows it as broken; the game can't use it either way).
-std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, uint32_t sort_order) {
+// or can't be read isn't listed (a console shows it as broken; the game can't use it either way). `unread`: those another
+// program holds.
+std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, uint32_t sort_order, std::vector<std::string>& unread) {
     std::vector<std::string_view> wanted;
     for (std::string_view rest = prefixes;;) {
         const size_t bar = rest.find('|');
@@ -282,7 +283,6 @@ std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, 
         rest.remove_prefix(bar + 1);
     }
     std::vector<Listed> saves;
-    std::vector<std::string> unread;
     if (!saves_within_reach()) say_saves_away();
     std::error_code error;
     for (stdfs::directory_iterator it(savedata_folder(), error), end; !error && it != end; it.increment(error)) {
@@ -336,11 +336,12 @@ PickAsked& pick_asked() {
     return asked;
 }
 // The save the player picks, "" if none. With nobody to ask, or nothing to choose between, the one at the cursor; but one that would
-// be written over is asked about also where it is the only one.
+// be written over is asked about also where it is the only one, and with nobody to ask it is left alone (a menu that is gone).
 std::string ask_to_pick(PickScreen screen) {
     PickAsked& asked = pick_asked();
     std::unique_lock hold(asked.lock);
     const bool written_over = screen.saving && !screen.saves[screen.cursor].fresh;
+    if (!asked.drawn && written_over && !pick_writes_over_unasked) return {};
     if (!asked.drawn || (screen.saves.size() < 2 && !written_over)) return screen.saves[screen.cursor].name;
     static uint64_t last = 0;
     screen.id = ++last;
@@ -357,9 +358,10 @@ std::string ask_to_pick(PickScreen screen) {
 std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t set_list, uint32_t set_buf, uint32_t choose) {
     const uint32_t result = g_block + kBlockResult, list_get = g_block + kBlockListGet, list_set = g_block + kBlockListSet;
     const std::string prefixes = guest_string(load32(set_list + kListPrefix), 256);
+    std::vector<std::string> unread;
     const auto saves = [&] {
         const ScopedBlocking blocking;  // (a description read for every replay: the core's other threads go on meanwhile)
-        return list_saves(prefixes, load32(set_list + kListSortType), load32(set_list + kListSortOrder));
+        return list_saves(prefixes, load32(set_list + kListSortType), load32(set_list + kListSortOrder), unread);
     }();
     // The list goes in the game's buffer (CellSaveDataSetBuf: dirListMax at 0, bufSize at 32, buf at 36).
     const uint32_t buffer = load32(set_buf + 36);
@@ -419,6 +421,15 @@ std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t
         if (it != saves.end()) shown.push_back(&*it);
     }
     const std::string new_name = saving && new_data ? guest_string(load32(new_data + kNewDataName), 32) : std::string();
+    // (One that is there and was left out of the list as another program holds it: to the game its name is free, and its new save went
+    // over a good one unasked. The player has been told.)
+    if (!new_name.empty() && (std::ranges::find(unread, new_name) != unread.end() ||
+                              (good_name(new_name) && readable(savedata_folder() / new_name / "PARAM.SFO", true) == Readable::no))) {
+        qilin::rt::log("save data (%s): the game's new save would be %s, which is there and can't be read: nothing is written", prefixes.c_str(), new_name.c_str());
+        qilin::saves::unread_saves().not_written(savedata_folder() / new_name);
+        c.r[3] = kErrorAccess;
+        return std::nullopt;
+    }
     // Where the cursor starts, and what is taken with nobody to ask.
     const uint32_t focus = load32(list_set + kListSetFocus);
     const Listed* pick = nullptr;
@@ -556,7 +567,7 @@ enum class Damaged { asks_for_copy, goes_on, is_named };
 // function finding it broken), not for a program holding it or for what the game asked. `damaged`: true also for a
 // save holding what the game never writes (foreign_game_save, all_zeros), before the game is given any of it, but for
 // goes_on. `assumed`: a save whose description is gone is there all the same, described as the game does. `chosen`: the save is
-// one the list gave (a replay).
+// one the list gave (a replay): never kept for later, as the one that is there may be another than the game takes it for.
 // A save that can't be looked at as the game writes it (its drive away, its description held by another program), one the game has
 // read or made before, is asked of the game as a new one, which it gives whole, and kept to be written later (keep_refused_save). It
 // was told of an error before its own function ran, and there was nothing to keep.
@@ -576,6 +587,7 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
         c.r[3] = kErrorAccess;
     };
     bool away = !saves_within_reach();
+    bool description_held = false;  // (its description, by another program, waited for already)
     const bool unread_before = unread_files().contains(folder);
     // (One from the list isn't taken: with nothing of the drive's to list, the name may be another replay's there.)
     if (away && saving && !chosen && !unread_before) {
@@ -592,9 +604,10 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
     if (!saving) try_refused_saves(name);  // (the game's last save of it, before an older one is read)
     Readable description_there = away ? Readable::missing : readable(folder / "PARAM.SFO");
     if (description_there == Readable::no) {
-        if (!saving || unread_before) return cannot_read("PARAM.SFO"), false;
+        if (!saving || unread_before || chosen) return cannot_read("PARAM.SFO"), false;
         qilin::rt::log("save data %s: PARAM.SFO is there but can't be read (another program may have it open): what the game saves is kept until it can", name.c_str());
         description_there = Readable::missing;
+        description_held = true;
     }
     if (saving && !away && unread_before && stdfs::symlink_status(folder, error).type() == stdfs::file_type::not_found) {
         // (Its drive was away at the load, and there is no such save on it: a new player's, who else couldn't save until the next start.)
@@ -612,7 +625,8 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
         // the broken files are kept in the save's history when it does. (It stopped the game.)
         std::string why;
         if (!read_description(folder / "PARAM.SFO", described, why)) {
-            if (!saving) return cannot_read("PARAM.SFO"), false;
+            if (!saving || chosen) return cannot_read("PARAM.SFO"), false;
+            description_held = true;
             exists = false;
         } else if (!described) {
             qilin::rt::log("save data %s: its PARAM.SFO can't be read (%s): the game is told it isn't there", name.c_str(), why.c_str());
@@ -880,7 +894,9 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
             // lock, so it is taken back after it. Nothing here touches guest memory or calls the game.
             const ScopedBlocking blocking;
             const std::lock_guard writing(save_commit_lock());
-            written = write_save(changes, folder, history_of(name), &why);
+            // (Its copy for the history would wait for the same file as long again.)
+            if (description_held && readable(folder / "PARAM.SFO", true) == Readable::no) why = "another program is using its PARAM.SFO";
+            else written = write_save(changes, folder, history_of(name), &why);
             // (Refused, it is tried again on its own; written, it is newer than one refused before.)
             if (written) refused_saves().erase(name);
             else keep_refused_save(name, changes);

@@ -279,7 +279,9 @@ int main() {
     stdfs::create_directories(saves() / "BLUS30001GAME");
     std::ofstream(saves() / "BLUS30001GAME" / "PARAM.SFO", std::ios::binary) << "not a description";
     payload = "replay 3";
+    rr7::pick_writes_over_unasked = true;
     check(list_save() == 0 && listed_seen == 3 && list_count_seen == 3, "only the game's prefix is listed");
+    rr7::pick_writes_over_unasked = false;
     check(file(saves() / names[0] / "DATA.BIN") == "replay 3", "a full list's save goes over the oldest");
     check(file(saves() / names[1] / "DATA.BIN") == "replay 1", "the others are left alone");
 
@@ -663,6 +665,13 @@ int main() {
         rr7::pick_screen_drawn(true);
         put_text(kPrefix, "BLUS30001REPLAY");
         no_new_save = false;
+        // The menu gone, and every list after that: what is there stays, as a full list has nothing but that.
+        rr7::pick_screen_drawn(false);
+        const std::string oldest_was = file(saves() / names[2] / "DATA.BIN"), others_were = file(saves() / names[0] / "DATA.BIN");
+        for (int n = 0; n < 2; ++n)
+            check(list_save() == 1 && file(saves() / names[2] / "DATA.BIN") == oldest_was && file(saves() / names[0] / "DATA.BIN") == others_were &&
+                      file(saves() / names[1] / "DATA.BIN") == "over the only one", "with nobody to ask nothing is written over");
+        rr7::pick_screen_drawn(true);
         check(picking(false, "nobody", gone) == 0 && read_back == file(saves() / gone.saves.at(gone.cursor).name / "DATA.BIN"), "the menu gone as it waits: the one at the cursor");
     }
     (void)rr7::take_save_note();
@@ -840,7 +849,9 @@ int main() {
         {
             Held held(folder / "PARAM.SFO");
             payload = "played on";
+            const auto from = std::chrono::steady_clock::now();
             check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's" && rr7::take_save_note().find("BLUS30001HELD") != std::string::npos, "held longer as the game saves");
+            check(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(1100), "and waited for once");
             held.release();
             check(rr7::write_refused_saves() && file(folder / "DATA.BIN") == "played on", "what it saved is written once it is let go");
             payload = "the player's";
@@ -865,6 +876,20 @@ int main() {
             check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's", "it isn't written over before the game has read it");
             check(!rr7::take_save_note().empty(), "which is said too");
             check(load() == 0 && read_back == "the player's", "let go, it loads as it was");
+        }
+        {   // A replay held as the list is made: the game takes its name for a free one. It stays, also once it is let go.
+            const auto replay = saves() / names[0];
+            const std::string was = file(replay / "DATA.BIN");
+            put_text(kPrefix, names[0]), put_text(kNewName, names[0]), put_text(kFixedName, names[0]);
+            payload = "a new replay";
+            Held held(replay / "PARAM.SFO");
+            check(list_save() == 0x8002b402u && rr7::take_save_note().find(names[0]) != std::string::npos, "a held replay's name isn't a new save's");
+            check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0x8002b402u, "nor is it kept to be written over it");
+            held.release();
+            check(rr7::write_refused_saves() && !was.empty() && file(replay / "DATA.BIN") == was, "let go, the replay is as it was");
+            put_text(kPrefix, "BLUS30001REPLAY"), put_text(kFixedName, "BLUS30001HELD");
+            payload = "a new game's";
+            (void)rr7::take_save_note();
         }
         {   // another file of the save read meanwhile is not the one the game couldn't read
             std::ofstream(folder / "MORE.BIN", std::ios::binary) << "more";

@@ -1531,6 +1531,8 @@ bool Display::poll() {
             d.repeats.lost();
         if ((e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) && !steam_game_mode())
             d.fullscreen_changed = true;  // (there it isn't the player's choice, to be kept)
+        // (Left by the window system's own button or key too. Told late: full screen may be on again by now.)
+        if (e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN && !fullscreen()) d.screen_return.left();
         // Full screen taken to another monitor (Windows+Shift+arrow, the first one unplugged): the mode that shows frames
         // evenly is each monitor's own.
         if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED && d.window && fullscreen())
@@ -2515,9 +2517,7 @@ bool Display::window_geometry(int& x, int& y, int& width, int& height, bool& max
         if (const auto& before = impl_->normal.kept()) x = before->x, y = before->y, width = before->w, height = before->h;
         // (Maximised on another display than the one it was on before: to open there.)
         if ((flags & SDL_WINDOW_MAXIMIZED) && !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) {
-            const WindowArea now = usable_area(SDL_GetDisplayForWindow(w));
-            if (now.w > 0 && !display_of_window(std::span(&now, 1), x, y, width))
-                x = now.x + std::max(0, (now.w - width) / 2), y = now.y + std::max(kTitleBar, (now.h - height) / 2);
+            centre_on_other(usable_area(SDL_GetDisplayForWindow(w)), x, y, width, height);
         }
         return true;
     }

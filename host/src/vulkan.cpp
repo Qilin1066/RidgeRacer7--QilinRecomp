@@ -7,14 +7,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,6 +26,9 @@
 #include "qilin/host/ios.hpp"
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <vulkan/vulkan_beta.h>  // (the portability subset, which MoltenVK has)
 #endif
@@ -374,7 +380,27 @@ static void let_go_of_instance(VkInstance instance) {
     if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+namespace {
+// A card is there, but this account may not use it: a driver installed once more wouldn't help. (As the launcher looks.)
+bool cards_refused() {
+    std::error_code ec;
+    bool refused = false;
+    for (std::filesystem::directory_iterator it("/dev/dri", ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->path().filename().string().starts_with("renderD")) continue;
+        if (access(it->path().c_str(), R_OK | W_OK) == 0) return false;
+        refused |= errno == EACCES || errno == EPERM;
+    }
+    return refused;
+}
+}  // namespace
+#endif
+
 std::string no_driver(const std::string& why) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (why.empty() && cards_refused())
+        return "This account may not use the graphics card: add it to the groups \"render\" and \"video\", then sign out and in again.";
+#endif
     return "This computer has no working graphics driver with Vulkan" + (why.empty() ? std::string() : " (" + why + ")") +
            ", which the game draws with. "
 #if defined(_WIN32)
@@ -482,7 +508,6 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     }), "vkEnumeratePhysicalDevices");
     std::string rejected;
     int best_score = -1;
-    VkDeviceSize best_memory = 0;
     // (Two cards of one model are told apart, "(2)" after the second's name: the second couldn't be chosen.)
     std::vector<std::string> names;
     for (VkPhysicalDevice pd : devices) {
@@ -547,10 +572,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                           // was chosen, at a few frames a second.)
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0
                                                                         : 1;
-        VkPhysicalDeviceMemoryProperties memory;
-        vkGetPhysicalDeviceMemoryProperties(pd, &memory);
-        if (const VkDeviceSize own = detail::own_memory(memory); detail::better_device(score, own, best_score, best_memory)) {
-            best_score = score, best_memory = own;
+        if (score > best_score) {
+            best_score = score;
             g.physical = pd;
             g.family = static_cast<uint32_t>(family);
             g.properties = p;

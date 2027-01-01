@@ -63,6 +63,13 @@ inline WindowOpening open_window(std::span<const WindowArea> usable, size_t want
     return o;
 }
 
+// A window maximised on another display than the one its place is on: to open there, in the middle. Without a size known
+// (maximised since its first start) there is no middle to tell: its place stays as it is.
+inline void centre_on_other(const WindowArea& now, int& x, int& y, int width, int height) {
+    if (now.w <= 0 || now.h <= 0 || width <= 0 || height <= 0 || display_of_window(std::span(&now, 1), x, y, width)) return;
+    x = now.x + std::max(0, (now.w - width) / 2), y = now.y + std::max(kTitleBar, (now.h - height) / 2);
+}
+
 // The window's own place and size, remembered while it is an ordinary window: maximised, minimised or in full screen the
 // window system tells only what it is then. Looked at now and then; a place counts once it has been the same for a while
 // (on the way to being maximised a window has the new size before it says what it is).

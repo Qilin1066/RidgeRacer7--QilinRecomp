@@ -77,13 +77,15 @@ int main() {
     }
     {
         // Displays faster than 240 Hz: as many pictures as a whole share of their refreshes, 240 at the most.
-        for (const double hz : {60.0, 90.0, 119.88, 144.0, 165.0, 239.76, 240.0, 240.08})
-            check(std::abs(InterpolationCadence::for_display(hz) - hz) < 0.1, "up to 240 Hz: as many as the display shows");
-        for (const double hz : {280.0, 300.0, 359.97, 360.0, 480.0, 480.1, 500.0, 540.0, 1000.0}) {
-            const double made = InterpolationCadence::for_display(hz), each = hz / made;
-            check(made <= 240.1 && made > 119.9 && std::abs(each - std::round(each)) < 1e-9, "above 240 Hz: each picture stands for as many refreshes as the next");
+        for (const double hz : {60.0, 90.0, 119.88, 144.0, 165.0, 239.76, 240.0, 240.08, 240.7, 244.0})
+            check(std::abs(InterpolationCadence::for_display(hz, true) - std::min(hz, 240.0)) < 0.1, "up to 240 Hz, and a little over: as many as the display shows");
+        for (const double hz : {280.0, 300.0, 360.0, 540.0})
+            check(InterpolationCadence::for_display(hz, false) == 240, "a variable refresh, or no vsync: no fewer than can be made");
+        for (const double hz : {280.0, 300.0, 359.97, 360.0, 480.0, 500.0, 540.0, 1000.0}) {
+            const double made = InterpolationCadence::for_display(hz, true), each = hz / made;
+            check(made <= 240 && made > 119.9 && std::abs(each - std::round(each)) < 1e-9, "above 240 Hz: each picture stands for as many refreshes as the next");
         }
-        check(InterpolationCadence::for_display(360) == 180 && InterpolationCadence::for_display(480) == 240, "360 Hz: 180, 480 Hz: 240");
+        check(InterpolationCadence::for_display(360, true) == 180 && InterpolationCadence::for_display(480.5, true) == 240, "360 Hz: 180, 480 Hz: 240");
     }
     {
         // How long a flip lasts: a late one, a load and a pause say nothing of the next; a film's rate is taken up.

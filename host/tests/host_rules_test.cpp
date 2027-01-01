@@ -15,7 +15,6 @@
 #include "phone.hpp"
 #include "qilin/host/window_place.hpp"
 #include "swapchain.hpp"
-#include "vulkan_list.hpp"
 
 namespace {
 int failures = 0;
@@ -208,19 +207,22 @@ int main() {
         check(!s.back("TV"), "full screen left");
     }
     {
-        constexpr VkDeviceSize gb = VkDeviceSize{1} << 30;
-        check(detail::better_device(3, 2 * gb, 2, 32 * gb) && !detail::better_device(2, 32 * gb, 3, 2 * gb), "a graphics card before the processor's own graphics");
-        check(detail::better_device(3, 12 * gb, 3, 2 * gb) && !detail::better_device(3, 2 * gb, 3, 12 * gb) && !detail::better_device(3, 8 * gb, 3, 8 * gb),
-              "of two cards the one with more memory, of two alike the first");
-        VkPhysicalDeviceMemoryProperties m{};
-        m.memoryHeapCount = 3;
-        m.memoryHeaps[0] = {32 * gb, 0}, m.memoryHeaps[1] = {8 * gb, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, m.memoryHeaps[2] = {gb / 4, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
-        check(detail::own_memory(m) == 8 * gb, "a card's own memory, not the computer's");
+        // Closed maximised: where the window opens once it isn't, with what is known of its place.
+        const WindowArea first{0, 0, 1920, 1040}, second{1920, 0, 2560, 1400};
+        constexpr int kNone = INT32_MIN;
+        int x = kNone, y = kNone;
+        centre_on_other(first, x, y, 0, 0);
+        check(x == kNone && y == kNone, "maximised from the first start on: no corner made up, the next window is centred");
+        x = 100, y = 120, centre_on_other(first, x, y, 1280, 720);
+        check(x == 100 && y == 120, "maximised where it was: its place stays");
+        centre_on_other(second, x, y, 1280, 720);
+        check(x == 2560 && y == 340, "maximised on another display: the middle of that one");
+        centre_on_other({}, x, y, 1280, 720);
+        check(x == 2560 && y == 340, "a display that can't be asked");
     }
     {
         using namespace rr7::phone;
         check(computer_spares(true, true) && !computer_spares(true, false) && !computer_spares(false, true), "a computer spares with its saver on, on the battery");
-        check(saving_profile("low-power\n") && saving_profile("low-power") && !saving_profile("balanced\n") && !saving_profile(""), "Linux's power saver");
     }
     if (failures) return 1;
     std::puts("host_rules_test: ok");

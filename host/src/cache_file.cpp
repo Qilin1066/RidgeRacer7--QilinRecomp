@@ -126,8 +126,9 @@ void remove_old_temporaries(const std::filesystem::path& folder) {
 // Looked for once an hour in a folder, not before every write: a save writes its files one after another, and each
 // listed its folder whole.
 bool look_again(const std::filesystem::path& folder) {
-    static std::mutex mutex;
-    static std::map<std::filesystem::path, std::chrono::steady_clock::time_point> looked;
+    // (Neither is ever destroyed: the file worker, which never is, can be writing as the program's statics are let go of.)
+    static std::mutex& mutex = *new std::mutex;
+    static auto& looked = *new std::map<std::filesystem::path, std::chrono::steady_clock::time_point>;
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard lock(mutex);
     if (const auto it = looked.find(folder); it != looked.end() && now - it->second < std::chrono::hours(1)) return false;

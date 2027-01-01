@@ -16,6 +16,20 @@ struct HudRect {
 };
 inline constexpr float kHudMiddle = 0.2f;  // (a group reaching into the middle fifth is the middle's: a message, a menu)
 inline constexpr float kHudNear = 0.02f;   // (draws this near each other, or nearer, are one group)
+// Whether a draw covers all of one player's half of a split screen: a viewport over the upper or lower half of the surface, from
+// side to side, and in it a quad, or the one large triangle (-1,-1) (3,-1) (-1,3) the game's passes over a scene are. `box` is
+// what its vertices span in the viewport's own -1 to 1. In a wider picture it is stretched as a pass over the whole picture is,
+// whose corners alone the vertex programs know (rsx_spirv.cpp).
+struct HudWindow {
+    uint32_t x0, y0, x1, y1;  // the viewport, in the surface's pixels
+};
+inline bool split_pass(const HudWindow& w, uint32_t width, uint32_t height, const HudRect& box, uint32_t vertices) {
+    constexpr float edge = 0.999f;
+    if (w.x0 != 0 || w.x1 != width || height < 2) return false;
+    if (!(w.y0 == 0 && w.y1 == height / 2) && !(w.y0 == height / 2 && w.y1 == height)) return false;
+    const float far_edge = vertices == 3 ? 3.0f * edge : edge;
+    return (vertices == 3 || vertices == 4) && box.x0 <= -edge && box.y0 <= -edge && box.x1 >= far_edge && box.y1 >= far_edge;
+}
 inline bool hud_touch(const HudRect& a, const HudRect& b) {
     return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;
 }

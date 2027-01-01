@@ -2350,7 +2350,7 @@ namespace {
 // The HUD's groups (renderer_set_hud). A 2D draw's place on a display-sized surface, from its positions: the rectangle
 // they span in the viewport's coordinates (-1 to 1 each way, y down); false where they can't be read (not floats, not the
 // clip space `push` maps: the draw is left where it is).
-bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out) {
+bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out, float furthest = 1.5f) {
     const uint32_t format = d.attribute_format[0], type = format & 0xf, size = (format >> 4) & 0xf, stride = (format >> 8) & 0xff;
     if (type != 2 || size < 2 || stride < 4 * size || d.count == 0 || d.count > 4096) return false;  // (2: 32-bit floats)
     const auto at = [](const uint8_t* p) {
@@ -2362,10 +2362,18 @@ bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out) {
         const float w = size == 4 ? at(from + 12) : 1.0f;
         if (!(std::fabs(w - 1.0f) < 1e-3f)) return false;
         const float x = at(from) * push[0] + push[2], y = at(from + 4) * push[1] + push[3];
-        if (!(std::fabs(x) <= 1.5f && std::fabs(y) <= 1.5f)) return false;
+        if (!(std::fabs(x) <= furthest && std::fabs(y) <= furthest)) return false;
         out.x0 = std::min(out.x0, x), out.x1 = std::max(out.x1, x), out.y0 = std::min(out.y0, y), out.y1 = std::max(out.y1, y);
     }
     return true;
+}
+// What a draw of three or four vertices spans as they stand in memory, for split_pass: how many there are, or 0 where that
+// can't be one (more of them, drawn by indices, or no 32-bit floats with a w of 1).
+uint32_t pass_box(const Draw& d, HudRect& out) {
+    const uint32_t format = d.attribute_format[0], size = (format >> 4) & 0xf, stride = (format >> 8) & 0xff;
+    if (d.indexed || (d.count != 3 && d.count != 4) || (format & 0xf) != 2 || size < 2 || stride < 4 * size) return 0;
+    const std::array<float, 8> as_it_stands{1.0f, 1.0f, 0.0f, 0.0f};
+    return hud_rect(d, as_it_stands, out, 3.01f) ? d.count : 0;
 }
 HudGroups g_hud;  // (the RSX's thread's alone)
 }  // namespace
@@ -6420,7 +6428,9 @@ static void draw_now(const Draw& d) {
         const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
         const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
         const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
-        if (target.wide) {
+        if (HudRect box; target.wide && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, pass_box(d, box))) {
+            vertex_push[6] = vertex_push[7] = 0.0f;  // (a pass over one player's half of a split screen: from edge to edge)
+        } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
             vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
             if (flat && from_memory && hud != 2) {

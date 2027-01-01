@@ -16,6 +16,9 @@ namespace rr7 {
 // Whether to leave the block and go on (else the library ends the game): `chunk` its place, 8 before what the game was given.
 bool heap_block_left(uint64_t chunk);
 uint64_t heap_blocks_left();  // how many were
+// A development aid: RR7_HEAP_MARKS=<where the program keeps the place of the library's state, hex> follows the marks from the
+// first block to the last at each turn of the window's loop, and logs the first that can't be (docs/runtime.md).
+void heap_marks_look(uint64_t flip);
 // As the program starts: what qilin lift found in it, and whether that is all the menus' cars need.
 void lifted_places(bool cars_mended, const char* found);
 

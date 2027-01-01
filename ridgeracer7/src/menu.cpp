@@ -24,7 +24,6 @@
 #include <string>
 #include <vector>
 
-#include "machine.hpp"
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
 #include "pad_words.hpp"
@@ -813,7 +812,76 @@ void Menu::touch_settings() {
     }
 }
 
+void Menu::look_for_deletion() {
+    if (!delete_screen(deletion_)) {
+        if (deleting_ && (open_ || opening_)) close();
+        deleting_ = false;
+        return;
+    }
+    if (!ok_) {  // (no menu to show it in: as if the player backed out)
+        if (deletion_answered_ != deletion_.id) qilin::rt::log("save data: no menu to show the saves to delete in: nothing is deleted");
+        answer_delete_screen(deletion_answered_ = deletion_.id, "");
+        return;
+    }
+    if (deleting_ || open_ || opening_ || deletion_answered_ == deletion_.id) return;
+    deleting_ = true, deletion_back_ = false;
+    toggle();
+}
+
+// The saves to delete, one chosen and then asked about, No first. Back, Esc, the menu's own button and B (Circle) leave it.
+void Menu::draw_deletion() {
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(at);
+    ImGui::SetNextWindowSize(size);
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    if (std::exchange(focus_next_, false)) {
+        ImGui::SetNextWindowFocus();
+        ImGui::SetNavCursorVisible(true);
+        // (A question left open as the menu closed would be asked again, perhaps about a save of another list.)
+        if (ImGui::GetCurrentContext()->OpenPopupStack.Size > 0) ImGui::ClosePopupToLevel(0, false);
+    }
+    ImGui::Begin("##delete saves", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted("Ridge Racer 7 - delete saves");
+    ImGui::Separator();
+    const ImGuiKey back = s_.enter_button == "circle" ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;
+    const bool answered = deletion_answered_ == deletion_.id;  // (the game's thread is at it: the next list follows)
+    if (!deletion_.note.empty()) ImGui::TextWrapped("%s", deletion_.note.c_str());
+    ImGui::TextWrapped("%s", deletion_.saves.empty() ? "There are no saves to delete." : "Choose the save to delete.");
+    ImGui::BeginDisabled(answered);
+    for (size_t i = 0; i < deletion_.saves.size(); ++i) {
+        const DeletableSave& save = deletion_.saves[i];
+        ImGui::PushID(int(i));
+        const bool chosen = ImGui::Button(save.label.c_str());
+        ImGui::PopID();
+        if (chosen) delete_save_ = save.name, delete_label_ = save.label, delete_games_own_ = save.games_own, ImGui::OpenPopup("Delete this save?");
+    }
+    ImGui::Separator();
+    // (A button held since before the screen came up isn't a press of it.)
+    const bool on_list = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+    if (ImGui::Button("Back to the game") || (on_list && deletion_back_ && ImGui::IsKeyPressed(back, false))) close_asked_ = true;
+    deletion_back_ = on_list && !ImGui::IsKeyDown(back);
+    if (begin_question(static_cast<SDL_Window*>(display_.sdl_window()), "Delete this save?")) {
+        ImGui::TextUnformatted(delete_label_.c_str());
+        ImGui::TextUnformatted("A copy is kept: Save recovery in the settings can bring it back.");
+        if (delete_games_own_)
+            ImGui::TextUnformatted("The game goes on with what it has loaded, and makes this save anew when it next saves. To begin from nothing, quit the game after deleting.");
+        if (ImGui::Button("No") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(back, false)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Delete")) {
+            ImGui::CloseCurrentPopup();
+            answer_delete_screen(deletion_answered_ = deletion_.id, delete_save_);
+            focus_next_ = true;
+        }
+        ImGui::end_question();
+    }
+    ImGui::EndDisabled();
+    ImGui::End();
+}
+
 void Menu::close() {
+    if (std::exchange(deleting_, false)) answer_delete_screen(deletion_answered_ = deletion_.id, "");
     display_.stop_wheel_force_test();
     if (open_) save();
     open_ = opening_ = peek_ = arranging_ = testing_ = resting_ = false;
@@ -972,6 +1040,7 @@ void Menu::tick() {
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == TouchControls::Show::All);
     was_testing_ = std::exchange(testing_, false);  // (live_input says so again: not once another page is shown)
     if (open_ && !peek_ && arranging_) draw_arranging();
+    else if (open_ && !peek_ && deleting_) draw_deletion();
     else if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
     if (banner) draw_banner();

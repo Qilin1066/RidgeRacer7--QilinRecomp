@@ -30,6 +30,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/menu_shortcut.hpp"
 #include "banner.hpp"
+#include "machine.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
 #include "menu_touch.hpp"
@@ -77,6 +78,9 @@ public:
     bool quit_requested() const { return quit_; }
     // The menu opened by the program, pausing the game, with `why` beside it (a controller unplugged, the computer slept).
     void pause_for(const std::string& why);
+    // The game's Delete Data: the menu opens at the screen for it (savedata.cpp's delete_screen), and closes as the player goes
+    // back. Each pass of the main loop.
+    void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
     void notify(const std::string& text, uint64_t ms = 20000);
     // Why the game stands still, beside that until the next call; "": it goes on.
@@ -106,6 +110,7 @@ private:
     void save();
     void follow_scale();
     void draw_menu();
+    void draw_deletion();
     void controls_page();
     void display_page();
     void game_page();
@@ -166,6 +171,13 @@ private:
     std::vector<std::string> restores_asked_;
     bool save_copies_read_ = false;
     std::string restore_note_, data_note_;
+    // The screen for deleting saves: shown in place of the pages until it is answered for good.
+    DeleteScreen deletion_;
+    uint64_t deletion_answered_ = 0;  // its id, once the player has answered it
+    bool deleting_ = false, deletion_back_ = false;
+    std::string delete_save_;         // the one asked about
+    bool delete_games_own_ = false;
+    std::string delete_label_;
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it (capture_held_) is let go
     void toggle_mute();
     uint32_t mute_held_ = 0;     // the pads' buttons held at the last look for the player's mute

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <random>
@@ -41,6 +42,57 @@ int main() {
     const stdfs::path root = stdfs::temp_directory_path() / ("rr7_save_files_test_" + std::to_string(std::random_device{}()));
     const stdfs::path folder = root / "savedata" / "SAVE", history = root / "save-history" / "SAVE";
     stdfs::create_directories(folder);
+
+    // A save deleted: gone as one, its copy the newest, and only the player brings it back.
+    {
+        const stdfs::path saves = root / "deleting", kept = root / "deleted-history", save = saves / "RACE", its = kept / "RACE";
+        const auto put = [&](const char* what) {
+            stdfs::create_directories(save);
+            SaveChanges changes(save);
+            changes.write("DATA", 0, u8(what), std::strlen(what), true);
+            changes.describe("sfo");
+            check(changes.commit(its), "a save to delete");
+        };
+        put("one"), put("two");
+        std::string why;
+        check(!rr7::delete_save(saves, kept, "NONE", &why) && !why.empty(), "a save that isn't there can't be deleted");
+        // (One asked back before the deletion would return at the next start.)
+        check(rr7::ask_save_restore(kept, rr7::save_copies(kept).front()), "a copy asked back");
+        check(rr7::delete_save(saves, kept, "RACE", &why) && stdfs::is_empty(saves), "deleted, with nothing left of it");
+        check(rr7::save_restores_asked(kept).empty() && rr7::apply_save_restores(saves, kept).empty() && !stdfs::exists(save), "it isn't back at the next start");
+        check(text(rr7::read_whole_file(its / "1" / "DATA")) == "two" && text(rr7::read_whole_file(its / "2" / "DATA")) == "one", "its copies are kept, the deleted one the newest");
+        check(rr7::copy_deleted(its / "1") && rr7::copy_deleted(its / "2"), "and known for a deleted save's");
+        auto copies = rr7::save_copies(kept);
+        check(copies.size() == 2 && copies[0].label.starts_with("RACE, deleted ") && copies[1].label.starts_with("RACE, replaced "), "the list says which was deleted");
+        put("new"), put("newer");
+        check(!rr7::copy_deleted(its / "1") && rr7::copy_deleted(its / "2"), "a save made since has copies of its own");
+        check(rr7::delete_save(saves, kept, "RACE", &why), "deleted again");
+        copies = rr7::save_copies(kept);
+        check(copies.size() == 4 && text(rr7::read_whole_file(copies[0].folder / "DATA")) == "newer", "each deletion keeps what it deleted");
+        check(rr7::ask_save_restore(kept, copies[0], &why), "the player asks it back");
+        const auto said = rr7::apply_save_restores(saves, kept);
+        check(said.size() == 1 && said[0] == "The older copy of the save RACE was put back." && text(rr7::read_whole_file(save / "DATA")) == "newer" &&
+                  text(rr7::read_whole_file(save / "PARAM.SFO")) == "sfo" && std::distance(stdfs::directory_iterator(save), {}) == 2,
+              "and has it, whole, without the mark");
+        check(!rr7::copy_deleted(its / "1"), "its copies are a save's again");
+        // (The program ended after the mark, before the save was gone.)
+        check(rr7::keep_save_history(save, its, 5), "a copy of it");
+        std::ofstream(its / "1" / ".deleted") << "x";
+        check(rr7::apply_save_restores(saves, kept).empty() && !rr7::copy_deleted(its / "1") && stdfs::exists(save), "a deletion cut short is none");
+#if defined(_WIN32)
+        {
+            const HANDLE held = CreateFileW((save / "DATA").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            check(rr7::ask_save_restore(kept, rr7::save_copies(kept).back()), "another copy asked back");
+            const auto oldest = text(rr7::read_whole_file(its / "4" / "DATA"));
+            for (int k = 0; k < 3; ++k) check(!rr7::delete_save(saves, kept, "RACE", &why), "a save another program holds isn't deleted");
+            check(text(rr7::read_whole_file(save / "DATA")) == "newer" && stdfs::exists(save / "PARAM.SFO") && !rr7::copy_deleted(its / "1") &&
+                      rr7::save_restores_asked(kept).size() == 1 && text(rr7::read_whole_file(its / "4" / "DATA")) == oldest,
+                  "and is as it was, with its copies and what was asked back");
+            CloseHandle(held);
+        }
+#endif
+        stdfs::remove_all(saves), stdfs::remove_all(kept);
+    }
 
     // A first save: nothing on the disk until the commit, and then no history (there was no save).
     {

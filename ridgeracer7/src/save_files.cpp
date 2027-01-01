@@ -82,7 +82,11 @@ std::optional<std::string> read_whole_file(const stdfs::path& path) {
     return read_file(path, 0, std::numeric_limits<size_t>::max());
 }
 
+namespace {
+const char* const kDeleted = ".deleted";  // in a copy: the player deleted the save; before a save's name in savedata: what is left of it
+}
 bool SaveChanges::temporary(const stdfs::path& name) {
+    if (name.filename() == kDeleted) return true;
     using Native = std::basic_string_view<stdfs::path::value_type>;
     const auto filename = name.filename();
     const Native text = filename.native();
@@ -299,7 +303,44 @@ std::vector<stdfs::path> histories_in(const stdfs::path& histories) {
     std::ranges::sort(found);
     return found;
 }
-std::string when(stdfs::file_time_type time) {
+// The copies of a save in its history, the newest first, then the damaged ones.
+std::vector<stdfs::path> copies_in(const stdfs::path& history) {
+    std::vector<stdfs::path> copies;
+    std::error_code error;
+    for (int n = 1; n <= SaveChanges::kHistory; ++n)
+        if (stdfs::path copy = history / std::to_string(n); stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
+    for (int n = 1; n <= 3; ++n)
+        if (stdfs::path copy = history / "damaged" / std::to_string(n); stdfs::is_directory(copy, error)) copies.push_back(std::move(copy));
+    return copies;
+}
+// The save is there (again): its copies are any save's.
+void forget_deletion(const stdfs::path& history) {
+    std::error_code error;
+    for (const auto& copy : copies_in(history)) stdfs::remove(copy / kDeleted, error);
+}
+// What is left of the deleted saves in `saves`: their files go; a folder in one, which no save has, stays with it.
+void sweep_deleted(const stdfs::path& saves) {
+    std::vector<stdfs::path> left;
+    std::error_code error;
+    const stdfs::path::string_type mark = stdfs::path(std::string(kDeleted) + "-").native();
+    for (stdfs::directory_iterator it(saves, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (it->is_directory(kind) && it->path().filename().native().starts_with(mark)) left.push_back(it->path());
+    }
+    for (const auto& folder : left) {
+        std::vector<stdfs::path> files;
+        for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            std::error_code kind;
+            if (!stdfs::is_directory(it->symlink_status(kind))) files.push_back(it->path());
+        }
+        for (const auto& file : files) stdfs::remove(file, error);
+        stdfs::remove(folder, error);
+    }
+}
+}  // namespace
+
+std::string time_words(stdfs::file_time_type time) {
+    if (time == stdfs::file_time_type::min()) return "at an unknown time";
     const auto at = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(qilin::unix_time(time)).count());
     std::tm local{};
 #if defined(_WIN32)
@@ -310,7 +351,44 @@ std::string when(stdfs::file_time_type time) {
     char text[32];
     return std::strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local) ? text : "at an unknown time";
 }
-}  // namespace
+
+bool copy_deleted(const stdfs::path& copy) {
+    std::error_code error;
+    return stdfs::exists(copy / kDeleted, error);
+}
+
+bool delete_save(const stdfs::path& saves, const stdfs::path& histories, const std::string& name, std::string* why) {
+    const stdfs::path folder = saves / qilin::native_path(name), history = histories / qilin::native_path(name);
+    std::error_code error;
+    if (!stdfs::is_directory(folder, error)) return refuse(why, "it isn't there", error);
+    // (Kept already where the last try got no further: each try pushed an older copy out.)
+    if (!same_files(folder, history / "1") && !keep_save_history(folder, history, SaveChanges::kHistory, why)) return false;
+    const auto failed = [&](const std::string& what) {
+        const std::error_code reason = error;
+        forget_deletion(history);
+        return refuse(why, what, reason);
+    };
+    for (const auto& copy : copies_in(history))
+        if (!qilin::host::cache_file::write(copy / kDeleted, std::string("deleted\n"))) return failed("can't write to " + qilin::utf8_path(copy) + " (a full disk?)");
+    // (Asked before the save was deleted: carried out at the next start, it would be back.)
+    const bool asked = stdfs::exists(history / kAsked, error);
+    stdfs::remove_all(history / kDone, error);
+    if (asked && !rename_folder(history / kAsked, history / kDone, error)) return failed("the copy asked back for the next start can't be given up");
+    stdfs::path aside;
+    for (int n = 1;; ++n) {
+        std::error_code look;
+        aside = saves / qilin::native_path(std::string(kDeleted) + "-" + std::to_string(n) + "-" + name);
+        if (!stdfs::exists(stdfs::symlink_status(aside, look))) break;
+    }
+    if (!rename_folder(folder, aside, error)) {
+        std::error_code again;
+        if (asked) rename_folder(history / kDone, history / kAsked, again);
+        return failed("another program may have it open");
+    }
+    stdfs::remove_all(history / kDone, error);
+    sweep_deleted(saves);
+    return true;
+}
 
 bool same_files(const stdfs::path& a, const stdfs::path& b) {
     std::error_code error;
@@ -362,8 +440,10 @@ std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
             if (error || files.empty()) continue;
             const stdfs::file_time_type newest = copy_time(folder);
             const std::string name = qilin::utf8_path(save.filename());
-            // (A copy is written as the game saves over it: its files' time is when that was.)
-            found.push_back({name, n, name + ", replaced " + (newest == stdfs::file_time_type::min() ? std::string("at an unknown time") : when(newest)), folder});
+            // (A copy is written as the game saves over it: its files' time is when that was. Of a deleted save's, only the newest
+            // is the one deleted.)
+            const bool deleted = copy_deleted(folder) && (n == 1 || !copy_deleted(save / std::to_string(n - 1)));
+            found.push_back({name, n, name + (deleted ? ", deleted " : ", replaced ") + time_words(newest), folder});
         }
     return found;
 }
@@ -437,6 +517,10 @@ void restore_over(const stdfs::path& history) {
 
 std::vector<std::string> apply_save_restores(const stdfs::path& saves, const stdfs::path& histories) {
     std::vector<std::string> said;
+    sweep_deleted(saves);
+    // (A deletion the program ended in the middle of: the save is still there, as its newest copy has it.)
+    for (const stdfs::path& history : histories_in(histories))
+        if (copy_deleted(history / "1") && same_files(saves / history.filename(), history / "1")) forget_deletion(history);
     // One the program ended in the middle of (the power gone, say) is asked again if it left the save half the one and half the
     // other; else the save is whole, and stays as it is.
     for (const stdfs::path& history : histories_in(histories)) {
@@ -470,6 +554,7 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
             said.push_back("The older copy of the save " + name + " couldn't be read: the save is as it was.");
             continue;
         }
+        const bool there = stdfs::exists(folder, error);  // (not one the player deleted)
         stdfs::create_directories(folder, error);
         if (error) {
             ask_again(error.message());
@@ -493,7 +578,8 @@ std::vector<std::string> apply_save_restores(const stdfs::path& saves, const std
         else if (!changes.commit(history, &why)) ask_again(why);
         else {
             restore_over(history);
-            said.push_back("The older copy of the save " + name + " was put back. The save it replaced is kept as the newest copy.");
+            forget_deletion(history);
+            said.push_back("The older copy of the save " + name + " was put back." + (there ? " The save it replaced is kept as the newest copy." : ""));
         }
     }
     return said;

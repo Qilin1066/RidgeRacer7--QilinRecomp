@@ -71,6 +71,16 @@ bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
 bool draw_distance_live() { return true; }
 int game_controller_config() { return 0; }
+DeleteScreen deletion;  // what the game's Delete Data asks (none with no id), and the answers it got
+std::vector<std::string> deletion_answers;
+bool delete_screen(DeleteScreen& shown) {
+    if (!deletion.id) return false;
+    shown = deletion;
+    return true;
+}
+void answer_delete_screen(uint64_t id, const std::string& save) {
+    if (id == deletion.id) deletion_answers.push_back(save);
+}
 uint64_t renderer_gpu_wait_ns() { return 0; }
 
 struct Screen {
@@ -197,7 +207,104 @@ struct MenuLayoutTest {
         page("Game, previous saves", press_on(2, "Previous saves"));
         page("Quit?", press("Quit the game"));
         asked("quit");
+        const auto choose = [] {
+            ImGuiWindow* const w = ::ImGui::FindWindowByName("##delete saves");
+            ::ImGui::ActivateItemByID(ImHashStr(qilin::widgets::named(kOwnSave).c_str(), 0, ImHashData(&kFirst, sizeof kFirst, w->ID)));
+        };
+        menu.deletion_ = {1, {{"BLJS10001GAME", kOwnSave, true}, {"BLUS30001REPLAY01", "Replay Data (BLUS30001REPLAY01), saved 2026-12-22 18:04:05", false}}, ""};
+        page("Delete saves", {}, &Menu::draw_deletion);
+        page("Delete saves, asked", choose, &Menu::draw_deletion);
+        asked("a save to delete");
+        menu.deletion_ = {2, {}, "The save BLUS30001REPLAY01 couldn't be deleted (another program may have it open): it is as it was."};
+        page("Delete saves, none", {}, &Menu::draw_deletion);
         ::ImGui::DestroyContext();
+    }
+
+    static constexpr const char* kOwnSave = "Play Data (BLJS10001GAME), saved 2026-12-22 18:04:05";
+    static constexpr int kFirst = 0;
+
+    // The screen for deleting saves, by keys and by a controller: the first press on a save asks, the next says No; only Delete
+    // deletes, and that save; every way back is an answer.
+    void deleting() {
+        Settings s = default_settings();
+        s.touch = TouchMode::always;
+        s.menu_language = 1;
+        qilin::host::Display display({});
+        std::mutex queue;
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Ridge Racer 7", queue);
+        qilin::text::choose_language(1);
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        const ImGuiContext& g = *::ImGui::GetCurrentContext();
+        const auto frames = [&](int count) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                menu.draw_deletion();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tap = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true), frames(2);
+            io.AddKeyEvent(key, false), frames(2);
+        };
+        menu.ok_ = true;
+        for (const bool pad : {false, true}) {
+            const ImGuiKey yes = pad ? ImGuiKey_GamepadFaceDown : ImGuiKey_Enter, right = pad ? ImGuiKey_GamepadDpadRight : ImGuiKey_RightArrow;
+            const auto expect = [&](bool ok, const char* what) {
+                if (!ok) std::printf("FAIL deleting saves, by %s: %s\n", pad ? "a controller" : "keys", what), ++failures;
+            };
+            deletion_answers.clear();
+            deletion = {deletion.id + 1, {{"BLJS10001GAME", kOwnSave, true}, {"BLUS30001REPLAY01", "REPLAY", false}}, ""};
+            menu.look_for_deletion();
+            expect(menu.opening_ && menu.deleting_, "the game's Delete Data opens its screen");
+            menu.opening_ = false, menu.open_ = menu.focus_next_ = true;  // (as tick() does once the game's frames stop)
+            ::ImGui::SetWindowFocus(nullptr);
+            frames(4);
+            tap(yes);
+            expect(g.OpenPopupStack.Size == 1 && deletion_answers.empty(), "choosing a save asks first");
+            tap(yes);
+            expect(g.OpenPopupStack.Size == 0 && deletion_answers.empty(), "the question's first answer is No");
+            tap(yes);
+            if (pad) tap(ImGuiKey_GamepadFaceRight);
+            else tap(ImGuiKey_Escape);
+            expect(g.OpenPopupStack.Size == 0 && deletion_answers.empty() && !menu.close_asked_, "the question is left without an answer");
+            tap(yes), tap(right), tap(yes);
+            expect(deletion_answers == std::vector<std::string>{"BLJS10001GAME"}, "Delete deletes the save asked about, once");
+            tap(yes), tap(yes);
+            expect(deletion_answers.size() == 1, "while it is being deleted nothing else is chosen");
+            deletion = {deletion.id + 1, {{"BLUS30001REPLAY01", "REPLAY", false}}, "The save BLJS10001GAME was deleted."};
+            menu.look_for_deletion(), frames(4);
+            if (pad) {
+                tap(ImGuiKey_GamepadFaceRight);
+                expect(menu.close_asked_, "B (Circle) goes back to the game");
+            }
+            menu.close_asked_ = false;
+            menu.close();
+            expect(deletion_answers.size() == 2 && deletion_answers.back().empty() && !menu.open_, "closing it is the answer to go back");
+            deletion.id = 0, menu.look_for_deletion();
+            deletion.id = menu.deletion_.id + 1;
+            expect(!menu.opening_ && !menu.deleting_, "it stays closed until the game asks again");
+        }
+        // A button held since before the screen came up isn't a press of it, and a menu that can't be drawn answers by itself.
+        menu.deletion_ = deletion, menu.close_asked_ = false, menu.deletion_back_ = false;
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true), frames(3);
+        if (menu.close_asked_) std::puts("FAIL deleting saves: a button still held goes back"), ++failures;
+        io.AddKeyEvent(ImGuiKey_GamepadFaceRight, false), frames(1);
+        deletion_answers.clear(), ++deletion.id, menu.ok_ = false;
+        menu.look_for_deletion();
+        if (deletion_answers != std::vector<std::string>{""}) std::puts("FAIL deleting saves: without a menu the game waits for good"), ++failures;
+        deletion = {};
+        ::ImGui::DestroyContext();
+        ++drawn;
     }
 
     // The menu, just opened, and its question answer the first press of a key or of a controller's button, the question
@@ -315,6 +422,7 @@ int main() {
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
     test.first_press();
+    test.deleting();
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;
 }

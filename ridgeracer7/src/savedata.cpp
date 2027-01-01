@@ -764,7 +764,7 @@ bool copy_readable(const stdfs::path& copy) {
 
 // What a damaged save of `history` may be followed by: its copies, the newest first, and among them, by when they were made, the
 // saves found damaged before. One of those may be another disc's or another version's of the game, good to that one only: played
-// again, it finds its own save there, not one older.
+// again, it finds its own save there, not one older. None of a save the player deleted, nor older than that.
 std::vector<stdfs::path> copies_of(const stdfs::path& history) {
     std::vector<stdfs::path> copies;
     const auto there = [](const stdfs::path& copy) {
@@ -772,11 +772,11 @@ std::vector<stdfs::path> copies_of(const stdfs::path& history) {
         return stdfs::is_directory(copy, error);
     };
     for (int n = 1; n <= SaveChanges::kHistory; ++n)
-        if (stdfs::path copy = history / std::to_string(n); there(copy)) copies.push_back(std::move(copy));
+        if (stdfs::path copy = history / std::to_string(n); there(copy) && !copy_deleted(copy)) copies.push_back(std::move(copy));
     auto place = copies.begin();
     for (int n = 1; n <= 3; ++n) {
         stdfs::path copy = history / "damaged" / std::to_string(n);
-        if (!there(copy)) continue;
+        if (!there(copy) || copy_deleted(copy)) continue;
         const auto made = copy_time(copy);
         while (place != copies.end() && copy_time(*place) >= made) ++place;
         place = copies.insert(place, std::move(copy)) + 1;
@@ -884,11 +884,91 @@ void chosen_load_or_save(Cpu& c, bool saving, bool fixed) {
 void cellSaveDataListLoad(Cpu& c) { chosen_load_or_save(c, false, false); }
 void cellSaveDataListSave(Cpu& c) { chosen_load_or_save(c, true, false); }
 void cellSaveDataFixedSave(Cpu& c) { chosen_load_or_save(c, true, true); }
-// cellSaveDataDelete(container): the console's own screen for deleting the game's saves. There is none here (a save is
-// deleted by removing its folder from the data folder's dev_hdd0/home/00000001/savedata): the player backs out.
+
+// The saves there are to delete, the newest first: those that can't be read, or aren't whole, too.
+std::vector<DeletableSave> deletable_saves() {
+    std::vector<std::pair<stdfs::file_time_type, DeletableSave>> found;
+    std::error_code error;
+    for (stdfs::directory_iterator it(savedata_folder(), error), end; !error && it != end; it.increment(error)) {
+        std::error_code entry_error;
+        const std::string name = guest_filename(it->path());
+        if (!it->is_directory(entry_error) || !good_name(name)) continue;
+        std::string title;
+        std::optional<qilin::Sfo> sfo;
+        std::string why;
+        if (readable(it->path() / "PARAM.SFO", true) == Readable::yes && read_description(it->path() / "PARAM.SFO", sfo, why) && sfo)
+            title = sfo->text("SUB_TITLE").value_or("");
+        // (The menu's letters are Latin: a name in Japanese would be question marks.)
+        if (std::ranges::any_of(title, [](char ch) { return static_cast<uint8_t>(ch) < 0x20 || static_cast<uint8_t>(ch) > 0xc5; })) title.clear();
+        const auto written = copy_time(it->path());
+        if (written == stdfs::file_time_type::min()) continue;  // (no file in it)
+        found.push_back({written, {name, (title.empty() ? name : title + " (" + name + ")") + ", saved " + time_words(written), name == kGameSave}});
+    }
+    std::ranges::stable_sort(found, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second.name < b.second.name; });
+    std::vector<DeletableSave> saves;
+    for (auto& [time, save] : found) saves.push_back(std::move(save));
+    return saves;
+}
+
+// The screen for deleting saves, between the game's thread, which waits in cellSaveDataDelete, and the window's, which shows it.
+struct DeleteAsked {
+    std::mutex lock;
+    std::condition_variable answered;
+    DeleteScreen screen;
+    bool open = false, have = false;
+    std::string save;  // the player's answer: the save to delete, or "" to go back
+};
+DeleteAsked& delete_asked() {
+    static auto& asked = *new DeleteAsked;  // (never destroyed: the game's thread may wait in it as the program ends)
+    return asked;
+}
+
+// cellSaveDataDelete(container): the console's own screen for deleting the game's saves, here the menu's (menu.cpp), shown
+// until the player goes back. The game (000195ec) keeps what it returns and looks only at whether that is an error (below
+// zero), which it then reports: nothing to delete is none, as the screen has said so.
 void cellSaveDataDelete(Cpu& c) {
-    qilin::rt::log("save data: the game opens the console's screen for deleting saves, which this port doesn't have: nothing is deleted");
-    c.r[3] = kReturnCancel;
+    if (game().hdd.empty()) fatal("the game deletes its saves, and this run has no hard disk folder");
+    const std::unique_lock lock(g_save_gate, std::try_to_lock);
+    if (!lock) { c.r[3] = kErrorBusy; return; }
+    const ScopedBlocking blocking;  // (the player's time, and the disk's)
+    DeleteAsked& asked = delete_asked();
+    bool deleted = false, failed = false;
+    for (std::string note;;) {
+        std::vector<DeletableSave> saves = deletable_saves();
+        std::string name;
+        {
+            std::unique_lock hold(asked.lock);
+            static uint64_t last = 0;
+            asked.screen = {++last, saves, note};
+            asked.open = true, asked.have = false;
+            asked.answered.wait(hold, [&] { return asked.have; });
+            name = std::exchange(asked.save, {});
+            asked.open = false;
+        }
+        // (Only one that was shown.)
+        if (name.empty() || std::ranges::find(saves, name, &DeletableSave::name) == saves.end()) break;
+        const stdfs::path folder = savedata_folder() / name;
+        std::string why;
+        bool gone = false;
+        {
+            const std::lock_guard writing(save_commit_lock());
+            qilin::host::write_posted();
+            const qilin::host::WriteRunning running;
+            gone = delete_save(savedata_folder(), game().hdd.parent_path() / "save-history", name, &why);
+        }
+        if (gone) {
+            // (Another save of its name has nothing to do with one that couldn't be read.)
+            qilin::saves::unread_saves().read(folder), unread_files().erase(folder);
+            deleted = true, failed = false;
+            qilin::rt::log("save data %s: deleted by the player; its copy is in save-history", name.c_str());
+            note = "The save " + name + " was deleted. Save recovery in the settings can bring it back.";
+        } else {
+            failed = true;
+            qilin::rt::log("save data %s: the player deletes it, and it can't be (%s)", name.c_str(), why.c_str());
+            note = "The save " + name + " couldn't be deleted (" + why + "): it is as it was.";
+        }
+    }
+    c.r[3] = deleted ? kOk : failed ? kErrorAccess : kReturnCancel;
 }
 
 constexpr NativeImport kImports[] = {
@@ -906,6 +986,24 @@ stdfs::path savedata_folder(const stdfs::path& hdd) {
     char user[16];
     std::snprintf(user, sizeof user, "%08u", kUser);
     return hdd / "home" / user / "savedata";
+}
+
+bool delete_screen(DeleteScreen& shown) {
+    DeleteAsked& asked = delete_asked();
+    const std::lock_guard hold(asked.lock);
+    if (!asked.open) return false;
+    if (shown.id != asked.screen.id) shown = asked.screen;
+    return true;
+}
+
+void answer_delete_screen(uint64_t id, const std::string& save) {
+    DeleteAsked& asked = delete_asked();
+    {
+        const std::lock_guard hold(asked.lock);
+        if (!asked.open || asked.have || asked.screen.id != id) return;
+        asked.save = save, asked.have = true;
+    }
+    asked.answered.notify_all();
 }
 
 std::span<const NativeImport> savedata_imports() { return kImports; }

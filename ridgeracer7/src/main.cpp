@@ -593,7 +593,8 @@ public:
     }
 
 private:
-    bool tried_ = false, begun_ = false;
+    [[maybe_unused]] bool tried_ = false;  // (not on phones, which have no window for it)
+    bool begun_ = false;
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
 };

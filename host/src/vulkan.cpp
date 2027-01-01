@@ -23,6 +23,10 @@
 #include "qilin/host/ios.hpp"
 #endif
 
+#if defined(__APPLE__)
+#include <vulkan/vulkan_beta.h>  // (the portability subset, which MoltenVK has)
+#endif
+
 namespace qilin::host {
 
 namespace {
@@ -752,8 +756,33 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         }
     }
+    // Optional: a texture's border in any colour (see Gpu::custom_border_samplers).
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT fborder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    if (has_extension(g.physical, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fborder};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fborder.customBorderColors && fborder.customBorderColorWithoutFormat) {
+            VkPhysicalDeviceCustomBorderColorPropertiesEXT most{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &most};
+            vkGetPhysicalDeviceProperties2(g.physical, &p);
+            g.custom_border_samplers = most.maxCustomBorderColorSamplers;
+            fborder.pNext = f13.pNext;
+            f13.pNext = &fborder;
+            dext.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+        }
+    }
 #if defined(__APPLE__)
-    if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+    // What of Vulkan this driver has is to be asked for with the device: unasked, all of it counts as off.
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{};
+    fsubset.sType = static_cast<VkStructureType>(1000163000);  // (its name is only there with the beta extensions on)
+    if (has_extension(g.physical, "VK_KHR_portability_subset")) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsubset};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        g.sampler_lod_bias = fsubset.samplerMipLodBias == VK_TRUE;
+        fsubset.pNext = f13.pNext;
+        f13.pNext = &fsubset;
+        dext.push_back("VK_KHR_portability_subset");
+    }
 #endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     dci.queueCreateInfoCount = 1;

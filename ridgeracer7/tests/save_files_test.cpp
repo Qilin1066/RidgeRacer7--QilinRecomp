@@ -12,8 +12,11 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "qilin/path.hpp"
 #include "save_files.hpp"
+#include "sfo.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -382,6 +385,164 @@ int main() {
                   !stdfs::exists(damaged / "3"),
               "the damaged save is kept once");
     }
+
+    const auto put_file = [](const stdfs::path& file, const std::string& bytes) {
+        stdfs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << bytes;
+    };
+    const auto save_as = [](const stdfs::path& save, const stdfs::path& kept, const std::string& data, std::string* why = nullptr) {
+        stdfs::create_directories(save);
+        SaveChanges changes(save);
+        changes.write("DATA", 0, u8(data.c_str()), data.size(), true);
+        return changes.commit(kept, why);
+    };
+    const auto copies_hold = [](const stdfs::path& kept, int copies) {
+        std::vector<std::string> held;
+        for (int n = 1; n <= copies; ++n) held.push_back(text(rr7::read_whole_file(kept / std::to_string(n) / "DATA")));
+        while (!held.empty() && held.back() == "(none)") held.pop_back();
+        return held;
+    };
+    const auto leftovers = [](const stdfs::path& kept) {
+        size_t count = 0;
+        for (const auto& e : stdfs::directory_iterator(kept)) count += e.path().filename().native().front() == '.';
+        return count;
+    };
+    using Held = std::vector<std::string>;
+
+    // A save cut off while its copies moved, at each step, and what Android's restore leaves: every copy has its place again at the next
+    // start, in the order they were made, and nothing is left over.
+    {
+        const stdfs::path base = root / "cut", kept = base / "save-history" / "RACE", stage = kept / ".history-1-0";
+        const auto now = stdfs::file_time_type::clock::now();
+        const auto copy = [&](const stdfs::path& made, const std::string& bytes, int hours) {
+            put_file(made / "DATA", bytes);
+            stdfs::last_write_time(made / "DATA", now - std::chrono::hours(hours));
+        };
+        const auto starts = [&](std::initializer_list<const char*> slots) {  // (as they stood before the save: one is the newest)
+            stdfs::remove_all(base);
+            int n = 0;
+            for (const char* const data : slots)
+                if (++n; *data) copy(kept / std::to_string(n), data, n);
+        };
+        const auto start = [&] { return rr7::apply_save_restores(base / "savedata", base / "save-history").empty() && leftovers(kept) == 0; };
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "making", "half", 0);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four", "five"}, "cut as the copy was made: the copies as they were");
+        starts({"one", "two", "three", "four", "five"}), copy(stage / "whole", "new", 0);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "three", "four"}, "cut once it was whole: it is the newest");
+        starts({"one", "two", "three", "", "four"}), copy(stage / "whole", "new", 0), copy(stage / "oldest", "five", 6);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one", "two", "three", "four"}, "cut as they moved: none but the oldest goes");
+        starts({"", "one", "two", "", "three"}), copy(stage / "oldest", "four", 7);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three", "four"}, "gaps are filled and the one pushed out is back");
+        starts({"one", "two", "", "", "three"});
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three"}, "gaps alone too");
+        starts({"one", "", "three"}), copy(kept / ".history-2-0" / "whole", "two", 2);
+        check(start() && copies_hold(kept, 9) == Held{"one", "two", "three"}, "one that waited goes among the others by its time");
+        starts({"", "one"}), copy(stage / "incoming", "new", 0);
+        check(start() && copies_hold(kept, 9) == Held{"new", "one"}, "an earlier version's, cut as the copies moved");
+        starts({"one"}), copy(stage / "incoming", "half", 0);
+        check(start() && copies_hold(kept, 9) == Held{"one"}, "and cut before that");
+        // The copies of an earlier day: the one made whole takes the place of the one set aside, or that one is back.
+        starts({"one"}), copy(kept / ".day-old", "old", 40), copy(kept / ".day-new", "new day", 20), copy(kept / "week", "week", 200), copy(kept / ".week-new", "half", 30);
+        check(start() && text(rr7::read_whole_file(kept / "day" / "DATA")) == "new day" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "week", "the day's and the week's, cut short");
+        starts({"one"}), copy(kept / ".day-old", "old", 40);
+        check(start() && text(rr7::read_whole_file(kept / "day" / "DATA")) == "old", "the day before's is back");
+    }
+
+    // The last save of an earlier day and of an earlier week are kept beside the five.
+    {
+        const stdfs::path save = root / "days" / "savedata" / "RACE", kept = root / "days" / "save-history" / "RACE";
+        const auto saved = [&](const std::string& data, int days_ago) {
+            check(save_as(save, kept, data), "a save on a day");
+            stdfs::last_write_time(save / "DATA", stdfs::file_time_type::clock::now() - std::chrono::hours(24 * days_ago));
+        };
+        saved("two weeks ago", 15), saved("the day before yesterday", 2);
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "two weeks ago" && text(rr7::read_whole_file(kept / "week" / "DATA")) == "two weeks ago", "an earlier week's");
+        for (int n = 0; n < 7; ++n) saved("today " + std::to_string(n), 0);
+        check(copies_hold(kept, 9) == Held{"today 5", "today 4", "today 3", "today 2", "today 1"}, "today's push each other out");
+        check(text(rr7::read_whole_file(kept / "day" / "DATA")) == "the day before yesterday", "and not the last of an earlier day");
+        const auto copies = rr7::save_copies(root / "days" / "save-history");
+        check(copies.size() == 7 && copies[5].label.find("RACE, the last of an earlier day, saved ") == 0 && copies[6].label.find("earlier week") != std::string::npos, "both are listed");
+        check(leftovers(kept) == 0, "nothing left over of them");
+    }
+
+    // What the list says of a copy: the save's own words, and the damaged ones, called so.
+    {
+        const stdfs::path histories = root / "words", kept = histories / "RACE";
+        qilin::Sfo sfo;
+        sfo.entries.push_back({"DETAIL", false, 0, "User\n120.5km/74.9mi"});
+        sfo.entries.push_back({"SUB_TITLE", false, 0, "Play Data"});
+        const auto bytes = sfo.bytes();
+        const std::string described(bytes.begin(), bytes.end());
+        put_file(kept / "1" / "PARAM.SFO", described), put_file(kept / "damaged" / "1" / "PARAM.SFO", described), put_file(kept / "damaged" / "1" / "DATA", "x");
+        const auto copies = rr7::save_copies(histories);
+        check(copies.size() == 2 && copies[0].label.starts_with("Play Data, User, 120.5km/74.9mi (RACE), replaced 2") && !copies[0].damaged, "what the save says of itself");
+        check(copies.size() == 2 && copies[1].damaged && copies[1].label.find("damaged") != std::string::npos && rr7::ask_save_restore(histories, copies[1]) &&
+                  rr7::apply_save_restores(root / "words-saves", histories).size() == 1 && text(rr7::read_whole_file(root / "words-saves" / "RACE" / "DATA")) == "x",
+              "a damaged one can be had back");
+    }
+
+    // A save of RPCS3's, offered where there is none here, its folder only read.
+    {
+        const stdfs::path base = root / "found", home = base / "theirs" / "home", saves = base / "savedata", kept = base / "save-history";
+        const auto bytes = [] {
+            qilin::Sfo sfo;
+            sfo.entries.push_back({"SUB_TITLE", false, 0, "Play Data"});
+            return sfo.bytes();
+        }();
+        const std::string described(bytes.begin(), bytes.end());
+        const auto offer = [&] { return rr7::offer_found_save(saves, kept, home, "RACE", "GAME", 0x77); };
+        check(!offer(), "no RPCS3");
+        put_file(home / "00000001" / "savedata" / "RACE" / "GAME", "encrypted"), put_file(home / "00000001" / "savedata" / "RACE" / "PARAM.SFO", described);
+        check(!offer() && !stdfs::exists(kept / "RACE"), "one still encrypted isn't touched");
+        put_file(home / "00000002" / "savedata" / "RACE" / "GAME", "w theirs"), put_file(home / "00000002" / "savedata" / "RACE" / "PARAM.SFO", described);
+        put_file(kept / ".found-RACE" / "found" / "GAME", "w half");  // (the program ended in the middle of copying one)
+        check(rr7::save_copies(kept).empty() && offer() && !offer(), "copied once");
+        const auto copies = rr7::save_copies(kept);
+        check(copies.size() == 1 && copies[0].label.find("found in RPCS3") != std::string::npos && !stdfs::exists(saves / "RACE"), "offered, not put in place");
+        check(text(rr7::read_whole_file(home / "00000002" / "savedata" / "RACE" / "GAME")) == "w theirs" &&
+                  std::distance(stdfs::directory_iterator(home / "00000002" / "savedata" / "RACE"), {}) == 2, "theirs is as it was");
+        check(copies.size() == 1 && rr7::ask_save_restore(kept, copies[0]) && rr7::apply_save_restores(saves, kept).size() == 1 &&
+                  text(rr7::read_whole_file(saves / "RACE" / "GAME")) == "w theirs", "chosen, it is the save");
+        stdfs::remove_all(kept);
+        check(!offer(), "nothing is offered over a save that is there");
+    }
+
+    // A data folder deep in others: the names a save is written under are longer than any the folder has.
+    {
+        stdfs::path deep = root / "deep";
+        while (deep.native().size() < 225) deep /= "a folder in a folder";
+        deep = qilin::deep_folder(deep);
+        const stdfs::path save = deep / "savedata" / "BLJS10001GAME", kept = deep / "save-history" / "BLJS10001GAME";
+        std::error_code error;
+        stdfs::create_directories(save, error);
+        check(!error && save_as(save, kept, "one") && save_as(save, kept, "two") && text(rr7::read_whole_file(save / "DATA")) == "two" &&
+                  copies_hold(kept, 5) == Held{"one"}, "a save and its copy in a folder of 230 characters");
+        check(qilin::deep_folder("short") == "short", "a short one is as it was");
+        stdfs::remove_all(qilin::deep_folder(root / "deep" / std::string(120, 'x')).parent_path(), error);
+    }
+
+#if defined(_WIN32)
+    // An older copy held by another program for longer than it is waited for: the save is written all the same, no copy is lost, and
+    // they are in order once it is let go.
+    {
+        const stdfs::path save = root / "held" / "savedata" / "RACE", kept = root / "held" / "save-history" / "RACE";
+        for (const char* const data : {"one", "two", "three", "four", "five", "six"}) check(save_as(save, kept, data), "a save");
+        const HANDLE held = CreateFileW((kept / "3").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold a copy");
+        check(save_as(save, kept, "seven") && save_as(save, kept, "eight") && text(rr7::read_whole_file(save / "DATA")) == "eight", "the saves are written");
+        SaveChanges back(save);
+        back.write("DATA", 0, u8("older"), 5, true);
+        std::string why;
+        check(!back.commit(kept, &why, true) && text(rr7::read_whole_file(save / "DATA")) == "eight", "but not one that must find its copy the newest");
+        CloseHandle(held);
+        check(rr7::settle_save_history(kept, 5) && copies_hold(kept, 9) == Held{"seven", "six", "five", "four", "three"} && leftovers(kept) == 0, "let go, the copies are in order, none lost");
+        // A save that can't be written, tried again and again: it pushes no copy out.
+        const HANDLE locked = CreateFileW((save / "DATA").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        for (int n = 0; n < 2; ++n) check(!save_as(save, kept, "nine", &why), "a save held by another program");
+        CloseHandle(locked);
+        check(copies_hold(kept, 9) == Held{"eight", "seven", "six", "five", "four"}, "it is kept once, however often it is tried");
+    }
+#endif
 
     std::error_code ignored;
     stdfs::remove_all(root, ignored);

@@ -32,6 +32,7 @@
 #include "machine.hpp"
 #include "renderer.hpp"
 #include "save_files.hpp"
+#include "save_screens.hpp"
 
 namespace stdfs = std::filesystem;
 
@@ -618,6 +619,132 @@ int main() {
         put_text(kFixedName, "BLUS30001REPLAY09");
         check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
               "a save missing the file the game reads is an access error, not the end of the game");
+    }
+
+    // The list with somebody to ask: the save the player picks is loaded, or written over, not the one at the cursor; backed out of, none.
+    {
+        const auto picking = [&](bool saving, const std::string& answer, rr7::PickScreen& shown) {
+            uint64_t result = 0;
+            std::thread player([&] {
+                for (rr7::PickScreen screen; !rr7::pick_screen(shown) || !shown.id;) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                rr7::answer_pick_screen(shown.id + 1, answer);
+                rr7::answer_pick_screen(shown.id, "NOT-ON-THE-LIST");
+                if (answer == "nobody") rr7::pick_screen_drawn(false);
+                else rr7::answer_pick_screen(shown.id, answer);
+            });
+            result = saving ? list_save() : list_load();
+            player.join();
+            return result;
+        };
+        rr7::pick_screen_drawn(true);
+        rr7::PickScreen load_screen, save_screen, back, gone;
+        const std::string other = "replay 1", latest = file(saves() / names[0] / "DATA.BIN");
+        check(picking(false, names[1], load_screen) == 0 && read_back == other, "the replay picked is loaded");
+        const auto& at = load_screen.saves.at(load_screen.cursor);
+        check(!load_screen.saving && load_screen.saves.size() >= 3 && at.label.starts_with(at.name + ", saved 2") && !at.fresh, "the cursor is on a save, each with its name and date");
+        read_back = "untouched";
+        check(picking(false, "", back) == 1 && read_back == "untouched", "backed out: nothing is loaded");
+        const std::string cursor_was = file(saves() / names[2] / "DATA.BIN");
+        payload = "picked over";
+        check(picking(true, names[1], save_screen) == 0 && save_screen.saving && file(saves() / names[1] / "DATA.BIN") == "picked over" && file(saves() / names[2] / "DATA.BIN") == cursor_was,
+              "the replay picked is written over, the others stay");
+        check(file(hdd.parent_path() / "save-history" / names[1] / "1" / "DATA.BIN") == other, "and is in the history");
+        check(picking(true, "", back) == 1 && file(saves() / names[1] / "DATA.BIN") == "picked over", "backed out: nothing is written");
+        check(picking(false, "nobody", gone) == 0 && read_back == file(saves() / gone.saves.at(gone.cursor).name / "DATA.BIN"), "the menu gone as it waits: the one at the cursor");
+    }
+    (void)rr7::take_save_note();
+
+    // A replay that can't be read: named, and nothing given in its place. All zeros are what a power cut leaves of any save.
+    {
+        const auto replay = saves() / names[1];
+        const auto newest = [&] { stdfs::last_write_time(replay / "PARAM.SFO", stdfs::file_time_type::clock::now() + std::chrono::hours(1)); };
+        newest();
+        std::ofstream(replay / "DATA.BIN", std::ios::binary) << std::string(200, '\0');
+        read_back = "untouched";
+        check(list_load() == 0x8002b402u && read_back == "untouched", "a replay of zeros isn't handed to the game");
+        check(rr7::take_save_note().find(std::string(names[1]) + " can't be loaded") != std::string::npos, "and is named");
+        stdfs::remove(replay / "DATA.BIN");
+        check(list_load() == 0x8002b402u && rr7::take_save_note().find(names[1]) != std::string::npos && !stdfs::exists(replay / "DATA.BIN"), "nor is one without its file");
+        std::ofstream(replay / "DATA.BIN", std::ios::binary) << "replay 1";
+    }
+    {
+        // Another release's own save, by whatever name: zeros are followed by its copy.
+        put_text(kFixedName, "BCES00009GAME");
+        written_name = load_file = "GAME";
+        const auto save = [&](const char* what) { payload = what; return call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}); };
+        const auto load = [] { read_back.clear(); return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        check(save("one") == 0 && save("two") == 0, "another release's save");
+        std::ofstream(saves() / "BCES00009GAME" / "GAME", std::ios::binary) << std::string(200, '\0');
+        check(load() == 0 && read_back == "one" && rr7::take_save_note().find("was damaged") != std::string::npos, "its zeros are followed by the copy");
+        // The play data alone, without its description and with no copy: it is the player's progress all the same.
+        const auto folder = saves() / "BLJS10001GAME";
+        stdfs::remove_all(folder), stdfs::remove_all(hdd.parent_path() / "save-history" / "BLJS10001GAME");
+        stdfs::create_directories(folder);
+        put_text(kFixedName, "BLJS10001GAME");
+        const std::string play = "\x77" + std::string(0x200, 'p');
+        std::ofstream(folder / "GAME", std::ios::binary) << play;
+        check(load() == 0 && play.starts_with(read_back) && read_back.size() == 0x100 && rr7::take_save_note().empty(), "GAME alone is loaded");
+        std::ofstream(folder / "GAME", std::ios::binary) << "something else";
+        check(load() == 0x8002b40bu && rr7::take_save_note().find("PARAM.SFO is missing") != std::string::npos, "what isn't the game's is no save, and the player is told");
+        check(save("\x77 anew") == 0 && file(hdd.parent_path() / "save-history" / "BLJS10001GAME" / "1" / "GAME") == "something else", "it is kept as the game saves");
+        written_name = load_file = "DATA.BIN";
+        (void)rr7::take_save_note();
+    }
+
+    // The drive the saves are on away as the game looks: never "no save", and nothing is written until it has read it.
+    {
+        put_text(kFixedName, "BLUS30001AWAY");
+        const auto load = [] { read_back.clear(); return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        const auto save = [](const char* what) { payload = what; return call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}); };
+        check(save("the player's") == 0, "a save on a drive");
+        (void)rr7::take_save_note();
+        const auto away = hdd.parent_path() / "away";
+        stdfs::rename(hdd, away);
+        check(load() == 0x8002b402u && rr7::take_save_note().find("is its drive connected") != std::string::npos, "the drive away: an error, not a save that isn't there");
+        (void)list_load();
+        check(rr7::take_save_note().find("is its drive connected") != std::string::npos, "the list says so too");
+        check(save("a new game's") == 0x8002b402u && !stdfs::exists(hdd), "nothing is made where the drive was");
+        stdfs::rename(away, hdd);
+        check(save("a new game's") == 0x8002b402u && file(saves() / "BLUS30001AWAY" / "DATA.BIN") == "the player's", "back, it isn't written over before it was read");
+        check(load() == 0 && read_back == "the player's" && save("played on") == 0, "and then as ever");
+        (void)rr7::take_save_note();
+    }
+
+    // The room told where the drive won't say: a gigabyte, not none, at which the game refuses to save.
+    {
+        const stdfs::space_info full{1000, 0, 0}, some{1 << 20, 1 << 19, 1 << 19}, nothing{0, 0, 0};
+        const auto unknown = static_cast<uintmax_t>(-1);
+        check(rr7::room_to_tell_kb(full, {}) == 0 && rr7::room_to_tell_kb(some, {}) == 512, "a drive that says");
+        check(rr7::room_to_tell_kb(nothing, {}) == 1 << 20 && rr7::room_to_tell_kb({unknown, unknown, unknown}, {}) == 1 << 20 &&
+                  rr7::room_to_tell_kb(full, std::make_error_code(std::errc::io_error)) == 1 << 20, "one that doesn't");
+    }
+
+    // A save the disk didn't take: kept, and written once it can be, unless the game has saved since.
+    {
+        put_text(kFixedName, "BLUS30001LATER");
+        const auto folder = saves() / "BLUS30001LATER", kept = hdd.parent_path() / "save-history" / "BLUS30001LATER";
+        const auto load = [] { read_back.clear(); return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        const auto save = [](const char* what) { payload = what; return call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}); };
+        rr7::refused_save_wait_ms = 100000;  // (by hand here)
+        check(save("one") == 0 && save("two") == 0, "a save");
+        // (A file where the history's folder would be is what the disk refuses it for, on every system.)
+        const auto refuse = [&] { stdfs::rename(kept, kept.native() + stdfs::path(".aside").native()); std::ofstream(kept) << "in the way"; };
+        const auto let_go = [&] { stdfs::remove(kept); stdfs::rename(kept.native() + stdfs::path(".aside").native(), kept); };
+        refuse();
+        check(save("three") == 0x8002b402u && file(folder / "DATA.BIN") == "two" && rr7::take_save_note().find("couldn't be saved") != std::string::npos, "refused, and said");
+        check(!rr7::write_refused_saves() && file(folder / "DATA.BIN") == "two", "still refused");
+        let_go();
+        check(rr7::write_refused_saves() && file(folder / "DATA.BIN") == "three" && file(kept / "1" / "DATA.BIN") == "two", "let go, it is written, the one before it kept");
+        check(rr7::take_save_note().find("is written now") != std::string::npos && rr7::write_refused_saves() && rr7::take_save_note().empty(), "once, and said");
+        refuse();
+        check(save("four") == 0x8002b402u, "refused again");
+        let_go();
+        check(save("five") == 0 && rr7::write_refused_saves() && file(folder / "DATA.BIN") == "five", "a newer save isn't written over by it");
+        refuse();
+        check(save("six") == 0x8002b402u, "and again");
+        let_go();
+        check(load() == 0 && read_back == "six", "a load has it, not the one before");
+        (void)rr7::take_save_note();
     }
 
 #if defined(_WIN32)

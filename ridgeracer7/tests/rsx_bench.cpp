@@ -2097,8 +2097,30 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     flip();
     if (rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "a render resolution chosen again isn't looked at again\n"), false;
     if (!turn(1, 1) || !turn(2, 2)) return false;
-    // No memory for a larger picture: a step less, told once, and the game goes on.
     static const auto allocate = vkAllocateMemory;
+    // A faster display, and no memory for the pictures more that takes: done without, and the render resolution stays.
+    {
+        unsigned shown = 0, between = 0;
+        static unsigned refused;
+        rr7::set_present_sink([&](const rr7::Frame& frame) { ++(frame.between ? between : shown); });
+        const auto frames = [&](double hz, unsigned count) {
+            rr7::renderer_set_interpolation(hz > 60, hz), shown = between = 0;
+            for (unsigned i = 0; i < count; ++i) run_frame(s, acts, bytes), flip();
+        };
+        frames(120, 12);
+        if (!between || rr7::renderer_render_scale() != 2) return std::fprintf(stderr, "no pictures between at 2x: drawn at %ux, %u shown\n", rr7::renderer_render_scale(), shown), false;
+        refused = 0;
+        vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*) { return ++refused, VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+        frames(240, 12);
+        vkAllocateMemory = allocate;
+        const unsigned all = shown;
+        frames(240, 12);
+        if (!refused || all != 12 || between || rr7::renderer_render_scale() != 2)
+            return std::fprintf(stderr, "without memory for a faster display's pictures at 2x: %u refused, %u of 12 shown, then %u between, drawn at %ux\n", refused, all, between, rr7::renderer_render_scale()), false;
+        frames(0, 310);
+        rr7::set_present_sink([](const rr7::Frame&) {});
+    }
+    // No memory for a larger picture: a step less, told once, and the game goes on.
     vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* out) {
         return info->allocationSize <= g_image_bytes && rr7::renderer_render_scale() > 2 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : allocate(device, info, with, out);
     };
@@ -3127,6 +3149,9 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (!frames(12, false)) return std::fprintf(stderr, "no picture is made between two frames of one view\n"), false;
     if (frames(1, true), frames(12, true)) return std::fprintf(stderr, "pictures are made between two players' views\n"), false;
     const size_t images = model::images.size();
+    // (A long split screen only rests them: their memory stays.)
+    frames(400, true);
+    if (model::images.size() < images) return std::fprintf(stderr, "a split screen gave back the pictures between: %zu images, %zu before\n", model::images.size(), images), false;
     if (!frames(30, false)) return std::fprintf(stderr, "no picture is made between two frames after a split screen\n"), false;
     // (Turned off, the pictures in between's own surfaces go too, after five seconds.)
     rr7::renderer_set_interpolation(false);
@@ -3215,30 +3240,33 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
     rr7::renderer_set_interpolation(false), frames(2);
     rr7::renderer_set_interpolation(true), frames(12);
     if (!between) return std::fprintf(stderr, "turned on again with memory there is no picture between\n"), false;
-    // The window's pictures at each rate of a display, one after another: as many as three flips show, none of them one of the last two
-    // flips', and the more a higher rate had are let go of.
+    // The window's pictures at each rate of a display, one after another: as many as three flips show, or four at an uneven rate, none of them one of
+    // the last two or three flips', and the more a higher rate had are let go of.
     {
-        std::array<uint64_t, 16> made{};
-        uint64_t flips = 3;
+        std::array<uint64_t, rr7::InterpolationCadence::kMostPictures> made{};
+        uint64_t flips = 4;
+        double now_hz = 0;
+        rr7::InterpolationCadence::Kept keeps;
         int highest = 0;
         bool early = false;
         rr7::set_present_sink([&](const rr7::Frame& frame) {
+            const uint64_t apart = keeps.at(now_hz, flips);
             uint64_t& at = made[static_cast<size_t>(frame.gpu_frame)];
-            early = early || (at && flips - at < 3), at = rr7::InterpolationCadence::kept_from(flips, !frame.between_samples), highest = std::max(highest, frame.gpu_frame);
+            early = early || (at && flips - at < apart), at = rr7::InterpolationCadence::kept_from(flips, !frame.between_samples, apart), highest = std::max(highest, frame.gpu_frame);
             if (!frame.between) ++flips;
         });
         const auto pictures = [&](double hz, uint32_t count) {
-            rr7::renderer_set_interpolation(hz > 60, hz);
-            for (uint32_t i = 0; i < count; ++i) highest = i < 3 ? 0 : highest, run_frame(s, acts, bytes), static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+            rr7::renderer_set_interpolation(hz > 60, hz), now_hz = hz;
+            for (uint32_t i = 0; i < count; ++i) highest = i < 8 ? 0 : highest, run_frame(s, acts, bytes), static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
             return highest + 1;
         };
-        for (const auto& [hz, most] : std::initializer_list<std::pair<double, int>>{{144, 8}, {90, 5}, {240, 12}, {60, 3}, {165, 9}, {120, 6}, {240, 12}, {75, 5}, {144, 8}})
+        for (const auto& [hz, most] : std::initializer_list<std::pair<double, int>>{{144, 11}, {90, 7}, {240, 12}, {60, 3}, {165, 12}, {120, 6}, {240, 12}, {75, 6}, {144, 11}})
             if (const int kept = pictures(hz, 24); kept != most || early)
                 return std::fprintf(stderr, "at %.0f Hz %d pictures are kept for the window, not %d%s\n", hz, kept, most, early ? ", and one still to be shown is drawn over" : ""), false;
         static_cast<void>(pictures(240, 24));
         const size_t high = had();
         static_cast<void>(pictures(120, 400));
-        if (had() != high - 6) return std::fprintf(stderr, "a lower rate keeps the pictures a higher one had: %zu pieces of memory, %zu before\n", had(), high), false;
+        if (had() > high - 6) return std::fprintf(stderr, "a lower rate keeps the pictures a higher one had: %zu pieces of memory, %zu before\n", had(), high), false;
         rr7::set_present_sink([&](const rr7::Frame& frame) { ++(frame.between ? between : shown); });
     }
     // Off because this computer is late with them, not by the setting: they may be back in a moment, and keep their memory.

@@ -368,31 +368,32 @@ void short_memory() {
     {
         using Cadence = rr7::InterpolationCadence;
         using Clock = std::chrono::steady_clock;
-        check(Cadence::pictures(60) == 3 && Cadence::pictures(90) == 6 && Cadence::pictures(119.88) == 6 && Cadence::pictures(144) == 9 && Cadence::pictures(165) == 10 &&
-                  Cadence::pictures(240) == 12 && Cadence::pictures(360) == 12, "as many pictures as three flips show, and one that isn't shown");
+        check(Cadence::pictures(60) == 3 && Cadence::pictures(75) == 6 && Cadence::pictures(90) == 7 && Cadence::pictures(119.88) == 6 && Cadence::pictures(144) == 11 && Cadence::pictures(165) == 12 &&
+                  Cadence::pictures(240) == 12 && Cadence::pictures(360) == 12, "as many pictures as three flips show, or four and one that isn't shown");
         const auto at = [](double flips) { return Clock::time_point{} + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(flips * 16.683)); };
-        std::array<uint64_t, 12> made{};
+        std::array<uint64_t, Cadence::kMostPictures> made{};
         Cadence cadence;
+        Cadence::Kept keeps;
         rr7::PictureSchedule<size_t> schedule;
         rr7::FlipPeriod flips;
         double turn = 0;
         size_t shown = 99, highest = 0;
         bool over = false, more = false;
         uint64_t flip = 0, made_in_all = 0;
-        for (const double hz : {144.0, 165.0, 240.0, 120.0, 240.0, 60.0, 240.0, 75.0, 144.0, 90.0, 240.0, 144.0}) {
+        for (const double hz : {144.0, 165.0, 240.0, 120.0, 240.0, 60.0, 240.0, 75.0, 144.0, 90.0, 240.0, 144.0, 100.0, 175.0, 180.0, 230.0, 155.0}) {
             for (uint32_t n = 0; n < 200; ++n) {
-                ++flip, highest = n < 3 ? 0 : highest;
+                ++flip, highest = n < 8 ? 0 : highest;
                 // (A flip up to a fifth of a frame early or late; its pictures are made from a quarter of one before it on. Some forty at
-                // half the rate, as a film's, and back.)
-                turn += n >= 80 && n < 120 ? 2 : 1;
+                // half the rate, as a film's, and some at a third, and back.)
+                turn += n >= 60 && n < 90 ? 2 : n >= 130 && n < 160 ? 3 : 1;
                 const double when = turn + 0.2 * std::sin(static_cast<double>(flip) * 1.7);
                 schedule.take_due(at(when - 0.25), [&](size_t picture) { shown = picture; });
                 const auto take = [&](bool kept) {
-                    const size_t picture = Cadence::next_picture(made, flip);
+                    const size_t picture = Cadence::next_picture(made, flip, keeps.at(hz, flip));
                     over = over || picture == shown;
                     auto waiting = schedule;
                     waiting.take_due(Clock::time_point::max(), [&](size_t other) { over = over || other == picture; });
-                    made[picture] = Cadence::kept_from(flip, kept), highest = std::max(highest, picture), ++made_in_all;
+                    made[picture] = Cadence::kept_from(flip, kept, keeps.at(hz, flip)), highest = std::max(highest, picture), ++made_in_all;
                     return picture;
                 };
                 const auto samples = cadence.next(hz);
@@ -417,8 +418,8 @@ void short_memory() {
         check(!over && made_in_all > 5000, "a picture shown or still to be shown is never drawn over");
         check(!more, "and no more are used than a rate takes");
         rr7::PictureExtras at_144, at_240;
-        at_144.between = 9, at_240.between = 12;
-        check(rr7::picture_bytes(4, 1.0f, at_240) - rr7::picture_bytes(4, 1.0f, at_144) == uint64_t{3} * 7680 * 4320 * 4, "the memory reckoned is that of the pictures there are");
+        at_144.between = 11, at_240.between = 12;
+        check(rr7::picture_bytes(4, 1.0f, at_240) - rr7::picture_bytes(4, 1.0f, at_144) == uint64_t{1} * 7680 * 4320 * 4, "the memory reckoned is that of the pictures there are");
     }
     rr7::OffFor off;
     uint32_t turns = 0;

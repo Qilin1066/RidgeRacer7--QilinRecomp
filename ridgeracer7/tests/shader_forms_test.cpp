@@ -772,7 +772,7 @@ int main() {
     test_fragment_results();
     // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give
     // different ones have found two calls writing to a module in one call's arguments.)
-    constexpr uint64_t kDigest = 0x0d33889abf6ab9a4ull;
+    constexpr uint64_t kDigest = 0x4f04c052e34640a4ull;
     if (digest != kDigest) std::fprintf(stderr, "the modules' digest is %016llx\n", static_cast<unsigned long long>(digest));
     CHECK(digest == kDigest);
     if (failures) {

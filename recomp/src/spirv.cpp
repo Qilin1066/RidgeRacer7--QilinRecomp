@@ -17,7 +17,7 @@ bool computes(uint16_t opcode) {
     case OpImageSampleExplicitLod: case OpDPdx: case OpDPdy:
     case OpConvertFToS: case OpConvertSToF: case OpBitcast: case OpShiftRightLogical: case OpBitwiseAnd: case OpFNegate: case OpIAdd: case OpFAdd: case OpFSub: case OpFMul: case OpFDiv:
     case OpVectorTimesScalar: case OpDot: case OpAny: case OpLogicalOr: case OpLogicalAnd: case OpLogicalNot: case OpSelect: case OpIEqual: case OpSLessThan:
-    case OpFOrdEqual: case OpFUnordNotEqual: case OpFOrdLessThan: case OpFOrdGreaterThan: case OpFOrdLessThanEqual: case OpFOrdGreaterThanEqual:
+    case OpFOrdEqual: case OpFUnordNotEqual: case OpFOrdLessThan: case OpFOrdGreaterThan: case OpFUnordGreaterThan: case OpFOrdLessThanEqual: case OpFOrdGreaterThanEqual:
         return true;
     default: return false;
     }

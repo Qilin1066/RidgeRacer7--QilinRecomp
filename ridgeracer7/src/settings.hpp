@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "computer_time_zone.hpp"
 #include "machine.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/player_places.hpp"
@@ -85,7 +86,7 @@ const Language* language_named(std::string_view name);
 struct ConsoleSettings {
     int32_t language = 1;      // CELL_SYSUTIL_LANG_ (kLanguages): 1 English (US), 0 Japanese, 2 French, ...
     int32_t enter_button = 1;  // which button confirms: 1 cross, 0 circle (a Japanese console's)
-    int32_t time_zone = 0;     // minutes from UTC
+    int32_t time_zone = 0;     // minutes from UTC, or kComputerTimeZone
     std::string nickname = "PS3";
     std::string user_name = "User";
 };
@@ -207,7 +208,7 @@ struct Settings {
     std::string enter_button = "cross";  // cross or circle
     std::string nickname = "PS3";
     std::string user_name = "User";
-    int time_zone = 0;  // minutes from UTC, -720 to 840
+    int time_zone = kComputerTimeZone;  // minutes from UTC, -720 to 840, or as the computer's
 };
 
 Settings default_settings();

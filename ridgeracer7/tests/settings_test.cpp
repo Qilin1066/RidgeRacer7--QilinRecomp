@@ -110,6 +110,11 @@ int main() {
     std::string error;
     check(parse_settings(text, back, error), ("the defaults don't read back: " + error).c_str());
     check(settings_text(back) == text, "the defaults read back differently");
+    {
+        Settings t;
+        check(back.time_zone == kComputerTimeZone && text.contains("time_zone = computer\n"), "the time zone is the computer's until another is chosen");
+        check(parse_settings("[console]\ntime_zone = -300\n", t, error) && t.time_zone == -300 && settings_text(t).contains("time_zone = -300\n"), "a zone that was chosen stays");
+    }
     for (unsigned c = 0; c < kControlCount; ++c) check(!d.controls[c].empty(), "a control with no default");
     check(parse_settings("", back, error) && settings_text(back) == text, "an empty file is the defaults");
 

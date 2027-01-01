@@ -27,6 +27,7 @@
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
 #include "pad_words.hpp"
+#include "sound_calls.hpp"
 #include "pause.hpp"
 #include "phone.hpp"
 #include "qilin/host/capture.hpp"
@@ -435,7 +436,6 @@ std::string Menu::close_label() const { return pad_menu_ ? "Close (Pad Start)" :
 std::string Menu::waiting() const {
     std::string names;
     if (s_.gpu != started_.gpu) add_name(names, "Graphics device");
-    if (s_.sound_device != started_.sound_device) add_name(names, "Sound device");
     if (s_.language != started_.language) add_name(names, "The game's language");
     if (s_.enter_button != started_.enter_button) add_name(names, "Confirm with");
     if (s_.nickname != started_.nickname) add_name(names, "Console's nickname");
@@ -1329,8 +1329,8 @@ bool Menu::take_capture_frame() {
     if (!frame_source_ || !frame_source_(rgba, w, h)) return false;
     // Kept as read back: the PNG is made on the file worker's thread with the archive (capture.hpp's CaptureFrames).
     const qilin::host::CaptureFrames::Kept kept = frames_.add(std::move(rgba), w, h);
-    if (kept == qilin::host::CaptureFrames::Kept::first_encoded)
-        qilin::rt::log("capture: the pictures are large: the rest are made into PNGs as they are taken (%zu MB kept raw)",
+    if (kept == qilin::host::CaptureFrames::Kept::first_shrunk)
+        qilin::rt::log("capture: the pictures are large: the first is kept whole, the rest smaller (%zu MB kept raw)",
                        frames_.raw_bytes() >> 20);
     return kept != qilin::host::CaptureFrames::Kept::none;
 }
@@ -2106,12 +2106,17 @@ void Menu::time_zone_row() {
     ImGui::TextUnformatted("Time zone");
     ImGui::SameLine();
     ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
-    if (ImGui::Button("-##zone")) s_.time_zone = std::max(s_.time_zone - 15, -720);
+    bool own = s_.time_zone == kComputerTimeZone;
+    const ComputerTimeZone here = computer_time_zone();
+    const int shown = own ? here.standard + here.summer : s_.time_zone;
+    if (ImGui::Button("-##zone")) s_.time_zone = std::max(shown - 15, -720);
     ImGui::SameLine();
-    if (ImGui::Button("+##zone")) s_.time_zone = std::min(s_.time_zone + 15, 840);
+    if (ImGui::Button("+##zone")) s_.time_zone = std::min(shown + 15, 840);
     ImGui::PopItemFlag();
     ImGui::SameLine();
-    ::ImGui::TextUnformatted(time_zone_words(s_.time_zone).c_str());
+    ::ImGui::TextUnformatted(time_zone_words(shown).c_str());
+    ImGui::SameLine();
+    if (ImGui::Checkbox("As the computer", &own)) s_.time_zone = own ? kComputerTimeZone : shown;
     ImGui::TextDisabled("UTC-5:00: New York, UTC+0:00: London, UTC+9:00: Tokyo.");
 }
 
@@ -2120,6 +2125,9 @@ void Menu::game_page() {
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
     ImGui::Checkbox("Mute (the volume stays as it is)", &s_.muted);
+    if (ImGui::Button("Play a sound")) play_test_sound();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(left, right and both, as the settings here are)");
 #if !defined(QILIN_MENU_HANDHELD)
     ImGui::Checkbox("Mute when another window has the keyboard", &s_.mute_unfocused);
 #endif
@@ -2136,7 +2144,7 @@ void Menu::game_page() {
         std::vector<std::string>& devices = sound_devices_;
         if (!std::exchange(sound_devices_read_, true)) devices = qilin::host::AudioOut::playback_devices();
         const std::string shown = s_.sound_device.empty() ? "The system's default" : named_device(s_.sound_device, devices);
-        if (ImGui::BeginCombo("Sound device (from the next start)", shown.c_str())) {
+        if (ImGui::BeginCombo("Sound device", shown.c_str())) {
             if (ImGui::IsWindowAppearing()) devices = qilin::host::AudioOut::playback_devices();
             if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
             for (const std::string& name : devices)

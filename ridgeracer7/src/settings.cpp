@@ -722,13 +722,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!console_name(value, 63)) return fail("user_name is 1 to 63 printable ASCII characters, no #");
                 s.user_name = value;
             } else if (name == "time_zone") {
+                if (v == "computer") return s.time_zone = kComputerTimeZone, true;
                 const bool minus = !v.empty() && v.front() == '-';
                 unsigned x = 0;
                 const auto digits = std::string_view(v).substr(!v.empty() && (minus || v.front() == '+') ? 1 : 0);
                 const auto end = digits.data() + digits.size();
                 const auto parsed = std::from_chars(digits.data(), end, x);
                 if (digits.size() > 3 || parsed.ec != std::errc{} || parsed.ptr != end || x > (minus ? 720u : 840u))
-                    return fail("time_zone is minutes from UTC, -720 to 840 (-300: New York)");
+                    return fail("time_zone is computer, or minutes from UTC, -720 to 840 (-300: New York)");
                 s.time_zone = minus ? -static_cast<int>(x) : static_cast<int>(x);
             } else {
                 return fail("[console] has no '" + name + "' (language enter_button nickname user_name time_zone)");
@@ -1026,8 +1027,9 @@ std::string settings_text(const Settings& s) {
          "# The console's nickname and the user's name, as the system gives them to the game.\n"
          "nickname = " + q(s.nickname) + "\n"
          "user_name = " + q(s.user_name) + "\n"
-         "# The time zone, in minutes from UTC (-300: New York, 0: London, 540: Tokyo).\n"
-         "time_zone = " + std::to_string(s.time_zone) + "\n";
+         "# The time zone: computer (as this computer's, with its summer time), or minutes from UTC (-300: New York,\n"
+         "# 0: London, 540: Tokyo).\n"
+         "time_zone = " + (s.time_zone == kComputerTimeZone ? std::string("computer") : std::to_string(s.time_zone)) + "\n";
     return t;
 }
 

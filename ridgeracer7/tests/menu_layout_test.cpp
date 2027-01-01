@@ -66,6 +66,8 @@ namespace rr7 {
 void request_pause(bool, PauseFor) {}
 bool held_at(HoldPoint) { return true; }
 void wait_for_flip(std::chrono::nanoseconds) {}
+int sounds_played = 0;
+void play_test_sound() { ++sounds_played; }
 void renderer_set_anisotropy(uint32_t) {}
 void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
@@ -431,6 +433,13 @@ struct MenuLayoutTest {
         while (menu.page_ != 2) tap(ImGuiKey_GamepadR1);
         s.time_zone = 0, use("-##zone");
         expect(s.time_zone == -15, "the time zone's - is a quarter of an hour");
+        use("As the computer");
+        expect(s.time_zone == kComputerTimeZone, "the computer's own time zone can be chosen");
+        use("As the computer");
+        const ComputerTimeZone here = computer_time_zone();
+        expect(s.time_zone == here.standard + here.summer, "and another begins where that is");
+        use("Play a sound");
+        expect(sounds_played == 1, "a sound to hear the settings by");
         s.nickname = "MyPS3", use("Console's nickname");
         io.AddKeyEvent(ImGuiMod_Ctrl, true), tap(ImGuiKey_A), io.AddKeyEvent(ImGuiMod_Ctrl, false), frames(2);
         io.AddInputCharacter('a'), frames(2), tap(ImGuiKey_Backspace);

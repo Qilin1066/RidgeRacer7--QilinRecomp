@@ -18,6 +18,8 @@ std::condition_variable g_changed;
 std::atomic<bool> g_requested{false};  // read without the lock on every flip, blank and block of sound
 std::array<bool, static_cast<size_t>(HoldPoint::count)> g_held{};
 
+std::array<bool, static_cast<size_t>(HoldPoint::count)> g_woken{};  // wake_held: taken by the thread held there
+
 std::atomic<unsigned> g_flips{0};  // handed over
 unsigned g_flips_seen = 0;         // as of the last wait (the window's thread's own)
 // Where the window's thread waits for one. (A Parker, not a condition variable: libc++'s, in the players' Windows builds,
@@ -68,6 +70,25 @@ bool hold_while_paused(HoldPoint where) {
     g_changed.wait(lock, [] { return !g_requested.load(std::memory_order_relaxed); });
     held = false;
     return true;
+}
+
+bool held_for(HoldPoint where, std::chrono::milliseconds most) {
+    std::unique_lock lock(g_mutex);
+    const auto at = static_cast<size_t>(where);
+    const auto released = [] { return !g_requested.load(std::memory_order_relaxed); };
+    g_held[at] = !released();
+    g_changed.wait_for(lock, most, [&] { return released() || g_woken[at]; });
+    g_woken[at] = false;
+    if (released()) g_held[at] = false;
+    return !released();
+}
+
+void wake_held(HoldPoint where) {
+    {
+        const std::lock_guard lock(g_mutex);
+        g_woken[static_cast<size_t>(where)] = true;
+    }
+    g_changed.notify_all();
 }
 
 }  // namespace rr7

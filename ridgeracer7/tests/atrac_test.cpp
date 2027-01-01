@@ -210,10 +210,12 @@ int main(int argc, char** argv) {
     expect(call(loop, {handle, 0xfffffffeu}) == unset_loop, "Reject loop counts below minus one");
     memory[buffer + short_fact.data] = 0xff;
     memory[buffer + short_fact.data + 64] = 0xff;
-    expect(call(decode, {handle, out, samples, finished, left}) == api_failed &&
-           call("cellAtracGetInternalErrorInfo", {handle, work}) == 0 && guest_word(work) != 0,
-           "Corrupt FFmpeg frame returns its internal error");
-    expect(call(decode, {handle, out, samples, finished, left}) == api_failed &&
+    std::fill_n(memory.begin() + out, 2048 * 8, uint8_t{0x5a});
+    expect(call(decode, {handle, out, samples, finished, left}) == 0 && guest_word(samples) == 2048 && guest_word(finished) == 0 &&
+           call("cellAtracGetInternalErrorInfo", {handle, work}) == 0 && guest_word(work) != 0 &&
+           std::all_of(memory.begin() + out, memory.begin() + out + 2048 * 8, [](uint8_t v) { return v == 0; }),
+           "A damaged frame is silence of its length, and its error can be asked for");
+    expect(call(decode, {handle, out, samples, finished, left}) == 0 &&
            call(decode, {handle, out, samples, finished, left}) == all_decoded &&
            guest_word(finished) == 1 && guest_word(samples) == 0,
            "Corrupt frames advance to a deterministic end");
@@ -245,10 +247,34 @@ int main(int argc, char** argv) {
     expect(setup(looped.bytes, looped.bytes.size()) == 0 && call(create, {handle}) == 0,
            "Open the same track fully in memory");
     for (int frame = 0; frame < 2; ++frame)
-        expect(call(decode, {handle, out, samples, finished, left}) == api_failed, "Advance through the fixture's undecodable frames");
+        expect(call(decode, {handle, out, samples, finished, left}) == 0, "Advance through the fixture's undecodable frames");
     expect(call(loop, {handle, 1}) == unset_loop &&
-           call(decode, {handle, out, samples, finished, left}) == api_failed,
+           call(decode, {handle, out, samples, finished, left}) == 0,
            "Enabling a loop after its end reports an error and leaves the original tail playable");
     expect(call(destroy, {handle}) == 0, "Release the on-memory decoder");
+    // A loop that starts in the fifth frame: two frames before it are decoded and thrown away within one call, never given
+    // to the game as an answer without samples; and the loop goes round exactly.
+    Wave late{12, 60, 6};
+    put(late.bytes, late.sampler + 44, 4 * 2048 + 100);
+    put(late.bytes, late.sampler + 48, 5 * 2048 + 99);
+    for (size_t frame = 0; frame < 6; ++frame) late.bytes[late.data + frame * 64] = 0xff;
+    expect(setup(late.bytes, late.bytes.size()) == 0 && call(loop, {handle, 1}) == 0 && call(create, {handle}) == 0, "Open the looped track");
+    uint32_t total = 0;
+    uint64_t answer = 0;
+    while ((answer = call(decode, {handle, out, samples, finished, left})) == 0) {
+        expect(guest_word(samples) != 0, "No answer without samples while there is data");
+        total += guest_word(samples);
+    }
+    expect(answer == all_decoded && total == 6 * 2048 + 2048, "The track and its loop once more, to the sample");
+    expect(call(destroy, {handle}) == 0, "Release the looped decoder");
+    // A file with nothing in it that can be decoded is given up on.
+    Wave ruined{12, 60, 60};
+    for (size_t frame = 0; frame < 60; ++frame) ruined.bytes[ruined.data + frame * 64] = 0xff;
+    std::copy(ruined.bytes.begin(), ruined.bytes.end(), memory.begin() + 65536);
+    expect(call(set_data, {handle, 65536, ruined.bytes.size(), ruined.bytes.size(), work}) == 0 && call(create, {handle}) == 0, "Open the ruined track");
+    unsigned silent = 0;
+    while ((answer = call(decode, {handle, out, samples, finished, left})) == 0) ++silent;
+    expect(answer == api_failed && silent == 47 && guest_word(samples) == 0, "Two seconds of nothing but damage end the track");
+    expect(call(destroy, {handle}) == 0, "Release the ruined decoder");
     for (int index = 1; index < argc; ++index) installed_tracks(argv[index]);
 }

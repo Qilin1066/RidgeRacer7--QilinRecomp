@@ -709,6 +709,17 @@ int main() {
         request_pause(false);
         flip.join();
         check(through && waited && !frames_held(), "let go when it ends, saying it waited");
+
+        // Held for a while only (the sound's thread, which closes its device in a long pause).
+        check(!held_for(HoldPoint::sound, std::chrono::seconds(5)) && !held_at(HoldPoint::sound), "no pause: not held");
+        request_pause(true);
+        check(held_for(HoldPoint::sound, std::chrono::milliseconds(5)) && held_at(HoldPoint::sound), "the pause goes on after the time: still held");
+        wake_held(HoldPoint::sound);
+        const auto from = std::chrono::steady_clock::now();
+        check(held_for(HoldPoint::sound, std::chrono::seconds(20)) && std::chrono::steady_clock::now() - from < std::chrono::seconds(10),
+              "woken, also before it came to wait");
+        request_pause(false);
+        check(!held_for(HoldPoint::sound, std::chrono::seconds(5)) && !held_at(HoldPoint::sound), "the pause over: let go");
     }
 
     // Two who ask for the pause: it lasts until neither does.

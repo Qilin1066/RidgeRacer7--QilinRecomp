@@ -219,6 +219,15 @@ inline float fade_gain(size_t frame, size_t frames) {
     }
 }
 
+// In the place of a block that never came: from the last frame played down to silence (the next that comes is faded in).
+// Plain zeroes clicked at both their ends.
+inline void fade_from(int16_t left, int16_t right, int16_t* out, size_t frames) {
+    for (size_t i = 0; i < frames; ++i) {
+        const float k = 1.0f - float(i + 1) / float(frames);
+        out[2 * i] = static_cast<int16_t>(float(left) * k), out[2 * i + 1] = static_cast<int16_t>(float(right) * k);
+    }
+}
+
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades
 // in (after a pause or the port's start, so that the sound's first step doesn't click), 0 neither.
 template <int ramp>

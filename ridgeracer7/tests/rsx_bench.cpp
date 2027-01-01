@@ -1518,7 +1518,7 @@ std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
                 s.method(0x1a18 + 32 * u, {32u << 16 | 32u});
             }
             if (g_verify_sampler_reuse) {
-                s.method(0x1a08 + 32 * u, {d < 2 ? 0x00010101u : 0x00010104u});
+                s.method(0x1a08 + 32 * u, {d < 2 ? 0x00010101u : d < 4 ? 0x00010104u : 0x00010105u});
                 s.method(0x1a1c + 32 * u, {d % 2 ? 0xffffffffu : 0xff000000u});
             }
             if (g_optional_features != OptionalFeatures::none) {
@@ -3570,7 +3570,7 @@ int main(int argc, char** argv) {
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, g_cold ? kColdBytes : race ? 48u << 20 : short_memory ? kShortMemoryBytes : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() && (!left_out || race) ? kDraws : 1;
+    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 6 : pack_toggle.empty() && (!left_out || race) ? kDraws : 1;
     const std::vector<uint32_t> words = frame_commands(draws);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
@@ -3663,8 +3663,8 @@ int main(int argc, char** argv) {
         const auto before = g_sampler_creations;
         run_frame(s, drawing, bytes);
         const auto made = g_sampler_creations - before;
-        if (made != 3 || g_sampler_borders != 3)
-            return std::fprintf(stderr, "expected one repeat sampler and two border samplers, made %u\n", made), 1;
+        if (made != 5 || g_sampler_borders != 3)  // (BORDER and CLAMP, each with a black border and a white one)
+            return std::fprintf(stderr, "expected one repeat sampler, two with BORDER and two with CLAMP, one for each border colour, made %u\n", made), 1;
         return 0;
     }
     if (flip_readback) {

@@ -23,6 +23,14 @@ final class SaveBackup {
     private static final String SAVES = "savedata", KEPT = "savedata.before-restore", STAGED = "savedata.restoring";
     private static final long LIMIT = 1L << 30;  // far above any saves: a wrong or broken zip can't fill the device
 
+    // What the game's saves' folders begin with: each release's number (a save may keep another's), then GAME or REPLAY and more.
+    private static final String[] PRODUCTS = {"BLJS10001", "BLUS30001", "BCAS20001", "BCES00009"};
+    private static final int FIRST = 0x77;  // the first byte of GAME in every save the game writes
+
+    // Each step of a restore as it is done (the tests: what a phone that goes off there leaves).
+    interface Step { void done(String what) throws IOException; }
+    static Step step = what -> {};
+
     private SaveBackup() {}
 
     // The folder the savedata folder is in; `files` is the app's own.
@@ -61,18 +69,78 @@ final class SaveBackup {
         return at < 0 || path.substring(0, at + 1).contains("/save-history/") ? "" : path.substring(at + SAVES.length() + 2);
     }
 
-    // Everything unpacked before the present saves are touched; those are kept as savedata.before-restore.
+    // The same for a zip of a save's folder alone, which has no savedata in it: "BLJS10001GAME/GAME", from that folder on.
+    private static String saveAlone(String name) {
+        String path = name.replace('\\', '/');
+        int file = path.lastIndexOf('/'), folder = path.lastIndexOf('/', file - 1);
+        if (file < 0 || ("/" + path).contains("/save-history/") || ("/" + path).contains("/" + SAVES + "/")) return "";
+        return ours(path.substring(folder + 1, file)) ? path.substring(folder + 1) : "";
+    }
+
+    private static boolean ours(String folder) {
+        for (String product : PRODUCTS) if (folder.startsWith(product) && folder.length() > product.length()) return true;
+        return false;
+    }
+
+    private static List<Path> folders(Path place) throws IOException {
+        if (!Files.isDirectory(place)) return List.of();
+        try (Stream<Path> entries = Files.list(place)) {
+            return entries.filter(Files::isDirectory).sorted().collect(Collectors.toList());
+        }
+    }
+
+    // Whether one of the saves is this game's: by its name, by one of that name being here, or by what its file begins with.
+    private static boolean holdsOurs(Path staged, Path saves) throws IOException {
+        for (Path save : folders(staged)) {
+            Path game = save.resolve("GAME");
+            if (ours(save.getFileName().toString()) || Files.isDirectory(saves.resolve(save.getFileName()))) return true;
+            if (Files.isRegularFile(game)) try (InputStream in = Files.newInputStream(game)) { if (in.read() == FIRST) return true; }
+        }
+        return false;
+    }
+
+    private static Path histories(File home) { return home.toPath().resolve("../../../save-history").normalize(); }
+
+    // The saves a restore replaced, each into the save history as a copy that waits: the game's next start puts it among the others
+    // by its time (save_files.cpp, settle_save_history), and Save recovery shows it. In savedata.before-restore no file manager
+    // reached them, and the next restore deleted them: the wrong zip chosen cost the progress. Each moved whole; one that can't be
+    // stays where it is, for the next time.
+    private static void keepReplaced(File home) throws IOException {
+        Path kept = new File(home, KEPT).toPath();
+        for (Path save : folders(kept)) {
+            boolean empty;
+            try (Stream<Path> files = Files.list(save)) { empty = files.noneMatch(Files::isRegularFile); }
+            if (empty) continue;
+            Path history = histories(home).resolve(save.getFileName());
+            Path stage;
+            for (int n = 0; Files.exists(stage = history.resolve(".history-" + System.currentTimeMillis() + "-" + n)); ) ++n;
+            Files.createDirectories(stage);
+            Files.move(save, stage.resolve("whole"), StandardCopyOption.ATOMIC_MOVE);
+            step.done("kept " + save.getFileName());
+        }
+        DiscImport.remove(kept);
+    }
+
+    // Save recovery's requests, made before the restore: carried out at the next start, one put an older copy over the save just
+    // restored.
+    private static void forgetRequests(File home) throws IOException {
+        for (Path history : folders(histories(home))) DiscImport.remove(history.resolve("restore"));
+    }
+
+    // Everything unpacked, and on the storage itself, before the present saves are touched; those go to the save history.
     static void restore(File home, InputStream in) throws IOException {
         recover(home);
         Path staged = new File(home, STAGED).toPath(), saves = new File(home, SAVES).toPath(), kept = new File(home, KEPT).toPath();
         Files.createDirectories(staged);
         try {
             int found = 0;
+            boolean alone = false;
             long total = 0;
             byte[] buffer = new byte[1 << 16];
             try (WholeZip zip = new WholeZip(new BufferedInputStream(in))) {
                 for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                     String name = underSaves(entry.getName());
+                    if (name.isEmpty() && !entry.isDirectory() && !(name = saveAlone(entry.getName())).isEmpty()) alone = true;
                     if (name.isEmpty() || entry.isDirectory() || name.endsWith("/")) continue;
                     Path output = staged.resolve(name).normalize();
                     if (!output.startsWith(staged) || output.equals(staged)) throw new IOException("The zip holds an invalid path.");
@@ -93,18 +161,47 @@ final class SaveBackup {
             }
             if (found == 0)
                 throw new IOException("There are no saves in this file. Choose a zip made with \"Back up saves\", or one holding the savedata folder.");
-            DiscImport.remove(kept);
+            if (!holdsOurs(staged, saves))
+                throw new IOException("The saves in this file are another game's. Yours are as they were.");
+            // (A save's folder alone is that save: the others stay.)
+            if (alone)
+                for (Path save : folders(saves))
+                    if (!Files.exists(staged.resolve(save.getFileName()))) copy(save, staged.resolve(save.getFileName()));
+            // A phone that went off soon after had the saves' names with nothing behind them.
+            Durable.force(staged);
+            step.done("unpacked");
+            keepReplaced(home);
             if (Files.exists(saves)) Files.move(saves, kept, StandardCopyOption.ATOMIC_MOVE);
+            step.done("set aside");
             Files.move(staged, saves, StandardCopyOption.ATOMIC_MOVE);
+            step.done("in place");
+            forgetRequests(home);
         } finally {
             recover(home);
         }
     }
 
-    // After a restore that stopped: the saves set aside go back if nothing took their place, and its unpacked files go.
+    private static void copy(Path from, Path to) throws IOException {
+        List<Path> all;
+        try (Stream<Path> entries = Files.walk(from)) {
+            all = entries.sorted().collect(Collectors.toList());
+        }
+        for (Path file : all) {
+            Path output = to.resolve(from.relativize(file).toString());
+            if (Files.isDirectory(file)) Files.createDirectories(output);
+            else Files.copy(file, output, StandardCopyOption.COPY_ATTRIBUTES);
+        }
+    }
+
+    // After a restore that stopped: the saves set aside go back if nothing took their place, and to the history if the restored
+    // ones did (with what was asked of Save recovery before); its unpacked files go.
     static void recover(File home) throws IOException {
         Path saves = new File(home, SAVES).toPath(), kept = new File(home, KEPT).toPath();
         if (Files.exists(kept) && !Files.exists(saves)) Files.move(kept, saves, StandardCopyOption.ATOMIC_MOVE);
+        else if (Files.exists(kept)) {
+            forgetRequests(home);
+            keepReplaced(home);
+        }
         DiscImport.remove(new File(home, STAGED).toPath());
     }
 }

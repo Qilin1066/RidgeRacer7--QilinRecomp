@@ -25,6 +25,24 @@ final class SaveBackupTest {
         }
         return out.toByteArray();
     }
+    // What the copies waiting in a save's history hold, the newest last.
+    private static java.util.List<String> waiting(Path history, String file) throws IOException {
+        java.util.List<String> texts = new java.util.ArrayList<>();
+        try (java.util.stream.Stream<Path> stages = Files.list(history)) {
+            for (Path stage : (Iterable<Path>) stages.sorted()::iterator)
+                if (stage.getFileName().toString().startsWith(".history-")) texts.add(Files.readString(stage.resolve("whole").resolve(file)));
+        }
+        return texts;
+    }
+    private static void copyTree(Path from, Path to) throws IOException {
+        try (java.util.stream.Stream<Path> all = Files.walk(from)) {
+            for (Path file : (Iterable<Path>) all.sorted()::iterator) {
+                Path output = to.resolve(from.relativize(file).toString());
+                if (Files.isDirectory(file)) Files.createDirectories(output);
+                else Files.copy(file, output);
+            }
+        }
+    }
     private static boolean refused(File home, byte[] zip) {
         try {
             SaveBackup.restore(home, new ByteArrayInputStream(zip));
@@ -47,7 +65,9 @@ final class SaveBackupTest {
         Files.writeString(data, "two");
         SaveBackup.restore(home, new ByteArrayInputStream(backup.toByteArray()));
         check(Files.readString(data).equals("one"), "the backup put back");
-        check(Files.readString(home.toPath().resolve("savedata.before-restore/RACE/DATA")).equals("two"), "the saves it replaced are kept");
+        Path history = home.toPath().resolve("../../../save-history").normalize();
+        check(waiting(history.resolve("RACE"), "DATA").equals(java.util.List.of("two")) && !Files.exists(home.toPath().resolve("savedata.before-restore")),
+            "the saves it replaced are in the save history");
         check(!Files.exists(home.toPath().resolve("savedata.restoring")), "nothing left over");
         SaveBackup.restore(home, new ByteArrayInputStream(zip("ridgeracer7/dev_hdd0/home/00000001/savedata/RACE/DATA", "pc",
             "ridgeracer7/save-history/savedata/1/DATA", "old", "ridgeracer7/ridgeracer7.ini", "x")));
@@ -57,9 +77,38 @@ final class SaveBackupTest {
             && refused(home, java.util.Arrays.copyOf(whole, 40)) && refused(home, new byte[0])
             && refused(home, java.util.Arrays.copyOf(whole, new String(whole, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("PK\1\2"))), "what isn't a backup is refused");
         check(Files.readString(data).equals("pc") && !Files.exists(home.toPath().resolve("savedata.restoring")), "and the saves stay");
-        Files.move(saves, home.toPath().resolve("savedata.stopped"));
+        Files.move(saves, home.toPath().resolve("savedata.before-restore"));
         SaveBackup.recover(home);
         check(Files.exists(data), "a restore that stopped between the two moves: the saves are back");
+        // Another game's saves, and a zip of this game's save alone.
+        check(refused(home, zip("savedata/NPUB30000SAVE/GAME", "theirs")) && Files.readString(data).equals("pc"), "another game's saves are refused");
+        Files.createDirectories(history.resolve("RACE/restore"));
+        SaveBackup.restore(home, new ByteArrayInputStream(zip("BLJS10001GAME/GAME", "w mine", "BLJS10001GAME/PARAM.SFO", "sfo")));
+        check(Files.readString(saves.resolve("BLJS10001GAME/GAME")).equals("w mine") && Files.readString(data).equals("pc"), "a save's folder alone: that save, and the others stay");
+        check(!Files.exists(history.resolve("RACE/restore")), "an older copy asked for before doesn't take the restored save's place");
+        // The phone goes off after each step: the saves are the old ones or the new, whole, and the old ones are never lost.
+        String[] steps = {"unpacked", "set aside", "in place", "kept RACE"};
+        for (String at : steps) {
+            DiscImport.remove(home.toPath().getParent().getParent().getParent());
+            Files.createDirectories(data.getParent());
+            Files.writeString(data, "before");
+            final File there = home;
+            SaveBackup.step = what -> {
+                if (!what.equals(at)) return;
+                // (As it is then, before the code's own tidying: a copy of the folder, looked at after.)
+                copyTree(there.toPath().getParent().getParent().getParent(), Path.of(args[0], "off"));
+            };
+            DiscImport.remove(Path.of(args[0], "off"));
+            SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", "after")));
+            SaveBackup.step = what -> {};
+            File off = Path.of(args[0], "off/dev_hdd0/home/00000001").toFile();
+            SaveBackup.recover(off);
+            String now = Files.readString(off.toPath().resolve("savedata/RACE/DATA"));
+            boolean old = at.equals("unpacked") || at.equals("set aside");
+            check(now.equals(old ? "before" : "after"), "the phone off at \"" + at + "\": " + now);
+            check(old || waiting(Path.of(args[0], "off/save-history/RACE"), "DATA").equals(java.util.List.of("before")), "the saves before are kept, off at " + at);
+            check(!Files.exists(off.toPath().resolve("savedata.restoring")) && !Files.exists(off.toPath().resolve("savedata.before-restore")), "nothing left over, off at " + at);
+        }
         System.out.println("SaveBackupTest: ok");
     }
 }

@@ -38,6 +38,8 @@ std::vector<uint8_t> memory(1u << 20);
 std::vector<std::string> tty_messages;
 rr7::GameInfo info;
 thread_local uint32_t thread_id = rr7::kFirstThreadId;
+thread_local std::string thread_called;  // (set_current_thread's name)
+std::string worker_called;               // (the last guest thread's, as it ran)
 thread_local const Cpu* active_cpu = nullptr;
 std::mutex gate_mutex;
 std::condition_variable gate_changed;
@@ -550,6 +552,8 @@ uint64_t request_thread(bool joinable, uint64_t stack_size) {
     rr7::store32(0x5004, 0);
     Cpu cpu;
     cpu.r[3] = 0x5100; cpu.r[4] = 0x5000; cpu.r[6] = 1000; cpu.r[7] = stack_size; cpu.r[8] = joinable ? 1 : 0;
+    std::strcpy(reinterpret_cast<char*>(memory.data()) + 0x5500, "GameThread, a name of more than 27 letters");
+    cpu.r[1] = 0x6000, cpu.r[9] = 0x5500;
     for (const auto& entry : rr7::thread_imports())
         if (std::strcmp(entry.name, "sys_ppu_thread_create") == 0) entry.handler(cpu);
     return cpu.r[3];
@@ -598,6 +602,7 @@ void stack() {
     check(guest_stack >= rr7::kGuestStackBytes, "a guest thread's host stack is smaller than kGuestStackBytes");
     check(stack_used >= (size_t{6} << 20), "6 MB of a guest thread's host stack were not used");
     measure_stack = false;
+    check(worker_called == "GameThread, a name of more ", "a guest thread has the name the game gives it");
     const uint32_t last = create_thread(true, 0xE0000000u - 0xD0220000u);
     check(request_thread(true, 0x20000) == rr7::kEnomem, "a stack cannot start above the stack area");
     release();
@@ -695,7 +700,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
-void set_current_thread(uint32_t id) { thread_id = id; }
+void set_current_thread(uint32_t id, const char* name) { thread_id = id, thread_called = name ? name : ""; }
 void profile_guest_thread(uint32_t) {}
 void profile_guest_thread_ends() {}
 void set_current_cpu(const Cpu* cpu) { active_cpu = cpu; }
@@ -708,9 +713,12 @@ uint32_t allocate(uint32_t size, uint32_t alignment) {
     check(next < memory.size(), "test guest allocations exhausted");
     return at;
 }
+uint64_t program_room(uint32_t address) { return address >= 0x5500 && address < 0x5600 ? 0x5600 - address : 0; }
+uint64_t heap_room(uint32_t) { return UINT64_MAX; }
 void commit(uint32_t, uint32_t) {}  // the synthetic worker never uses its stack
 void call_guest(Cpu& cpu, uint32_t) {
     if (measure_stack) {
+        worker_called = thread_called;
         guest_stack = current_stack_bytes();
         stack_used = use_stack(96, nullptr);
     }

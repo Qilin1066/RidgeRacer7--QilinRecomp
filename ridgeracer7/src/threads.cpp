@@ -9,6 +9,7 @@
 // it waits (a join, a yield to a thread as good as it) and gives it back as
 // it ends.
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -18,7 +19,9 @@
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
+#include "machine.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 
 namespace rr7 {
 
@@ -96,6 +99,22 @@ StackSlot take_stack(uint32_t size) {
     return {base, size};
 }
 
+// The name the game gives a thread as it makes it (27 letters at most, as the console keeps), where the pointer leads to memory
+// the game has: its program's, its heap's or the calling thread's stack.
+std::array<char, 28> thread_name(const Cpu& c, uint32_t at) {
+    std::array<char, 28> name{};
+    const uint32_t stack = static_cast<uint32_t>(c.r[1]);
+    uint64_t room = program_room(at);
+    if (!room && at >= stack && at - stack < 0x1000) room = 0x1000 - (at - stack);
+    if (!room) room = heap_room(at) == UINT64_MAX ? 0 : heap_room(at);
+    for (size_t i = 0; i + 1 < name.size() && i < room; ++i) {
+        const char letter = static_cast<char>(guest_memory()[at + i]);
+        if (!letter) break;
+        name[i] = letter >= 0x20 && letter < 0x7f ? letter : '?';
+    }
+    return name;
+}
+
 struct ThreadExit {
     uint64_t value;
 };
@@ -106,10 +125,12 @@ struct Start {
     StackSlot stack_slot;
     uint64_t argument;
     SchedThread* sched;
+    std::array<char, 28> name;  // the game's own for it
 };
 
 void run_thread(Start start) {
-    set_current_thread(start.id);
+    set_current_thread(start.id, start.name.data());
+    if (start.name[0]) qilin::rt::name_this_thread(start.name.data());  // (for the system's own reports)
     profile_guest_thread(start.id);
     bind_sched_thread(start.sched);
     take_core();
@@ -165,6 +186,7 @@ void sys_ppu_thread_create(Cpu& c) {
     start.code = load32(entry);
     start.toc = load32(entry + 4);
     start.argument = c.r[5];
+    start.name = thread_name(c, static_cast<uint32_t>(c.r[9]));
     const std::lock_guard lock(g_mutex);
     // Its stack: whole pages, at least one.
     const uint32_t size = stack_bytes(stack_size);
@@ -177,7 +199,8 @@ void sys_ppu_thread_create(Cpu& c) {
     start.tls = take_tls();  // (after the stack: one taken for a thread refused for want of a stack was lost)
     start.id = g_next_id++;
     // (A development aid, as cheap as the threads are few: where each thread's stack is, for reading a fault in one.)
-    qilin::rt::log("(thread) %08x starts at %08x: a stack of %llu bytes asked, %08x to %08x", start.id, start.code, static_cast<unsigned long long>(stack_size),
+    qilin::rt::log("(thread) %08x%s%s%s starts at %08x: a stack of %llu bytes asked, %08x to %08x", start.id, start.name[0] ? " (" : "", start.name.data(),
+                   start.name[0] ? ")" : "", start.code, static_cast<unsigned long long>(stack_size),
                    start.stack_top - size, start.stack_top);
     Thread& thread = g_threads[start.id];
     thread.priority = priority;

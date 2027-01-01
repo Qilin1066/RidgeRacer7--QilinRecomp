@@ -17,6 +17,7 @@
 
 #include "disturb.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "trace.hpp"
 
 #if defined(_WIN32)
@@ -776,7 +777,8 @@ void run_above_background() {
 #endif
 }
 
-void raise_frame_thread([[maybe_unused]] const char* name) {
+void raise_frame_thread(const char* name) {
+    qilin::rt::name_this_thread(name);
     if (priority_stays_normal()) return;
 #if defined(_WIN32)
     // (Two steps above the process's others, not one: with every core taken a thread one step up still woke up to 5 ms late,
@@ -793,8 +795,14 @@ void raise_frame_thread([[maybe_unused]] const char* name) {
     constexpr int kNice = -8;
     if (setpriority(PRIO_PROCESS, 0, kNice) == 0) return;  // (0: the calling thread, on Linux)
     rlimit limit{};
-    if (getrlimit(RLIMIT_NICE, &limit) == 0 && limit.rlim_cur > 20 && limit.rlim_cur <= 40)
-        setpriority(PRIO_PROCESS, 0, std::max(kNice, 20 - static_cast<int>(limit.rlim_cur)));
+    if (getrlimit(RLIMIT_NICE, &limit) == 0 && limit.rlim_cur > 20 && limit.rlim_cur <= 40 &&
+        setpriority(PRIO_PROCESS, 0, std::max(kNice, 20 - static_cast<int>(limit.rlim_cur))) == 0)
+        return;
+    // (Nothing said so, and a stutter under load was looked for elsewhere. Windows' refusal is said, above.)
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        qilin::rt::log("(scheduler) the system lets the game raise no thread above other programs' (the limit RLIMIT_NICE, \"nice\" in limits.conf): the %s thread and "
+                       "the others the picture and the sound wait for stay as they are", name);
 #endif
 }
 
@@ -963,7 +971,14 @@ Doorbell ReportPoll::bell_;
 std::atomic<bool> ReportPoll::taken_{false};
 void ReportPoll::done() { bell_.ring(); }
 
+namespace {
+std::atomic<void (*)()> g_stuck_report{nullptr};
+}
+void set_stuck_report(void (*say)()) { g_stuck_report.store(say, std::memory_order_release); }
+
 void Hold::stuck() const {
+    // (Where the one that waited is, the stop says itself; why the other doesn't go on is what the log needs.)
+    if (const auto say = g_stuck_report.load(std::memory_order_acquire)) say();
     // (mutex_ held, by catch_up)
     if (report_) qilin::rt::fatal("a thread made a report 30 seconds ago and hasn't gone on from it");
     qilin::rt::fatal("a thread was let go from its hold on the word at %08x (to be %s%08x) 30 seconds ago and hasn't gone on", address_, equal_ ? "" : "other than ", value_);

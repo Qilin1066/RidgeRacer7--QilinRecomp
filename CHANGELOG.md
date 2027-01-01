@@ -88,6 +88,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Saving waits a moment for a virus scanner that is looking at the last save's copy. It failed.
 - A save still encrypted by the PS3 it was copied from is recognised and kept, and a line on the screen says that it can't be used.
 - The log says what the game was doing when it stopped: where in its program it was, how long it had run, the last files it read, its memory, the graphics card and the settings. The last log that ended with a stop is kept as `ridgeracer7.crash.log`, and the next start's log repeats its last lines.
+- Launcher 48: moving the files folder, or unpacked discs, to another place no longer loses the rest of a file the drive couldn't read to its end. Such a file stays where it is, and the launcher names it.
 
 ## [0.19.2] - 2026-12-29
 

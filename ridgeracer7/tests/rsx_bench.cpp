@@ -2796,10 +2796,10 @@ bool verify_pack_bytes(rr7::RsxState& state, uint32_t bytes, const std::filesyst
             if (!qilin::host::save_png(made.back(), kLarge, kLarge, picture.data(), error)) return "a picture can't be written";
         }
         rr7::renderer_set_texture_packs(load, {});
-        // (Asked for by the first frames, and then all given the time to be read.)
-        for (int i = 0; i < 20; ++i) frame(), std::this_thread::sleep_for(5ms);
-        std::this_thread::sleep_for(3s);
+        // (Asked for by the first frame, and then all given the time to be read.)
         uploads.clear();
+        frame();
+        std::this_thread::sleep_for(3s);
         uint64_t most = 0;
         size_t up = 0;
         for (const auto until = Clock::now() + 5s; up < kPictures && Clock::now() < until;) {

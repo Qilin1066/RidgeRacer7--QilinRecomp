@@ -970,7 +970,8 @@ add_test(NAME ridgeracer7_rsx_bench_pipelines_record COMMAND ridgeracer7_rsx_ben
 add_test(NAME ridgeracer7_rsx_bench_pipelines_ahead COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --expect-ahead)
 # The graphics memory full while they are made ahead: the game goes on, each made when a draw needs it.
 add_test(NAME ridgeracer7_rsx_bench_pipelines_no_memory COMMAND ridgeracer7_rsx_bench --frames 1 --pipelines "${rsx_bench_pipelines}" --no-memory-ahead)
-set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
+set_tests_properties(ridgeracer7_rsx_bench_pipelines_no_memory PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded
+                     DEPENDS ridgeracer7_rsx_bench_pipelines_ahead)  # (it writes the record anew, with those it could make)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_clean PROPERTIES FIXTURES_SETUP rsx_bench_pipelines_clean)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_record PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_clean FIXTURES_SETUP rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)

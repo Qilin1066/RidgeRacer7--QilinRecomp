@@ -31,3 +31,5 @@ The game isn't told of a new surface: it was built by an older app
 The game's own end can't be noted
 This folder's app lets it be read only once
 The backup can't be read back
+set aside
+in place

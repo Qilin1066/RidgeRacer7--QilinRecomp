@@ -23,7 +23,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -35,6 +34,7 @@
 #include "save_screens.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
+#include "menu_pads.hpp"
 #include "menu_touch.hpp"
 #include "touch_controls.hpp"
 
@@ -86,6 +86,7 @@ public:
     void look_for_screens();
     void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
+    void two_play_begin();  // the split screen's two: whose controller is whose
     void notify(const std::string& text, uint64_t ms = 20000);
     void unsay(const std::string& text);  // (that notice alone)
     // Why the game stands still, beside that until the next call; "": it goes on.
@@ -123,6 +124,7 @@ private:
     void draw_banner();
     void save_recovery();
     void screenshot();
+    std::string details();
     void copy_details();
     bool key_bound(const char* name) const;
     // Escape, Android's Back and a controller's Start with a list, a question, a field or a slider in use, or the controls
@@ -141,7 +143,7 @@ private:
     bool controller_connected() const;
     bool controller_in_use() const;
     void menu_controllers();
-    std::optional<std::vector<SDL_Gamepad*>> menu_pads_;  // as the backend was last told
+    MenuPads menu_pads_;
     void pedals();
     const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now
@@ -161,6 +163,7 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
     unsigned scaled_for_ = 0;
+    unsigned zoom() const;  // the menu's size, percent
     VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
@@ -174,6 +177,12 @@ private:
     uint64_t times_drawn_at_ = 0;
     void overlay_use();
     bool capture_stuck_ = false;
+    void opened();         // the game's frames have stopped: the menu is there
+    void say_at_start();
+    struct Over {
+        bool hint = false, times = false;
+    };
+    Over over_picture(bool banner);  // which of the hint and F3's times are drawn beside what else is
     Banner banner_;
     float banner_height_ = 0;  // the notice over the open menu's foot, whose last rows scroll clear of it
     std::function<void()> draw_as_usual_;  // (drawn_carefully)
@@ -204,6 +213,13 @@ private:
     void draw_dialog();
     void begin_screen(const char* name);
     bool backed_out();       // B, newly pressed, with no question up
+    void room_for_notice();  // a screen's last rows scroll clear of a notice over its foot
+    void leave_pick();       // the game's list answered with nothing, where nobody can see it any more
+    void not_drawn();        // the menu can't be drawn from now on
+    // The console's fonts behind the menu's own, as far as `text` needs them; whether all of it can be shown then.
+    bool can_show(const std::string& text);
+    size_t fonts_tried_ = 0;
+    bool box_asked_ = false;  // a question the fonts can't show is the computer's message box's
     std::string delete_save_;         // the one asked about
     bool delete_games_own_ = false;
     double delete_asked_at_ = 0;      // when, on ImGui's clock
@@ -265,7 +281,9 @@ private:
     // The display the window was on, until the player says that they see the new one: it goes back by itself.
     std::string display_before_;
     uint64_t display_until_ = 0;
+    std::string window_was_on_;  // (not always the one the settings name: dragged to another)
     void display_back();
+    std::string window_display() const;
     // What waits for the next start: as the game has it, and as it was when the menu opened.
     Settings started_;
     std::string waiting_at_open_;

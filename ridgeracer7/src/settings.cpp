@@ -886,7 +886,7 @@ std::string settings_text(const Settings& s) {
         "window_y = " + (s.window_y == kWindowCentered ? std::string("center") : std::to_string(s.window_y)) + "\n"
         "window_maximized = " + b(s.window_maximized) + "\n"
         "# pause_unfocused: pause the game while another window has the focus (it goes on when this one has it again).\n"
-        "# pause_asleep: after the computer slept, the settings menu is open and the game waits.\n"
+        "# pause_asleep: after the computer slept (on Windows also after it was locked), the settings menu is open and the game waits.\n"
         "pause_unfocused = " + b(s.pause_unfocused) + "\n"
         "pause_asleep = " + b(s.pause_asleep) + "\n"
         "# The picture's size: integer (whole multiples of the game's, the sharpest), fit (the largest that\n"
@@ -1224,7 +1224,7 @@ bool cut_short(const std::string& text, const std::string& last) {
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
-    const std::string name = qilin::utf8_path(file);
+    const std::string name = qilin::shown_path(file);
     std::string raw, text;  // (the file's bytes, and as text)
     bool read = false;
     {

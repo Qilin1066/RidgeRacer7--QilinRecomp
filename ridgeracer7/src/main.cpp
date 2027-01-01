@@ -721,7 +721,7 @@ int main(int argc, char** argv) {
                                [&] { return window.show(); })) {
         case rr7::Restart::had: break;
         case rr7::Restart::leave: std::fputs("ridgeracer7: another start was first, or the wait was given up\n", stderr); return 0;
-        case rr7::Restart::running: return stay_out("Ridge Racer 7 is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
+        case rr7::Restart::running: return stay_out("Ridge Racer 7 is already running with the data folder " + qilin::shown_path(qilin::host::user_folder()) +
                                                     ". Close it first: two copies would overwrite each other's saves and settings.");
         case rr7::Restart::still_ending: return stay_out("Ridge Racer 7 was closed a moment ago and is still writing its last files. Wait a little, then start it again.");
         }
@@ -792,11 +792,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
     if (!last_stop.empty()) {
         settings_problems.push_back("The game stopped by itself the last time: " + last_stop);
-        settings_problems.push_back("  To report it, send " + qilin::utf8_path(data_folder / "ridgeracer7.old.log"));
+        settings_problems.push_back("  To report it, send " + qilin::shown_path(data_folder / "ridgeracer7.old.log"));
     }
     if (last_cut && !std::getenv("RR7_QUIET")) {
         settings_problems.push_back("The game ended the last time without being closed (it vanished, it was ended from outside, or the computer went off).");
-        settings_problems.push_back("  If it vanished or stood still by itself, report it with " + qilin::utf8_path(data_folder / "ridgeracer7.old.log"));
+        settings_problems.push_back("  If it vanished or stood still by itself, report it with " + qilin::shown_path(data_folder / "ridgeracer7.old.log"));
     }
     // A data folder that can't be written (full, read-only, or kept from the game by a virus scanner's folder guard) keeps
     // nothing past this run: saves, settings, the log, the pipelines made (so each start makes them again). It was only
@@ -804,7 +804,7 @@ int main(int argc, char** argv) {
     if (const std::string why = writable(data_folder); !why.empty()) {
         qilin::rt::log("the data folder %s can't be written (%s): this run's saves, settings, log and pipelines won't be kept",
                        qilin::utf8_path(data_folder).c_str(), why.c_str());
-        settings_problems.push_back("The data folder " + qilin::utf8_path(data_folder) + " can't be written (" + why + "):");
+        settings_problems.push_back("The data folder " + qilin::shown_path(data_folder) + " can't be written (" + why + "):");
         settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made). Free some space, or make sure the");
         settings_problems.push_back("  folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
     }
@@ -1528,12 +1528,12 @@ int main(int argc, char** argv) {
         {
             // (The watchdog's word, above: shown until the first picture comes.)
             static const std::string no_picture_text =
-                "Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" + qilin::utf8_path(data_folder) +
+                "Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" + qilin::shown_path(data_folder) +
                 ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
                 "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.";
             static const std::string still_text =
                 "The game has stood still for half a minute. If it doesn't go on, close it and start it again: what was saved is safe.\n"
-                "To report it, send ridgeracer7.old.log, which is there after that start, from\n" + qilin::utf8_path(data_folder) + ".";
+                "To report it, send ridgeracer7.old.log, which is there after that start, from\n" + qilin::shown_path(data_folder) + ".";
             static bool told = false, told_still = false;
             if (no_picture && !told) {
                 told = true;
@@ -1744,6 +1744,7 @@ int main(int argc, char** argv) {
             if (split != was_split) {
                 was_split = split;
                 qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
+                if (split) menu.two_play_begin();
             }
             // (The game says nothing of it in a race: that player's car only rolls to a stop.)
             if (players.second_lost) {

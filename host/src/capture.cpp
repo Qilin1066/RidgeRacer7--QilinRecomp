@@ -306,9 +306,14 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
-void TarWriter::add_text(const std::string& name, std::string text) {
+std::string without_profile(std::string text) {
     const qilin::ProfileRedaction privacy;
     privacy.redact(text);
+    return text;
+}
+
+void TarWriter::add_text(const std::string& name, std::string text) {
+    text = without_profile(std::move(text));
     add(name, text.data(), text.size());
 }
 

@@ -4414,7 +4414,7 @@ static bool copy_screen_now(const ScreenCopies::Picture& strip_to, uint32_t from
     if (!screen || !strip_of_half(strip, strip_to.rows, screen->desc.address, screen->desc.pitch, screen->desc.height)) return false;
     if (!std::exchange(r.split_screen, kSplitFlips) && !r.split_told) {
         r.split_told = true;
-        qilin::rt::log("renderer: a split screen, one half drawn a frame, the other copied on the GPU");
+        qilin::rt::log("renderer: a split screen, one half drawn a frame: no pictures between the game's, and FSR 3 stands back, until it is left");
     }
     // (Its picture on the GPU, and newer than guest memory: else guest memory's is copied.)
     if (!lazy_writeback() || r.replaying || !screen->image.image || screen->cube || !(screen->touched || screen->pending.load(std::memory_order_acquire))) return false;
@@ -5018,7 +5018,8 @@ void fsr3_turn(Renderer& r) {
         if (f.off_flips == kFsr3OffFlips) fsr3_release(r, true);
         else if (f.fg_off_flips == kFsr3OffFlips && (f.hudless.image || f.fg_ready == 1 || f.fg_no_memory)) fsr3_release(r, false);
     }
-    if (f.ratio <= 0.0f || !f.known || r.replaying || !fsr3_ready(r)) {
+    // (On a split screen each frame is the other player's view: what FSR 3 keeps of the last ones is of something else, every time.)
+    if (f.ratio <= 0.0f || !f.known || r.replaying || r.split_screen || !fsr3_ready(r)) {
         f.reset = true;
         return;
     }
@@ -7040,7 +7041,8 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const float lead = InterpolationCadence::lead(cadence_hz);
     std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
     size_t extra_count = 0;
-    const bool matched = samples.count != 0 && match_replay_draws(r);
+    // (On a split screen this frame drew one player's view and the last one the other's: nothing lies between the two.)
+    const bool matched = samples.count != 0 && !r.split_screen && match_replay_draws(r);
     if (samples.count != 0 || !(cadence_hz > 60.5)) r.replay_matched = matched;
     for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];

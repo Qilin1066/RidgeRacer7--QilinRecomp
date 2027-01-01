@@ -2879,7 +2879,8 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, kSide) || rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, 8) || rr7::renderer_copy_screen(from + 8 * kRow, kRow, to, kRow, kRow, kRows) ||
         rr7::renderer_copy_screen(from, kRow, from + 16 * kRow, kRow, kRow, kRows))
         return std::fprintf(stderr, "more than a half of the screen is copied on the GPU\n"), false;
-    // The split screen left, the copies' images are let go of.
+    // Each frame is the other player's view: no picture is made between two of them. And the split screen left, they are again,
+    // and the copies' images are let go of.
     rr7::renderer_set_interpolation(true);
     rr7::set_present_sink([&](const rr7::Frame& frame) { ++shown, between += frame.between; });
     const auto frames = [&](uint32_t count, bool split) {
@@ -2894,7 +2895,7 @@ bool verify_surfaces(rr7::RsxState& state) {
         return between;
     };
     if (!frames(12, false)) return std::fprintf(stderr, "no picture is made between two frames of one view\n"), false;
-    frames(13, true);
+    if (frames(1, true), frames(12, true)) return std::fprintf(stderr, "pictures are made between two players' views\n"), false;
     const size_t images = model::images.size();
     if (!frames(30, false)) return std::fprintf(stderr, "no picture is made between two frames after a split screen\n"), false;
     rr7::renderer_set_interpolation(false);
@@ -2903,7 +2904,7 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (!half(kScreens[0], 0)) return std::fprintf(stderr, "a second split screen's halves aren't copied on the GPU\n"), false;
     draw(kScreens[1], 0, kept), flip(kScreens[1]);
     rr7::set_present_sink({});
-    std::printf("a split screen's halves copied on the GPU\n");
+    std::printf("a split screen's halves copied on the GPU, and no picture made between two players' views\n");
     return true;
 }
 

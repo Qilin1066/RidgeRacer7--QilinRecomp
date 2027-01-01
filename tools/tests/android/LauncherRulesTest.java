@@ -46,7 +46,14 @@ final class LauncherRulesTest {
         check(!GameExit.text(5, 11, 100).isEmpty() && !GameExit.text(1, 1, 100).isEmpty() && !GameExit.text(6, 0, 100).isEmpty(), "it stopped");
         check(!GameExit.text(3, 0, 100).isEmpty() && GameExit.text(3, 0, 400).isEmpty(), "memory: said only when it was on screen");
 
-        List<String> whole = List.of("PS3_GAME", "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF");
+        List<String> whole = List.of("PS3_GAME", "PS3_GAME/USRDIR/EBOOT.elf", "dev_flash/data/font/SCE-PS3-NR-R-JPN.TTF", "dev_flash/data/font/SCE-PS3-NR-R-EXT.TTF",
+            "PS3_GAME/USRDIR/RR7.DAT", "PS3_GAME/USRDIR/BGM.nub", "PS3_GAME/USRDIR/Game_DJ.nub", "PS3_GAME/USRDIR/title.pam", "PS3_GAME/USRDIR/title2.pam",
+            "PS3_GAME/USRDIR/intro.pam", "PS3_GAME/USRDIR/ending.pam", "PS3_GAME/USRDIR/auroravision.pam", "PS3_GAME/USRDIR/e3.pam", "PS3_GAME/USRDIR/menu.pam");
+        List<String> noMusic = new java.util.ArrayList<>(whole), split = new java.util.ArrayList<>(whole);
+        noMusic.remove("PS3_GAME/USRDIR/BGM.nub");
+        check(DiscNeeds.problem(noMusic::contains, false).contains("Missing from the folder: PS3_GAME/USRDIR/BGM.nub\n"), "a file of the disc's missing, before gigabytes are copied");
+        split.set(split.indexOf("PS3_GAME/USRDIR/RR7.DAT"), "PS3_GAME/USRDIR/RR7.DAT.66600");
+        check(DiscNeeds.problem(split::contains, false) == null, "the archive in parts, as a FAT32 drive has it");
         check(DiscNeeds.problem(whole::contains, false) == null && DiscNeeds.problem(whole::contains, true) == null, "a whole folder, an image beside it or not");
         String lacks = DiscNeeds.problem(List.of("PS3_GAME", whole.get(2))::contains, false);
         check(lacks.contains(whole.get(1)) && lacks.contains(whole.get(3)) && !lacks.contains(whole.get(2)) && lacks.endsWith("Nothing was copied."),
@@ -55,8 +62,9 @@ final class LauncherRulesTest {
             "a disc image, and another folder");
         check(DiscNeeds.is("ps3_game", "PS3_GAME") && !DiscNeeds.is("PS3_GAME2", "PS3_GAME"), "a folder in small letters is the same folder");
         check(DiscNeeds.name("", "ps3_game").equals("PS3_GAME") && DiscNeeds.name("PS3_GAME/USRDIR/", "eboot.ELF").equals("EBOOT.elf")
-            && DiscNeeds.name("dev_flash/data/font/", "sce-ps3-nr-r-jpn.ttf").equals("SCE-PS3-NR-R-JPN.TTF"), "copied under the names looked for");
-        check(DiscNeeds.name("", "Ps3").equals("Ps3") && DiscNeeds.name("PS3_GAME/USRDIR/", "RR7.dat").equals("RR7.dat")
+            && DiscNeeds.name("dev_flash/data/font/", "sce-ps3-nr-r-jpn.ttf").equals("SCE-PS3-NR-R-JPN.TTF")
+            && DiscNeeds.name("PS3_GAME/USRDIR/", "RR7.dat").equals("RR7.DAT"), "copied under the names looked for");
+        check(DiscNeeds.name("", "Ps3").equals("Ps3") && DiscNeeds.name("PS3_GAME/USRDIR/", "other.dat").equals("other.dat")
             && DiscNeeds.name("other/", "eboot.elf").equals("eboot.elf"), "all else as it is");
         check(!ObjectCache.key(List.of("ab", "c")).equals(ObjectCache.key(List.of("a", "bc"))), "two lists, two keys");
         Path folder = Path.of(args[0]);
@@ -113,6 +121,16 @@ final class LauncherRulesTest {
         Files.writeString(saves, "saves");
         check(DiscImport.size(disc) == 4, "a copy's size");
         // (A removal the app was ended in: what is left is no game, and can still be removed.)
+        for (String file : whole.subList(1, whole.size())) {
+            Files.createDirectories(disc.resolve(file).getParent());
+            Files.writeString(disc.resolve(file), "x");
+        }
+        check(DiscImport.complete(disc), "a whole copy");
+        Files.move(disc.resolve("PS3_GAME/USRDIR/RR7.DAT"), disc.resolve("PS3_GAME/USRDIR/RR7.DAT.66600"));
+        check(DiscImport.complete(disc), "one with the archive in parts");
+        Files.write(disc.resolve("PS3_GAME/USRDIR/intro.pam"), new byte[0]);
+        check(!DiscImport.complete(disc), "one with an empty film isn't");
+        Files.writeString(disc.resolve("PS3_GAME/USRDIR/intro.pam"), "x");
         Files.delete(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"));
         check(!DiscImport.complete(disc) && DiscImport.anything(disc), "a removal's rest is seen");
         DiscImport.removeAll(disc);

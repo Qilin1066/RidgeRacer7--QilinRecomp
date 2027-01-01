@@ -62,10 +62,9 @@ final class DiscImport {
     }
 
     static boolean complete(Path disc) {
-        Path fonts = disc.resolve("dev_flash/data/font");
-        return nonemptyFile(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"))
-            && nonemptyFile(fonts.resolve("SCE-PS3-NR-R-JPN.TTF"))
-            && nonemptyFile(fonts.resolve("SCE-PS3-NR-R-EXT.TTF"));
+        for (String file : DiscNeeds.FILES)
+            if (!nonemptyFile(disc.resolve(file)) && !nonemptyFile(disc.resolve(file + DiscNeeds.FIRST_PART))) return false;
+        return true;
     }
 
     private static boolean nonemptyFile(Path path) {

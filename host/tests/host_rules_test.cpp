@@ -12,7 +12,10 @@
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "phone.hpp"
+#include "qilin/host/window_place.hpp"
 #include "swapchain.hpp"
+#include "vulkan_list.hpp"
 
 namespace {
 int failures = 0;
@@ -147,6 +150,74 @@ int main() {
         check(places[3].block == 2 && places[3].offset == 0 && blocks[0].size == 266, "a full block: the next");
         check(places[4].block == 3 && blocks[3].size == 5000, "a larger image: a block of its own");
         check(blocks[places[5].block].type == 0, "no device-local memory allowed: the first there is");
+    }
+    {
+        // Where a window opens: a laptop's screen with a larger one to its right (the usable areas, without the taskbar).
+        const std::vector<WindowArea> screens = {{0, 0, 1366, 720}, {1366, 0, 2560, 1400}};
+        using Corner = std::optional<std::pair<int, int>>;
+        const auto opens = [&](size_t wanted, bool named, Corner corner, int w, int h, bool players) { return open_window(screens, wanted, named, corner, w, h, players); };
+        auto o = opens(0, false, {}, 1280, 720, false);
+        check(o.display == 0 && !o.at_corner && o.height == 648 && o.width == 1152, "the program's own size: nine tenths of a small screen");
+        o = opens(0, false, Corner({1400, 40}), 2400, 1350, true);
+        check(o.display == 1 && o.at_corner && o.width == 2400 && o.height == 1350, "left large on the second screen: as large there, not fitted to the first");
+        o = opens(0, false, Corner({20, 35}), 1200, 675, true);
+        check(o.at_corner && o.width == 1200 && o.height == 675, "the player's size, nearly the screen's: kept");
+        o = opens(0, false, Corner({-8, 31}), 960, 540, true);
+        check(o.display == 0 && o.at_corner, "a corner a few pixels off the screen: kept");
+        o = opens(0, false, Corner({1000, 31}), 1280, 680, true);
+        check(o.display == 1 && o.at_corner, "over both screens: kept");
+        check(!opens(0, false, Corner({5000, 31}), 960, 540, true).at_corner && !opens(0, false, Corner({-900, 31}), 960, 540, true).at_corner &&
+                  !opens(0, false, Corner({100, -400}), 960, 540, true).at_corner && !opens(0, false, Corner({100, 715}), 960, 540, true).at_corner,
+              "its title bar out of reach: centred");
+        o = opens(0, true, Corner({1400, 40}), 2400, 1350, true);
+        check(o.display == 0 && !o.at_corner && o.width <= 1366 && o.height <= 680, "the settings name another display: centred on it, and fitted");
+        check(!opens(2, false, {}, 1280, 720, false).at_corner, "no display at all");
+    }
+    {
+        const auto at = [](int ms) { return WindowNormal::Time{} + std::chrono::hours(1) + std::chrono::milliseconds(ms); };
+        const WindowArea own{100, 100, 1280, 720}, all{0, 0, 2560, 1400};
+        WindowNormal n;
+        n.look(at(0), true, own), n.look(at(200), true, own);
+        check(!n.kept(), "a place counts once it has settled");
+        n.look(at(600), true, own);
+        check(n.kept() == own, "the window's own place");
+        n.look(at(800), true, all), n.look(at(1000), false, all), n.look(at(9000), false, all);
+        check(n.kept() == own, "maximised: the size on the way there isn't its own");
+        n.look(at(9200), true, own), n.look(at(9400), true, {300, 100, 1280, 720}), n.look(at(9800), true, {300, 100, 1280, 720});
+        check(n.kept()->x == 300, "moved: the new place");
+    }
+    {
+        const auto at = [](int s) { return ScreenReturn::Time{} + std::chrono::hours(1) + std::chrono::seconds(s); };
+        ScreenReturn s;
+        s.on(7, "TV", at(0), true);
+        check(!s.back("TV"), "full screen where it was put");
+        s.gone(7, at(100)), s.on(3, "Laptop", at(101), false);
+        check(!s.back("Other") && s.back("TV"), "its display went and came back");
+        s.on(8, "TV", at(200), true);
+        check(!s.back("TV"), "there again: once");
+        s.on(3, "Laptop", at(300), false), s.gone(8, at(301));
+        check(s.back("TV"), "moved off it before its going was told");
+        s.on(3, "Laptop", at(302), true);
+        check(!s.back("TV"), "the player chose another meanwhile");
+        s.on(8, "TV", at(400), false), s.gone(3, at(500));
+        check(!s.back("Laptop"), "moved by the player long before the other went");
+        s.gone(8, at(501)), s.left();
+        check(!s.back("TV"), "full screen left");
+    }
+    {
+        constexpr VkDeviceSize gb = VkDeviceSize{1} << 30;
+        check(detail::better_device(3, 2 * gb, 2, 32 * gb) && !detail::better_device(2, 32 * gb, 3, 2 * gb), "a graphics card before the processor's own graphics");
+        check(detail::better_device(3, 12 * gb, 3, 2 * gb) && !detail::better_device(3, 2 * gb, 3, 12 * gb) && !detail::better_device(3, 8 * gb, 3, 8 * gb),
+              "of two cards the one with more memory, of two alike the first");
+        VkPhysicalDeviceMemoryProperties m{};
+        m.memoryHeapCount = 3;
+        m.memoryHeaps[0] = {32 * gb, 0}, m.memoryHeaps[1] = {8 * gb, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, m.memoryHeaps[2] = {gb / 4, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        check(detail::own_memory(m) == 8 * gb, "a card's own memory, not the computer's");
+    }
+    {
+        using namespace rr7::phone;
+        check(computer_spares(true, true) && !computer_spares(true, false) && !computer_spares(false, true), "a computer spares with its saver on, on the battery");
+        check(saving_profile("low-power\n") && saving_profile("low-power") && !saving_profile("balanced\n") && !saving_profile(""), "Linux's power saver");
     }
     if (failures) return 1;
     std::puts("host_rules_test: ok");

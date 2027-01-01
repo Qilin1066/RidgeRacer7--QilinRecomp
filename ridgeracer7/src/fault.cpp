@@ -95,6 +95,23 @@ uintptr_t function_begin(uintptr_t address) {
 #endif
 }
 
+// Whether another function begins after the one at `begin` and up to `address`, which has no unwinding data: the small
+// functions behind the game's last one in a file (the runtime's own) were taken for it.
+bool another_begins([[maybe_unused]] uintptr_t begin, [[maybe_unused]] uintptr_t address) {
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    if (!g_begins_known) return false;
+    if (address - begin > 0x40000) return true;  // (no function that calls nothing is that long)
+    DWORD64 image = 0;
+    for (uintptr_t at = (begin | 15) + 1; at <= address; at += 16) {
+        // (Each begins at a multiple of 16, the bytes before it filled with int3.)
+        const auto* code = reinterpret_cast<const uint8_t*>(at);
+        if (code[-1] == 0xCC && (code[-2] == 0xCC || code[-2] == 0xC3)) return true;
+        if (RtlLookupFunctionEntry(at, &image, nullptr)) return true;
+    }
+#endif
+    return false;
+}
+
 // RR7_WATCH_WRITES=<guest address, hex> (a development aid): the page holding it is made read-only; each write there
 // faults, is remembered (the guest thread, and the last of its instructions to touch memory) and let through, and a
 // watcher thread makes the page read-only again each millisecond, logging who wrote last whenever the word at the
@@ -734,6 +751,7 @@ uint32_t lifted_function_of_host(uintptr_t address) {
     const HostFunction& found = *std::prev(after);
     // (What lies behind it may be the runtime's: after the last of them it all is.)
     if (const uintptr_t begin = g_begins_known ? function_begin(address) : 0) return begin == found.host ? found.guest : 0;
+    if (another_begins(found.host, address)) return 0;
     return after != g_by_host.end() || address - found.host < 0x10000 ? found.guest : 0;
 }
 

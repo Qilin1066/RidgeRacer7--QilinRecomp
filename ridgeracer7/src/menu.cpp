@@ -202,17 +202,18 @@ float window_scale(SDL_Window* window) {
     return std::isfinite(dpi) && dpi > 0.0f ? dpi : 1.0f;
 }
 
-// The menu's size, percent of its usual. Where the system reports no scale for a display (1: Steam's game mode, X11,
-// Windows at 100%), a 4K television had letters of 16 lines in 2160: there the menu goes by the picture's height, from
-// 1080 lines on in the game mode (seen from a sofa), from 1440 on at a desk. Only while the player has set no size. By its width too: a screen on
+// The menu's size, percent of its usual. Where the system reports no scale for a display (1: Steam's game mode, X11), a 4K
+// television had letters of 16 lines in 2160: there the menu goes by the picture's height, from 1080 lines on in the game
+// mode (seen from a sofa), from 1440 on at a desk. Windows, macOS and Wayland do tell it (`scale_told`): 100% on a large 4K
+// monitor is the player's own choice, and the menu grew by half all the same. Only while the player has set no size. By its width too: a screen on
 // its side is no nearer television. Not on a phone or tablet: an iPad's scale is 1 here with 2064 lines, in the hand.
-unsigned menu_zoom(unsigned set, float display_scale, int width, int height, bool sofa) {
+unsigned menu_zoom(unsigned set, float display_scale, int width, int height, bool sofa, bool scale_told) {
     set = std::clamp(set, kMenuScaleMin, kMenuScaleMax);
 #if defined(QILIN_MENU_HANDHELD)
-    (void)display_scale, (void)width, (void)height, (void)sofa;
+    (void)display_scale, (void)width, (void)height, (void)sofa, (void)scale_told;
     return set;
 #else
-    if (set != default_settings().menu_scale || display_scale > 1.01f) return set;
+    if (set != default_settings().menu_scale || display_scale > 1.01f || (scale_told && !sofa)) return set;
     const int lines = std::max(std::min(height, width / 16 * 9), 0);
     return std::clamp(unsigned(lines) * 100 / (sofa ? 1080 : 1440), set, kMenuScaleMax);
 #endif
@@ -357,7 +358,7 @@ void Menu::leave_pick() {
 void Menu::not_drawn() {
     ok_ = false;
     leave_pick();  // (before pick_screen_drawn(false), which loads the save at the cursor of a list that loads: the player goes back)
-    asking_ = false;
+    asking_ = offering_ = false;
     if (std::exchange(deleting_, false)) answer_delete_screen(deletion_answered_ = deletion_.id, "");
     if (open_ || opening_) open_ = opening_ = false, request_pause(false);
 }
@@ -388,7 +389,8 @@ unsigned Menu::zoom(unsigned set) const {
     auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    return menu_zoom(set, window_scale(window), w, h, qilin::host::steam_game_mode());
+    const char* const system = SDL_GetCurrentVideoDriver();
+    return menu_zoom(set, window_scale(window), w, h, qilin::host::steam_game_mode(), !system || std::string_view(system) != "x11");
 }
 
 void Menu::follow_scale() {
@@ -1042,7 +1044,15 @@ void Menu::look_for_screens() {
         screens_drawn_ = ok_;
         pick_screen_drawn(ok_), system_dialog_drawn(ok_);  // (without a menu the game goes on as if none were asked)
     }
-    look_for_deletion(), look_for_pick(), look_for_dialog();
+    look_for_deletion(), look_for_pick(), look_for_dialog(), look_for_offer();
+}
+
+// The wide picture, offered once on an ultrawide screen: two seconds into the game, when nothing else is asked.
+void Menu::look_for_offer() {
+    if (!ok_ || !width_on_offer_ || s_.wide_offered || s_.aspect_ratio != "16:9" || s_.enhanced_display) return;
+    if (offering_ || open_ || opening_ || frames_shown_ < 120 || !display_.focused()) return;
+    offering_ = true, deletion_back_ = false;
+    toggle();
 }
 
 void Menu::look_for_pick() {
@@ -1192,6 +1202,23 @@ void Menu::draw_dialog() {
     ImGui::End();
 }
 
+void Menu::draw_offer() {
+    begin_screen("##a wider picture");
+    ImGui::TextUnformatted("Ridge Racer 7");
+    ImGui::Separator();
+    const bool first = std::exchange(focus_next_, false);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted("Your screen is wider than the game's 16:9. Show more of the race at both sides instead of black bars?");
+    ImGui::TextDisabled("The graphics card has more to draw. Aspect ratio on the Display page changes it at any time.");
+    ImGui::PopTextWrapPos();
+    if (ImGui::Button("Yes")) s_.aspect_ratio = "auto", close_asked_ = true;
+    if (first) ImGui::SetKeyboardFocusHere(-1);
+    ImGui::SameLine();
+    if (ImGui::Button("No##dialog") || backed_out()) close_asked_ = true;
+    room_for_notice();
+    ImGui::End();
+}
+
 void Menu::look_for_deletion() {
     if (!delete_screen(deletion_)) {
         if (deleting_ && (open_ || opening_)) close();
@@ -1264,6 +1291,7 @@ void Menu::close() {
         answer_dialog(dialog_answered_ = dialog_.id, dialog_.yes_no ? 2 : 1);  // (left: No, or the one answer there is. The game isn't known to take "backed out")
     display_.stop_wheel_force_test();
     display_.learn_pedals(false), pedal_note_ = nullptr;
+    if (std::exchange(offering_, false) && open_) s_.wide_offered = true;  // (whatever the answer: it isn't asked again)
     if (open_) {
         display_back();
         save();
@@ -1330,7 +1358,8 @@ void Menu::opened() {
 
 Menu::Over Menu::over_picture(bool banner) {
     // (The hint after a notice, at the same place: they lay over each other. F3's box not over the open menu's pages.)
-    if (banner && hint_) hint_until_ = SDL_GetTicks() + kHintMs;
+    // (Its time runs from the game's first picture: a slow first start was black for longer than that.)
+    if (hint_ && (banner || !frames_shown_)) hint_until_ = SDL_GetTicks() + kHintMs;
     return {!open_ && hint_ && !banner, s_.performance_overlay && (!open_ || peek_)};
 }
 
@@ -1450,8 +1479,9 @@ void Menu::tick() {
     else if (open_ && !peek_ && deleting_) draw_deletion();
     else if (open_ && !peek_ && picking_) draw_pick();
     else if (open_ && !peek_ && asking_) draw_dialog();
+    else if (open_ && !peek_ && offering_) draw_offer();
     else if (open_ && !peek_) draw_menu();
-    if (!open_ || peek_ || arranging_ || deleting_ || picking_ || asking_) page_free_ = page_back_ = false;  // (B, LB and RB weren't the page's)
+    if (!open_ || peek_ || arranging_ || deleting_ || picking_ || asking_ || offering_) page_free_ = page_back_ = false;  // (B, LB and RB weren't the page's)
     if (over.hint) draw_hint();
     if (banner) draw_banner();
     if (over.times) draw_frame_times();
@@ -1459,7 +1489,7 @@ void Menu::tick() {
     drawn_ = true;
     overlay_use();
     if (!open_) return;
-    display_.set_picture(picture_of(s_));  // shown at once, under the menu
+    display_.set_picture(picture_of(s_, fsr3_resting_));  // shown at once, under the menu
     if (quit_) {
         save();
     } else if (close_asked_) {
@@ -1484,7 +1514,7 @@ const char* Menu::held_back() {
     if (recent.size() < samples.size() || sum <= 0) return held_back_ = nullptr;
     const double fps = 1000.0 * double(recent.size()) / double(sum), hz = display_.refresh_hz();
     // (As main.cpp asks for them: none between on a hot phone, else as many as the display shows.)
-    const bool sparing = phone::sparing();
+    const bool sparing = phone::sparing(s_.interpolate_saving);
     const double full = sparing ? 60.0 : s_.interpolate ? hz > 0 ? std::max(60.0, InterpolationCadence::for_display(hz, s_.vsync && !s_.variable_refresh)) : 120.0 : 60.0;
     if (fps >= full * 0.97) held_back_ = "full speed";
     else if (s_.vsync && hz > 0 && hz < full * 0.97 && fps >= hz * 0.97) held_back_ = "held by the display";
@@ -2287,6 +2317,11 @@ void Menu::display_page() {
         if (ImGui::Combo("Frame rate", &rate, kRates, 2)) s_.interpolate = rate == 1;
         ImGui::TextDisabled(rate == 1 ? "(for a display faster than 60 Hz, with vsync; the graphics work grows with its rate: four times at 240 Hz; up to a frame later)"
                                       : "(each of the game's frames as it comes)");
+#if !defined(__linux__) || defined(__ANDROID__)
+        ImGui::BeginDisabled(!s_.interpolate);
+        ImGui::Checkbox("Frames between also with the battery saver on", &s_.interpolate_saving);
+        ImGui::EndDisabled();
+#endif
     }
     {
         // AMD FSR 3 on the race's 3D scene, before its HUD (renderer_set_fsr3, set from the settings by the window's loop).
@@ -2301,7 +2336,8 @@ void Menu::display_page() {
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::TextDisabled(!renderer_fsr3_available() ? "(this graphics card can't do it)"
-                                                       : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
+                            : fsr3_resting_ && fsr3_mode ? "(rests while frames are drawn between the game's: SMAA smooths them all alike)"
+                                                         : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
     }
     ImGui::Checkbox("The game's motion blur", &s_.motion_blur);
     ImGui::SameLine();
@@ -2393,7 +2429,7 @@ void Menu::display_page() {
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
     // (Vsync too: the full screen's mode is chosen by it, and turning it on or off kept the mode of the other.)
     if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
-        display_.set_picture(picture_of(s_));
+        display_.set_picture(picture_of(s_, fsr3_resting_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }
     if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
@@ -2479,7 +2515,7 @@ void Menu::display_page() {
             default_picture(s_);
             renderer_set_anisotropy(s_.anisotropy);
             set_draw_distance_patch(s_.draw_distance);
-            display_.set_picture(picture_of(s_));
+            display_.set_picture(picture_of(s_, fsr3_resting_));
 #if !defined(QILIN_IOS)
             if (display_.fullscreen()) display_.set_fullscreen(true);  // the mode for the refresh settings as they are now
 #endif

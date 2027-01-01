@@ -11,13 +11,15 @@ constexpr bool hot_after(bool hot, int status) { return hot ? status >= 2 : stat
 // A computer whose battery saver is on, while it runs on the battery: the same. (Plugged in, a desktop's among them, the
 // saver may be on for good, and the player asked for the pictures.)
 constexpr bool computer_spares(bool saver, bool on_battery) { return saver && on_battery; }
+constexpr bool spares(bool hot, bool saving, bool keep) { return hot || (saving && !keep); }
 
 // (Not on Linux: it has no saver that the system itself turns on, only profiles, and "low-power" is a handheld's quiet one.)
 #if defined(__ANDROID__) || defined(QILIN_IOS) || defined(_WIN32) || defined(__APPLE__)
 // Main thread, once a second: the device is hot or saves its battery, so the pictures between the game's are left out.
-bool sparing();
+// `keep`: the player wants them with the battery saver on too (Settings::interpolate_saving); a hot phone goes without.
+bool sparing(bool keep);
 #else
-inline bool sparing() { return false; }
+inline bool sparing(bool) { return false; }
 #endif
 
 #if defined(__ANDROID__)

@@ -139,6 +139,20 @@ int main() {
             brake.hold(1000), brake.go(2, top, 600);
             check(brake.a.gas() == 0 && brake.a.brake() == 0, "the brake held down as it is opened, two pedals only");
 
+            brake.hold(3000), brake.go(1, pressed, 100), brake.go(2, pressed, 4000);
+            check(near(brake.a.gas(), 1) && near(brake.a.brake(), 1), "both floored at the start line: both pressed");
+            brake.go(1, top, 0), brake.go(2, top, 20000), brake.go(1, pressed, 20000), brake.go(2, pressed, 30000);
+            check(near(brake.a.gas(), 1) && near(brake.a.brake(), 1), "and for as long as one likes once they have been let go for long");
+
+            // The gas held since before, and the brake floored beside it: the same values as the brake let go.
+            Feet floored{PedalAxes({0, v(pressed), v(top)})};
+            floored.hold(1000), floored.go(2, pressed, 2000), floored.go(2, top, 500), floored.go(1, top, 4000);
+            check(floored.a.gas() == 0 && floored.a.brake() == 0, "the brake floored beside a gas held since the wheel was opened: put right once both are let go");
+            floored.go(1, pressed, 20000);
+            check(near(floored.a.gas(), 1) && floored.a.brake() == 0, "the gas is the gas");
+            floored.go(1, top, 0), floored.go(2, pressed, 20000);
+            check(floored.a.gas() == 0 && near(floored.a.brake(), 1), "and the brake the brake");
+
             Feet half{PedalAxes({0, 3000, v(top), v(top)})};
             half.hold(500), half.a.moved(2, pressed), half.hold(16);
             check(half.a.gas() == 0 && near(half.a.brake(), 1), "the gas first heard of half way: the brake isn't the gas");

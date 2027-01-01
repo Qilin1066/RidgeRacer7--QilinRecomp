@@ -414,11 +414,11 @@ static bool read_legacy_preset(Settings& s, const std::string& name) {
     return true;
 }
 
-host::Picture picture_of(const Settings& s) {
+host::Picture picture_of(const Settings& s, bool fsr3_resting) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
-    p.smaa = s.smaa && fsr3_ratio(s) == 0.0f, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
+    p.smaa = fsr3_ratio(s) == 0.0f ? s.smaa : fsr3_resting, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
@@ -585,6 +585,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (v != "auto" && v != "16:9" && v != "21:9" && v != "64:27" && v != "32:9")
                     return fail("aspect_ratio is auto, 16:9, 21:9 (64:27) or 32:9");
                 s.aspect_ratio = v == "64:27" ? "21:9" : v;
+            } else if (name == "wide_offered") {
+                if (!boolean(s.wide_offered)) return false;
             } else if (name == "hud") {
                 if (v != "edges" && v != "middle" && v != "stretched") return fail("hud is edges, middle or stretched");
                 s.hud = v;
@@ -613,6 +615,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.dump_textures)) return false;
             } else if (name == "interpolate") {
                 if (!boolean(s.interpolate)) return false;
+            } else if (name == "interpolate_saving") {
+                if (!boolean(s.interpolate_saving)) return false;
             } else if (name == "motion_blur") {
                 if (!boolean(s.motion_blur)) return false;
             } else if (name == "smaa") {
@@ -675,7 +679,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate motion_blur smaa fsr fsr3 sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio wide_offered hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate interpolate_saving motion_blur smaa fsr fsr3 sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu menu_scale menu_language "
                             "performance_overlay)");
             }
@@ -902,6 +906,8 @@ std::string settings_text(const Settings& s) {
         "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
         "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"
+        "# wide_offered: on an ultrawide screen the game has asked whether to use all of it; false: it asks once more.\n"
+        "wide_offered = " + b(s.wide_offered) + "\n"
         "# hud: on a picture wider than 16:9, where the 2D goes: edges (each part of the race's HUD at the nearer\n"
         "# side; the menus stay in the middle), middle (all of it in the middle 16:9) or stretched (the whole width,\n"
         "# as the game draws it). hud_placement custom moves the race's HUD in from the screen's edges by\n"
@@ -919,13 +925,16 @@ std::string settings_text(const Settings& s) {
         "# interpolate: draw the game's geometry at intermediate phases for high-refresh displays (up to 240 frames a\n"
         "# second). Higher refresh rates replay more geometry and add GPU work.\n"
         "interpolate = " + b(s.interpolate) + "\n"
+        "# interpolate_saving: those also while the battery saver is on; false leaves them out until it is off.\n"
+        "interpolate_saving = " + b(s.interpolate_saving) + "\n"
         "# motion_blur: the game's own, which draws the cars' lights as trails at night; false leaves it out.\n"
         "motion_blur = " + b(s.motion_blur) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
-        "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"
+        "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD (it rests, and SMAA does its work, while interpolate\n"
+        "# draws frames between the game's): off, native (anti-aliasing at the render resolution),\n"
         "# quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and upscaled), with the sharpness\n"
         "# below; in place of smaa.\n"
         "fsr3 = " + s.fsr3 + "\n"

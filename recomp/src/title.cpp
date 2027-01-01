@@ -291,6 +291,10 @@ bool holds_game_fonts(const fs::path& flash) {
 fs::path find_flash(const GameFiles& files) {
     for (const fs::path& p : flash_candidates(files))
         if (holds_game_fonts(p)) return p;
+    // The game's folder in RPCS3's own, in its "games": the fonts are two up. For the fonts alone: where RPCS3 is asked to make
+    // EBOOT.elf (flash_candidates) is no wider for it.
+    if (const fs::path disc = disc_folder(files); !disc.empty())
+        if (const fs::path around = disc.parent_path().parent_path() / "dev_flash"; holds_game_fonts(around)) return around;
     return {};
 }
 

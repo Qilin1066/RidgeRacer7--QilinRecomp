@@ -26,6 +26,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Launcher 49: "Save a report" (under More, and where a build or the game failed) packs the logs at any time, not only right after a crash, with those kept of the last failed run and build.
 - The launcher's More page shows what saved reports take on the disk, with a button to remove them.
 - Android: a copy of the disc that was cut off goes on with one button.
+- On an ultrawide screen the game asks once whether the race should fill it. Until you say yes it stays 16:9, and the Display page has the choice at any time.
 
 ### Changed
 
@@ -33,7 +34,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - With pictures drawn between the game's own, each is shown when it is due, not up to a millisecond late, and a late one of the game's no longer shifts those after it.
 - With vertical sync on a display above 240 Hz (280, 300, 360, 500, 540 Hz), every picture in between is shown for the same time.
 - F3 shows the game's own frame rate beside the one with the pictures in between.
-- On a Windows or Mac computer running on its battery with the battery saver (low power mode) on, the game draws no pictures in between.
+- On a Windows or Mac computer running on its battery with the battery saver (low power mode) on, the game draws no pictures in between. "Frames between also with the battery saver on" on the Display page keeps them, on a phone or tablet too unless it is hot.
+- With FSR 3 and pictures in between both on, the race no longer flickers between smooth and raw pictures. FSR 3 rests while pictures are drawn in between, and SMAA smooths every picture alike; the Display page says so.
 - Minimised, the game no longer draws pictures nobody sees, and the screen may turn off.
 - The frame times of F3 and F9 start afresh when a picture setting changes, and no longer count the time the game was minimised or paused.
 - Screenshots are much smaller files. So is an F9 report at a high render resolution, and the game no longer stands still as its pictures are taken.
@@ -47,6 +49,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - LB and RB turn the settings menu's pages.
 - The settings menu names the buttons of the controller in your hands: L1, ZL, Share, Options.
 - Setting the pedals also works where the accelerator and the brake share one axis and the brake is let go at once.
+- A steering wheel whose accelerator was held and brake floored right after it was connected no longer has the two the wrong way round until it is plugged in again.
+- A controller that Steam shows to the game twice no longer takes player two's place.
+- The hint at the start has its full time once the game's first picture is there, also after a slow first start.
+- The console's fonts are also found where the game's folder is in the "games" folder of RPCS3.
 - A steering wheel pulled out after minutes of driving without a button pauses the race like any other.
 - The sound test ends, or plays on another device, where the sound device stops in the middle of it.
 - Linux and Android: an RR7.DAT in parts is also found where the disc's folders have their names in small letters.

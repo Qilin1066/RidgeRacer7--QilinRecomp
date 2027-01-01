@@ -54,6 +54,7 @@ public:
             a.jumped = false;
         }
         for (size_t i = 1; i < axes_.size(); ++i) doubt(i, now);
+        weigh(now);
     }
     size_t size() const { return axes_.size(); }
     int value(size_t axis) const { return axis < axes_.size() ? axes_[axis].now : 0; }
@@ -95,12 +96,38 @@ private:
         const int others = others_rest(axis);
         const bool middle = !at_end(a.rest);
         if (others && a.now * others > 29000 && (middle ? a.stepped : a.rest * others < 0)) {
-            if (still_for >= 500) a.rest = a.now, a.settled = true;
+            if (still_for >= 500) {
+                const int was = a.rest;
+                a.rest = a.now, a.settled = true;
+                if (!middle) in_question(axis, was);
+            }
             return;
         }
         // (All the way down from half way: held, wherever it rests.)
         if (middle && a.stepped && others && a.now * others < -29000) return;
         a.settled = still_for >= 5000;
+    }
+    // Two pedals alone, one of them found at its other end and gone to where the other is: let go; or the other is the one held
+    // down since the wheel was opened, and this one has been floored beside it. The axes say the same in both. What tells
+    // them apart comes later: pedals are both let go (a menu, a start, a bend) for longer than both are on the floor. So the
+    // time at each of the two ends is kept, and where it speaks for the other one, both rest there.
+    void in_question(size_t axis, int was) {
+        size_t other = 0, ends = 0;
+        for (size_t i = 1; i < axes_.size(); ++i)
+            if (i != axis && axes_[i].known && at_end(axes_[i].rest)) other = i, ++ends;
+        if (ends == 1) question_ = {axis, other, was, 0, 0, 0};
+    }
+    void weigh(uint64_t now) {
+        Question& q = question_;
+        if (!q.one) return;
+        const uint64_t passed = q.at ? std::min<uint64_t>(now + 1 - q.at, 100) : 0;
+        q.at = now + 1;
+        Axis &one = axes_[q.one], &other = axes_[q.other];
+        const int end = one.rest > 0 ? 1 : -1;
+        if (one.now * end > 29000 && other.now * end > 29000) q.here += passed;
+        if (one.now * end < -29000 && other.now * end < -29000) q.there += passed;
+        if (q.there >= q.here + 1500) one.rest = q.was, other.rest = other.now, other.settled = true, q = {};
+        else if (q.here >= q.there + 15000) q = {};
     }
     // May yet be a pedal, so that the one after it isn't taken for it: nothing heard of it, or held part way down. (One in
     // the very middle that never was anywhere else is no pedal.)
@@ -121,6 +148,12 @@ private:
         return std::clamp(static_cast<float>(which == 0 ? -axes_[1].now : axes_[1].now) / 32767.0f, 0.0f, 1.0f);
     }
     std::vector<Axis> axes_;
+    struct Question {
+        size_t one = 0, other = 0;     // the axes (0: nothing in question)
+        int was = 0;                   // where `one` was found
+        uint64_t here = 0, there = 0;  // how long both have been where they are taken to rest, and at the other end, ms
+        uint64_t at = 0;
+    } question_;
     uint64_t since_ = 0;  // the first poll after it was opened
 };
 

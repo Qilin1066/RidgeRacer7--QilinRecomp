@@ -266,8 +266,10 @@ void complete_due_dialog() {
     }
 }
 
-// The on-screen keyboard, which a player closes at once: this port has none. (The game has it write a message after some results,
-// and goes on without one where the player cancels. It ended the game by name.)
+// The on-screen keyboard, which a player closes at once: this port has none. The program opens it in one place (0003ae34, called
+// from 00045100 alone, in the class of the online results): up to 128 letters, to go with a result on PlayStation Network. What is
+// written is shown there and kept nowhere, no save has it, and without the network there is nobody to send it to: nothing is
+// lost by it. No name is asked for so: the player's comes from the console's settings (the menu's Game page).
 // Its events are told from the next cellSysutilCheckCallback on: the game sets the function they go to after it opens it.
 constexpr uint64_t kKeyboardLoaded = 0x0502, kKeyboardFinished = 0x0503, kKeyboardUnloaded = 0x0504;
 constexpr uint32_t kKeyboardCancelled = 1;

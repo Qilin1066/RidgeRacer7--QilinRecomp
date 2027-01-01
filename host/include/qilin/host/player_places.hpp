@@ -3,6 +3,9 @@
 //
 // A place stays its controller's while it is unplugged (a battery that ends in a race): connected again, on another port too,
 // it is that player's as before. A controller that waits, or is new, takes such an empty place by a press of a button.
+// One controller may be there twice: itself, and the one Steam makes of it. Its second self presses what it presses, when it
+// does, and took player two's place by that. Such a press alone takes no place: the first one a controller has to itself does
+// (held()). So a friend's controller over Steam, which is of the same make, loses nothing, and no make or number is asked.
 // A steering wheel is always player one's: from its first use on it has the first place, and the controllers go one down.
 #pragma once
 
@@ -69,6 +72,34 @@ public:
         *empty = *pad;
         if (own != joined_.end()) joined_.erase(own);
     }
+    // Each poll, for each controller with the buttons it holds (sticks and triggers past half way among them).
+    void held(uint32_t id, uint32_t buttons, uint64_t now_ms) {
+        const auto pad = std::find_if(pads_.begin(), pads_.end(), [&](const Pad& p) { return p.id == id; });
+        if (pad == pads_.end()) return;
+        std::erase_if(presses_, [&](const Press& p) { return now_ms > p.at + 4 * kTogetherMs; });
+        const uint32_t pressed = buttons & ~std::exchange(pad->held, buttons);
+        const auto own = std::find_if(joined_.begin(), joined_.end(), [&](const Pad& p) { return p.id == id; });
+        // (The first there is has its place at once, and one that plays has nothing to gain.)
+        if (pad->wheel || joined_.empty() || (own != joined_.end() && plays(own))) {
+            if (pressed) presses_.push_back({id, pressed, now_ms, true}), pad->echoes = 0, used(id);
+            return;
+        }
+        if (pressed) presses_.push_back({id, pressed, now_ms, false});
+        for (Press& p : presses_) {
+            if (p.id != id || p.looked_at || now_ms < p.at + kTogetherMs) continue;
+            p.looked_at = true;
+            // (Only of one that plays: of player two's own two, each would otherwise be the other's.)
+            const bool echo = std::any_of(presses_.begin(), presses_.end(), [&](const Press& other) {
+                return other.id != id && player(other.id) && (other.buttons & p.buttons) && std::max(other.at, p.at) - std::min(other.at, p.at) <= kTogetherMs;
+            });
+            if (echo) {
+                ++pad->echoes;
+                continue;
+            }
+            pad->echoes = 0;
+            return used(id);
+        }
+    }
     // 1 or 2; 0: neither, while two play.
     int player(uint32_t id) const {
         if (who_ == SecondPlayer::none) return 1;
@@ -89,8 +120,8 @@ public:
         bool wheel = false;
         for (const Pad& p : pads_) {
             if (!joined_.empty() && (joined_[0].id == p.id || (p.wheel && joined_[0].wheel))) continue;
-            if (!p.wheel) ++waiting;
-            else wheel = true;
+            if (p.wheel) wheel = true;
+            else if (p.echoes < kSurelyTheSame) ++waiting;
         }
         return waiting + (wheel ? 1 : 0) >= (first ? 1u : 2u);
     }
@@ -103,7 +134,16 @@ private:
         uint32_t id = 0;  // 0 (of the places'): unplugged
         std::string kind, path;
         bool wheel = false;
+        uint32_t held = 0;
+        unsigned echoes = 0;  // its presses so far that were another's too, with none of its own since
     };
+    struct Press {
+        uint32_t id, buttons;
+        uint64_t at;
+        bool looked_at;
+    };
+    static constexpr uint64_t kTogetherMs = 60;  // (the two are read by other ways, each with a delay of its own)
+    static constexpr unsigned kSurelyTheSame = 3;
     // The second player's place in joined_ (its size or beyond: nobody has it).
     size_t second() const {
         if (who_ == SecondPlayer::second_controller) return 1;
@@ -116,6 +156,7 @@ private:
         return i == second() || (i == 0 && who_ != SecondPlayer::first_controller);
     }
     SecondPlayer who_ = SecondPlayer::none;
+    std::vector<Press> presses_;
     std::vector<Pad> pads_, joined_;  // every one connected; those a button was pressed on, by their places
 };
 

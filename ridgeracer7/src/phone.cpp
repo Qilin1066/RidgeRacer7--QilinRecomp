@@ -65,10 +65,10 @@ bool saving() {
 #endif
 }  // namespace
 
-bool sparing() {
+bool sparing(bool keep) {
     static bool hot = false;
     hot = hot_after(hot, thermal_status());
-    return hot || saving();
+    return spares(hot, saving(), keep);
 }
 #elif defined(_WIN32) || defined(__APPLE__)
 namespace {
@@ -91,18 +91,18 @@ bool spares_now() {
 
 // The answer of a few seconds ago: a battery's driver may take its time to answer, and the window's thread shows the pictures.
 // (Nothing here ends before the thread does: it may be asking as the program goes.)
-bool sparing() {
-    static std::atomic<bool> spares{false}, asking{false};
+bool sparing(bool keep) {
+    static std::atomic<bool> saving{false}, asking{false};
     static std::chrono::steady_clock::time_point next{};
     if (const auto now = std::chrono::steady_clock::now(); now >= next && !asking.exchange(true)) {
         next = now + std::chrono::seconds(10);
         try {
-            std::thread([] { spares = spares_now(), asking = false; }).detach();
+            std::thread([] { saving = spares_now(), asking = false; }).detach();
         } catch (const std::system_error&) {
             asking = false;
         }
     }
-    return spares;
+    return spares(false, saving, keep);
 }
 #endif
 

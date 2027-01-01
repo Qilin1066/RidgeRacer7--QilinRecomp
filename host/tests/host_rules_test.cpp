@@ -241,6 +241,7 @@ int main() {
     {
         using namespace rr7::phone;
         check(computer_spares(true, true) && !computer_spares(true, false) && !computer_spares(false, true), "a computer spares with its saver on, on the battery");
+        check(spares(false, true, false) && !spares(false, true, true) && spares(true, false, true) && !spares(false, false, false), "a player may keep the pictures in between with the saver on, not on a hot phone");
     }
     {
         bool left = false;

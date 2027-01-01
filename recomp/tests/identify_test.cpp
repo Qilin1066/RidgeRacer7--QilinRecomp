@@ -512,6 +512,12 @@ int main(int argc, char** argv) {
         const auto alone = find_game(game / "PS3_GAME");
         CHECK(alone && fs::exists(find_flash(*alone)) && fs::equivalent(find_flash(*alone), game / "PS3_GAME" / "dev_flash"));
         fs::rename(game / "PS3_GAME" / "dev_flash", game / "dev_flash");
+        // The game's folder in RPCS3's "games": the fonts are found, and RPCS3 is looked for no wider than before.
+        const fs::path around = game.parent_path().parent_path() / "dev_flash";
+        fs::rename(game / "dev_flash", around);
+        CHECK(fs::exists(find_flash(*files)) && fs::equivalent(find_flash(*files), around));
+        CHECK(std::ranges::none_of(flash_candidates(*files), [&](const fs::path& f) { return f == around; }));
+        fs::rename(around, game / "dev_flash");
         // The folders a report isn't to name: RPCS3's, used or not, but not the game's (fonts in it) nor the data folder.
         const fs::path rpcs3 = game.parent_path() / "RPCS3", data = game.parent_path().parent_path() / "RPCS3";
         fs::create_directories(rpcs3 / "dev_hdd0"), fs::create_directories(data / "dev_hdd0");

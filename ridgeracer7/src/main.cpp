@@ -1023,13 +1023,14 @@ int main(int argc, char** argv) {
     // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
     // picture): how many times 16:9's width it asks for.
     const bool cameras_known = rr7::camera_aspect_known(*elf);
-    const auto width_asked = [&] {
+    const auto screen_shape = [&] {
         float screen = static_cast<float>(o.width) / static_cast<float>(o.height);
         if (SDL_Window* window = static_cast<SDL_Window*>(display.sdl_window()))
             if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window)); mode && mode->w > 0 && mode->h > 0)
                 screen = static_cast<float>(mode->w) / static_cast<float>(mode->h);
-        return rr7::widescreen_factor(settings, screen);
+        return screen;
     };
+    const auto width_asked = [&] { return rr7::widescreen_factor(settings, screen_shape()); };
     // ...and why it can't be that wide ("" where it can).
     const auto why_no_width = [&](float asked) -> std::string {
         if (asked <= 1.0f) return "";
@@ -1618,7 +1619,8 @@ int main(int argc, char** argv) {
         display.set_wheel(settings.wheel_pedals, settings.wheel_turn);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
-        if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
+        static bool fsr3_resting = false;
+        if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings, fsr3_resting));  // (as the menu does)
         rr7::renderer_set_render_scale(settings.render_resolution);
         // The graphics memory didn't hold the render resolution asked for, or wouldn't by what the graphics card says it has. The
         // setting stays the player's: another program may have taken the memory, and is gone at the next start.
@@ -1633,6 +1635,14 @@ int main(int argc, char** argv) {
         static std::string shape_seen = settings.aspect_ratio;
         if (const auto now = std::chrono::steady_clock::now(); settings.aspect_ratio != shape_seen || now >= next_shape) {
             next_shape = now + std::chrono::seconds(1), shape_seen = settings.aspect_ratio;
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+            // An ultrawide screen had the game's 16:9 between two bars until the player found the setting: asked about once.
+            int w = 0, h = 0;
+            if (!quiet && !settings.wide_offered && SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(display.sdl_window()), &w, &h) && h > 0) {
+                const float wide = rr7::width_to_offer(screen_shape(), static_cast<float>(w) / static_cast<float>(h));
+                menu.width_on_offer(wide > 1.0f && cameras_known && rr7::cameras_follow_the_width() && rr7::renderer_widescreen_for(wide) > 1.0f);
+            }
+#endif
             if (const float asked = width_asked(); asked != requested_width) {
                 requested_width = asked;
                 menu.width_refused(why_no_width(asked));
@@ -1649,7 +1659,7 @@ int main(int argc, char** argv) {
         static auto next_heat = std::chrono::steady_clock::time_point{};
         if (const auto now = std::chrono::steady_clock::now(); now >= next_heat) {
             next_heat = now + std::chrono::seconds(1);
-            if (const bool is = rr7::phone::sparing(); is != sparing) {
+            if (const bool is = rr7::phone::sparing(settings.interpolate_saving); is != sparing) {
                 sparing = is;
                 qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
             }
@@ -1662,7 +1672,7 @@ int main(int argc, char** argv) {
         // (Only to a player who loses pictures by it: a 60 Hz display has none in between.)
         static bool told = false;
         if (sparing && settings.interpolate && interpolation_hz > 60.5 && !std::exchange(told, true))
-            menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in.", 8000);
+            menu.notify("The computer's battery saver is on: the game draws its own 60 pictures a second and none between them until it is off or plugged in. A box below Frame rate on the Display page keeps them.", 8000);
 #endif
         // Minimised, or wholly behind other windows, the game goes on but draws nothing between its own pictures.
         const bool unseen = !quiet && display.out_of_sight();
@@ -1696,7 +1706,13 @@ int main(int argc, char** argv) {
             timed = std::move(now);
             display.forget_frame_times();
         }
-        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
+        // (By the rate as it is eased: where the card is too slow for more than the game's own pictures, FSR 3 is what helps it.)
+        if (const bool rests = rr7::fsr3_rests(eased_hz, fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f); rests != fsr3_resting) {
+            fsr3_resting = rests;
+            menu.fsr3_resting(rests);
+            if (rr7::fsr3_ratio(settings) > 0.0f) display.set_picture(rr7::picture_of(settings, rests));
+        }
+        rr7::renderer_set_fsr3(fsr3_resting ? 0.0f : rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, fsr3_generates() && !sparing);
         const bool generated = fsr3_generates() && rr7::fsr3_ratio(settings) > 0.0f;
         const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
         qilin::host::ask_picture_rate(static_cast<int>(std::lround(asked_hz)));

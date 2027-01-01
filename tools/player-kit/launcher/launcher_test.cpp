@@ -1287,6 +1287,9 @@ void test_words() {
     for (const char* text : {"This is Other Fixture (USA), disc R8QE01 revision 0.",
                              "This is Wii Sports (RSPP01), another game.", "This is {} ({}), a Wii disc.", "This is a file, not a folder.", "This is a pipe or a device, not a disc image file."})
         CHECK(german(text) == text);
+    // Two of theirs that were half German.
+    CHECK(german("the data folder D:/Games/data can't be made: Zugriff verweigert") == "der Datenordner D:/Games/data kann nicht angelegt werden: Zugriff verweigert");
+    CHECK(german("files/opening.rel can't be made: OSLink wasn't found in main.dol.") == "files/opening.rel kann nicht angelegt werden: OSLink wurde in main.dol nicht gefunden.");
     CHECK(german("Choose your cartridge") == "Choose your cartridge");  // (a word no project has: English, not half of each)
     // Every sentence that names what the player owns, with each word a project has for it, in all four languages.
     {

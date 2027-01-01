@@ -82,7 +82,7 @@ bool held_at(HoldPoint) { return true; }
 void wait_for_flip(std::chrono::nanoseconds) {}
 #if defined(_WIN32) || defined(__APPLE__)  // (phone.hpp has it inline elsewhere)
 namespace phone {
-bool sparing() { return false; }
+bool sparing(bool) { return false; }
 }  // namespace phone
 #endif
 int sounds_played = 0;
@@ -550,6 +550,10 @@ struct MenuLayoutTest {
         menu.close(), menu.hint_ = true, menu.hint_until_ = 0;
         expect(!menu.over_picture(true).hint && menu.hint_until_ > SDL_GetTicks() && menu.over_picture(true).times, "the hint waits for a notice, and has its whole time after it");
         expect(menu.over_picture(false).hint, "then it is there");
+        menu.frames_shown_ = 0, menu.hint_until_ = 0, (void)menu.over_picture(false);
+        expect(menu.hint_until_ > SDL_GetTicks(), "it has its time from the game's first picture on");
+        menu.frames_shown_ = 1, menu.hint_until_ = 0, (void)menu.over_picture(false);
+        expect(menu.hint_until_ == 0, "and no longer");
         menu.hint_ = false, s.performance_overlay = false;
         // F3's own rate: 40 flips in the last second.
         SDL_Delay(2), menu.rate_from_ms_ = 1, menu.rate_from_flips_ = 100;
@@ -602,16 +606,19 @@ struct MenuLayoutTest {
         expect(two_seats({"Pad"}, {2}, true, false).first == "the steering wheel" && two_seats({"Pad"}, {2}, false, true).first == "the touch controls", "a wheel, the screen");
 
 #if defined(QILIN_MENU_HANDHELD)
-        expect(menu_zoom(100, 1, 2752, 2064, false) == 100, "a tablet's menu doesn't grow");
+        expect(menu_zoom(100, 1, 2752, 2064, false, false) == 100, "a tablet's menu doesn't grow");
 #else
-        expect(menu_zoom(100, 1, 3840, 2160, true) == 200 && menu_zoom(100, 1, 3840, 2160, false) == 150, "a 4K picture where no scale is reported");
-        expect(menu_zoom(100, 1, 1440, 2560, false) == 100 && menu_zoom(100, 1, 1080, 1920, true) == 100, "a screen on its side");
+        expect(menu_zoom(100, 1, 3840, 2160, true, false) == 200 && menu_zoom(100, 1, 3840, 2160, false, false) == 150, "a 4K picture where no scale is reported");
+        expect(menu_zoom(100, 1, 1440, 2560, false, false) == 100 && menu_zoom(100, 1, 1080, 1920, true, false) == 100, "a screen on its side");
         // 100% chosen on a 4K screen stays 100% (and one more), whatever was set before.
-        expect(menu_zoom(kept_menu_size(100, menu_zoom(100, 1, 3840, 2160, false)), 1, 3840, 2160, false) == 101, "the player's own 100%");
+        expect(menu_zoom(kept_menu_size(100, menu_zoom(100, 1, 3840, 2160, false, false)), 1, 3840, 2160, false, false) == 101, "the player's own 100%");
 #endif
         expect(kept_menu_size(100, 100) == 100 && kept_menu_size(120, 150) == 120, "other sizes are kept as chosen");
-        expect(menu_zoom(100, 1, 2560, 1440, false) == 100 && menu_zoom(100, 1, 1920, 1080, true) == 100 && menu_zoom(100, 1, 1280, 720, true) == 100, "no other display changes");
-        expect(menu_zoom(100, 1.5f, 3840, 2160, false) == 100 && menu_zoom(120, 1, 3840, 2160, true) == 120, "nor one with a scale, nor the player's own size");
+        expect(menu_zoom(100, 1, 2560, 1440, false, false) == 100 && menu_zoom(100, 1, 1920, 1080, true, false) == 100 && menu_zoom(100, 1, 1280, 720, true, false) == 100, "no other display changes");
+#if !defined(QILIN_MENU_HANDHELD)
+        expect(menu_zoom(100, 1, 3840, 2160, false, true) == 100 && menu_zoom(100, 1, 3840, 2160, true, true) == 200, "a 4K monitor the system was set to 100% for keeps the menu's usual size, a television in the game mode doesn't");
+#endif
+        expect(menu_zoom(100, 1.5f, 3840, 2160, false, false) == 100 && menu_zoom(120, 1, 3840, 2160, true, false) == 120, "nor one with a scale, nor the player's own size");
 
         // The .zip files in the data folder are looked at on the file worker: the window goes on while it is busy.
         {
@@ -848,6 +855,25 @@ struct MenuLayoutTest {
             expect(menu.asking_ && ::ImGui::GetIO().Fonts->Sources.Size > 1, "drawn by the menu with them");
             menu.close(), console.flash.clear();
         }
+        // The wide picture is offered once, and only Yes changes anything.
+        draw = &Menu::draw_offer, s.aspect_ratio = "16:9", s.wide_offered = false, menu.ok_ = true;
+        menu.frames_shown_ = 500, menu.look_for_screens();
+        expect(!menu.opening_, "no question on another screen");
+        menu.width_on_offer(true), menu.frames_shown_ = 10, menu.look_for_screens();
+        expect(!menu.opening_, "nor before the game's first pictures");
+        menu.frames_shown_ = 500, come_up(), tap(ImGuiKey_GamepadFaceRight);
+        expect(menu.close_asked_, "B leaves it");
+        menu.close();
+        expect(s.aspect_ratio == "16:9" && s.wide_offered, "B keeps 16:9");
+        menu.look_for_screens();
+        expect(!menu.opening_, "and it isn't asked again");
+        s.wide_offered = false, come_up(), tap(ImGuiKey_GamepadDpadRight), tap(ImGuiKey_GamepadFaceDown), menu.close();
+        expect(s.aspect_ratio == "16:9" && s.wide_offered, "No keeps 16:9");
+        s.wide_offered = false, come_up(), tap(ImGuiKey_GamepadFaceDown), menu.close();
+        expect(s.aspect_ratio == "auto" && s.wide_offered && !menu.offering_, "Yes takes the screen's shape");
+        s.wide_offered = false, menu.look_for_screens();
+        expect(!menu.opening_, "a player who has set it isn't asked");
+        s.aspect_ratio = "16:9", s.wide_offered = true;
         // The pedals, as the steps come.
         menu.ok_ = true, draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
         qilin::host::pedals_at = qilin::host::PedalStep::gas, frames(1);

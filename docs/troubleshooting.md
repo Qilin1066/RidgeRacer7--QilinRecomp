@@ -72,7 +72,7 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 - **The wrong graphics card draws** (a laptop with two): settings, Display, **Graphics device**. It changes at the next start.
 - **"is a software renderer" in the log:** the graphics card's driver is missing, and the processor draws.
 - **Too dark, or colours hard to tell apart:** settings, Display, **Colours**.
-- **A phone or tablet that gets hot or saves its battery** draws 60 pictures a second, whatever the frame rate is set to, until it has cooled down.
+- **A phone or tablet that gets hot or saves its battery** draws 60 pictures a second, whatever the frame rate is set to, until it has cooled down. So does a Windows or Mac computer on its battery with the battery saver on. Settings, Display, **Frames between also with the battery saver on** keeps them (not on a hot phone).
 
 ## Sound
 

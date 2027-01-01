@@ -1740,7 +1740,8 @@ bool Display::poll() {
         pad.now = now;
         // (A press in the menu counts as well, and a wheel's pedal, well down: it is driven without a button.)
         const bool used = physical_buttons || pad.tapped || axis || std::max(now.gas, now.brake) > 0.75f;
-        if (used) d.places.used(pad.id);
+        d.places.held(pad.id, physical_buttons | pad.tapped | axis, now_ms);
+        if (pad.wheel && used) d.places.used(pad.id);
         // (A stick out of its dead zone is a player at it too; a wheel that rests a little to one side isn't.)
         if (used || (!pad.wheel && (now.left_x != 0 || now.left_y != 0 || now.right_x != 0 || now.right_y != 0)))
             pad.used_at = std::max<uint64_t>(now_ms, 1), d.last_used = pad.id;

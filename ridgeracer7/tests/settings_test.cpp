@@ -153,6 +153,7 @@ int main() {
     changed.smooth = false;
     changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3, changed.draw_distance = 16;
     changed.texture_packs = false, changed.dump_textures = true, changed.aspect_ratio = "21:9", changed.interpolate = true;
+    changed.wide_offered = true, changed.interpolate_saving = true;
     changed.motion_blur = false;
     changed.fsr3 = "balanced";
     changed.hud = "stretched", changed.hud_placement = "custom", changed.hud_inset_x = 12, changed.hud_inset_y = 25;
@@ -181,6 +182,10 @@ int main() {
               back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
               back.draw_distance == 16 && back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,
           "the window and the picture");
+    check(back.wide_offered && back.interpolate_saving && !d.wide_offered && !d.interpolate_saving, "the wide picture offered, the pictures in between on the battery saver");
+    check(width_to_offer(3440.0f / 1440, 3440.0f / 1440) > 1.3f && width_to_offer(32.0f / 9, 32.0f / 9) == 2.0f && width_to_offer(16.0f / 9, 16.0f / 9) == 1.0f && width_to_offer(1.6f, 1.6f) == 1.0f,
+          "an ultrawide screen is offered its width");
+    check(width_to_offer(3440.0f / 1440, 16.0f / 9) == 1.0f && width_to_offer(16.0f / 9, 2.4f) == 1.0f, "not a 16:9 window on it");
     check(!back.motion_blur && d.motion_blur, "the game's motion blur can be left out, and is as the game has it by default");
     check(back.fsr3 == "balanced" && fsr3_ratio(back) == 1.7f && fsr3_ratio(d) == 0.0f && d.fsr3 == "off",
           "FSR 3, off by default");
@@ -238,6 +243,11 @@ int main() {
         Settings with = back;
         with.fsr3 = "native";
         check(!picture_of(with).smaa, "no SMAA with FSR 3");
+        with.smaa = false;
+        check(picture_of(with, true).smaa, "SMAA for every picture while FSR 3 rests");
+        no_fsr3.smaa = false;
+        check(!picture_of(no_fsr3, true).smaa, "and none unasked without it");
+        static_assert(fsr3_rests(120, false) && fsr3_rests(75, false) && !fsr3_rests(120, true) && !fsr3_rests(60, false) && !fsr3_rests(0, false));
     }
     {
         Settings t;

@@ -139,6 +139,7 @@ struct Settings {
     // The picture's shape (at once): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9
     // (ultrawide, 64:27) or 32:9 (super ultrawide). Narrower screens show the game's 16:9 letterboxed.
     std::string aspect_ratio = "16:9";
+    bool wide_offered = false;        // the menu has asked, once, whether the race is to be as wide as an ultrawide screen
     // Where the 2D (the HUD, the menus) goes on a picture wider than 16:9: edges (each part of the race's HUD at
     // the nearer side, as on a wide screen), middle (all of it in the middle 16:9) or stretched (as the game
     // draws it, the whole width).
@@ -151,6 +152,7 @@ struct Settings {
     bool dump_textures = false;       // every texture drawn saved to textures/dump, once
     bool interpolate = false;         // a frame drawn between each two of the game's: twice its frame rate, on a fast display
                                       // (the menu's Frame rate: 60, the original, or 120)
+    bool interpolate_saving = false;  // those pictures also while the battery saver is on
     bool motion_blur = true;          // the game's own: the streaks while the nitrous burns, the trails of the cars' lights at night (false: left out)
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
@@ -233,8 +235,11 @@ bool is_least_delay(const Settings& s);
 // hint's short form too.
 std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label = {});
 std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label = {});
-// The picture as the display takes it.
-qilin::host::Picture picture_of(const Settings& s);
+// The picture as the display takes it. `fsr3_resting`: FSR 3 is chosen and rests (fsr3_rests), and SMAA smooths every picture.
+qilin::host::Picture picture_of(const Settings& s, bool fsr3_resting = false);
+// Whether FSR 3 rests: while `between_hz` pictures a second are shown in all, those between the game's drawn again by the
+// renderer. They don't go through FSR 3, and smooth and raw ones took turns. `generates`: FSR 3's own are shown instead.
+constexpr bool fsr3_rests(double between_hz, bool generates) { return between_hz > 60.5 && !generates; }
 // The console's settings in the SDK's numbers.
 ConsoleSettings console_of(const Settings& s);
 
@@ -251,6 +256,12 @@ std::string settings_text(const Settings& s);
 // How many times wider than the game's 16:9 the aspect_ratio setting makes the picture (1 for 16:9; auto: the
 // screen's shape, `screen_aspect` its width over its height, never narrower than 16:9, at most 4).
 float widescreen_factor(const Settings& s, float screen_aspect);
+// How much wider than 16:9 the picture could be on an ultrawide screen that the window fills (its width over its height, and
+// the window's), for the menu's question; 1: no such screen, or a window of another shape on it.
+constexpr float width_to_offer(float screen_aspect, float window_aspect) {
+    const float wide = (screen_aspect < window_aspect ? screen_aspect : window_aspect) / (16.0f / 9.0f);
+    return wide >= 1.25f ? wide < 4.0f ? wide : 4.0f : 1.0f;
+}
 // How many times smaller FSR 3 draws the scene each way (1: native); 0 when it is off.
 float fsr3_ratio(const Settings& s);
 // The HUD's insets the settings ask for, as fractions of the picture (0-0.25 each; 0, 0 when original).

@@ -926,21 +926,24 @@ private:
     }
     // After a refusal, for as long as a task has no thread: asks ten times a second. The threads there are may all wait for
     // what that very task is to send: nobody would have asked again, and the game stood still without a word. So with none of
-    // them taking a task for five seconds either, it stops and says why. (Not while the game is paused.)
+    // them taking a task for eighteen seconds either, nor another thread given, it stops and says why. (Not while the game is
+    // paused. A PC that pages heavily may stand for some seconds and then goes on.)
     void keep() {
         qilin::rt::name_this_thread("SPU tasks' keeper");
         std::unique_lock lock(mutex_);
         for (;;) {
             keeper_.wait(lock, [&] { return short_; });
             uint64_t taken = taken_;
+            unsigned made = made_.load(std::memory_order_relaxed);
             for (int in_vain = 0; !tasks_.empty();) {
                 lock.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 const bool paused = pause_requested();
                 lock.lock();
                 if (tasks_.empty()) break;
-                if (taken_ != taken || paused) in_vain = 0, taken = taken_;
-                else if (++in_vain >= 50)
+                const unsigned there = made_.load(std::memory_order_relaxed);
+                if (taken_ != taken || there != made || paused) in_vain = 0, taken = taken_, made = there;
+                else if (++in_vain >= 180)
                     fatal("the host won't start a thread with a %zu-byte stack: %s (%zu SPU tasks wait for one)", kGuestStackBytes,
                           std::strerror(refusal_.load(std::memory_order_relaxed)), tasks_.size());
                 const Wake wake = next_to_wake();

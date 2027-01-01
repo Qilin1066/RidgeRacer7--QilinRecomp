@@ -1126,6 +1126,7 @@ void test_words() {
                                                   "This is an empty file: the copy or download that made it failed",
                                                   "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the",
                                                   // Put together from pieces by qilin identify, whose own tests see that no English is left of them.
+                                                  "wasn't found in main.dol",  // (a GameCube project's recompiler)
                                                   "or another release of", "That folder can't be opened: another program may hold it, or it isn't yours to read",
                                                   "can't be read: it may be damaged. Copy the disc again",
                                                   "Use a decrypted image, or the disc's files copied to a folder (the one holding PS3_GAME). See", "RPCS3 puts it in a folder named dev_flash beside rpcs3.exe",

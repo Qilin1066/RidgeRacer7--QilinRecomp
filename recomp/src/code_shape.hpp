@@ -47,6 +47,13 @@ uint32_t loaded_address(uint32_t toc, uint32_t first, uint32_t second, const Rea
     return at.value_or(0);
 }
 
+// The variable a function found by its shape leads to: where exactly one was found, and it leads to a whole word that
+// `variable` says is one; else 0.
+template <class Variable>
+uint32_t the_one_variable(std::span<const uint32_t> found, const Variable& variable) {
+    return found.size() == 1 && found[0] && found[0] % 4 == 0 && variable(found[0]) ? found[0] : 0;
+}
+
 // How often each of a set of functions was found, for a mend that needs them all: whether each was, exactly once. (One found
 // twice is another function that looks the same, or a second copy: which of them the game means isn't known.)
 inline bool each_found_once(std::span<const size_t> found) {

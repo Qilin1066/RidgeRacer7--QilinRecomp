@@ -143,6 +143,12 @@ void test_code_shape() {
     CHECK(loaded_address(0x4de880, 0x83C285F0, 0x811D800C, read) == 0);  // by another register
     CHECK(loaded_address(0x4de880, 0x83C385F0, 0x811E800C, read) == 0);  // not from the table
     CHECK(loaded_address(0x4de880, 0x83C285F0, 0x911E800C, read) == 0);  // a store
+    const auto variable = [](uint32_t at) { return at >= 0x10150000 && at < 0x107c51d0; };
+    CHECK(the_one_variable(std::vector<uint32_t>{0x106ad35c}, variable) == 0x106ad35c);
+    CHECK(the_one_variable(std::vector<uint32_t>{}, variable) == 0);
+    CHECK(the_one_variable(std::vector<uint32_t>{0x106ad35c, 0x106ad35c}, variable) == 0);  // which of the two functions isn't known
+    CHECK(the_one_variable(std::vector<uint32_t>{0}, variable) == 0 && the_one_variable(std::vector<uint32_t>{0x106ad35e}, variable) == 0);
+    CHECK(the_one_variable(std::vector<uint32_t>{0x20000000}, variable) == 0);  // memory the game may not have
     // A mend that needs several functions: each found, and once.
     CHECK(each_found_once(std::vector<size_t>{1, 1, 1}));
     CHECK(!each_found_once(std::vector<size_t>{1, 0, 1}));

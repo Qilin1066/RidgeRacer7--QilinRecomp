@@ -1327,10 +1327,14 @@ int cmd_lift(const Args& a) {
     // What the game is in (a race of Arcade's, one for two players, the menus...) is the word its save begins with, after the
     // save's mark: the function that reads the save (00281768) loads the word's address at 0x60 and 0xC8. From it the runtime
     // knows when a second controller is player two's (ridgeracer7/src/two_players.hpp).
-    uint32_t mode_at = 0;
+    std::vector<uint32_t> modes_at;
     for (const auto& [start, f] : cfg->functions())
         if (f.words == 2166 && f.end - f.start == f.words * 4 && shape_of(f) == 0x3008187B9ECDADF1ull)
-            mode_at = loaded_address(elf.entry_toc(), word_at(start + 0x60), word_at(start + 0xC8), [&](uint32_t at) { return elf.read32(at); });
+            modes_at.push_back( loaded_address(elf.entry_toc(), word_at(start + 0x60), word_at(start + 0xC8), [&](uint32_t at) { return elf.read32(at); }));
+    // (The runtime reads it at every look: only a word of the program's own variables will do.)
+    const uint32_t mode_at = the_one_variable(modes_at, [&](uint32_t at) {
+        return std::ranges::any_of(elf.segments(), [&](const ElfSegment& s) { return s.type == 1 && (s.flags & 2) && s.contains(at) && s.contains(uint64_t{at} + 3); });
+    });
     // What was found goes into the program too, said in the player's log as it starts: a report from a disc whose program is
     // another one than those known then shows which mends it runs without.
     if (const auto entry = std::ranges::find(inputs, elf.entry_code(), &LiftInput::start); entry != inputs.end()) {

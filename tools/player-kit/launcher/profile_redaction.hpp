@@ -44,15 +44,12 @@ public:
         const std::filesystem::path path(value);
         if (!path.is_absolute()) return;
         const std::wstring normal = path.lexically_normal().wstring();
-        add(normal);
-        // (As a program that prints in Windows' own code page writes it: Jos\xE9, no UTF-8.)
-        for (const LCTYPE page : {LOCALE_IDEFAULTANSICODEPAGE, LOCALE_IDEFAULTCODEPAGE}) {
-            DWORD code = 0;
-            if (!GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, page | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&code), sizeof code / sizeof(wchar_t)) || !code)
-                continue;
-            const int room = WideCharToMultiByte(code, 0, normal.c_str(), int(normal.size()), nullptr, 0, nullptr, nullptr);
-            std::string spelt(std::size_t(std::max(room, 0)), '\0');
-            if (room > 0 && WideCharToMultiByte(code, 0, normal.c_str(), int(normal.size()), spelt.data(), room, nullptr, nullptr) == room) add(std::move(spelt));
+        add_spelt(normal);
+        // (In another case: Windows takes JOS\u00c9 for Jos\u00e9, and normalized() folds only A to Z.)
+        for (const DWORD way : {LCMAP_LOWERCASE, LCMAP_UPPERCASE}) {
+            std::wstring other(normal.size(), L'\0');
+            if (LCMapStringEx(LOCALE_NAME_INVARIANT, way, normal.c_str(), int(normal.size()), other.data(), int(other.size()), nullptr, nullptr, 0) == int(normal.size()))
+                add_spelt(other);
         }
         for (const auto other : {&GetShortPathNameW, &GetLongPathNameW}) {
             const DWORD room = other(normal.c_str(), nullptr, 0);  // (0: there is no such folder)
@@ -123,6 +120,21 @@ private:
             text = std::move(redacted);
         }
     }
+
+#ifdef _WIN32
+    // And as a program that prints in Windows' own code page writes it: Jos\xE9, no UTF-8.
+    void add_spelt(const std::wstring& normal) {
+        add(std::filesystem::path(normal));
+        for (const LCTYPE page : {LOCALE_IDEFAULTANSICODEPAGE, LOCALE_IDEFAULTCODEPAGE}) {
+            DWORD code = 0;
+            if (!GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, page | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&code), sizeof code / sizeof(wchar_t)) || !code)
+                continue;
+            const int room = WideCharToMultiByte(code, 0, normal.c_str(), int(normal.size()), nullptr, 0, nullptr, nullptr);
+            std::string spelt(std::size_t(std::max(room, 0)), '\0');
+            if (room > 0 && WideCharToMultiByte(code, 0, normal.c_str(), int(normal.size()), spelt.data(), room, nullptr, nullptr) == room) add(std::move(spelt));
+        }
+    }
+#endif
 
     // One spelling of the folder (each once).
     void add(const std::filesystem::path& folder) {

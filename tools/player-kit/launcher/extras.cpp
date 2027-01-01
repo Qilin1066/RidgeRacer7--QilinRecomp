@@ -364,6 +364,11 @@ std::optional<std::int64_t> last_build_time(const Kit& kit) {
     return static_cast<std::int64_t>(*seconds);
 }
 
+bool disc_gone(const fs::path& disc) {
+    std::error_code ec;
+    return fs::status(long_path(disc), ec).type() == fs::file_type::not_found;
+}
+
 Storage measure_storage(const std::vector<Kit>& kits) {
     Storage out;
     for (const Kit& kit : kits) {

@@ -61,6 +61,10 @@ std::string refusal_note();
 // How long the last build that compiled (nearly) everything took here, in seconds.
 std::optional<std::int64_t> last_build_time(const Kit& kit);
 
+// Whether the game's disc or folder isn't there any more (its drive taken out). Not for any other trouble in
+// looking: the game says itself what it can't read.
+bool disc_gone(const std::filesystem::path& disc);
+
 // What the download and its games take on the disk.
 struct Storage {
     std::uintmax_t cache = 0;         // the compiled files kept for quick rebuilds

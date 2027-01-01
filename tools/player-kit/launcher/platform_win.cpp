@@ -427,7 +427,7 @@ std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }
 std::uint64_t available_memory() {
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof m;
-    return GlobalMemoryStatusEx(&m) ? usable_memory(m.ullAvailPhys, m.ullAvailPageFile) : 0;
+    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
 }
 
 unsigned usable_processors() {

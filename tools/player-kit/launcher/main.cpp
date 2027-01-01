@@ -336,14 +336,15 @@ std::expected<std::string, std::string> move_files_saying(std::vector<Kit>& kits
     return work.get();
 }
 
-// A launcher without a window that stops by itself leaves the same report as one with (own_crash.hpp), and says at
-// its next start that there is one: RecompLauncher or a terminal showed nothing but that it had ended.
+// A launcher without a window that stops by itself leaves the same report as one with (own_crash.hpp), and a setup
+// after it says that there is one (RecompLauncher or a terminal showed nothing but that it had ended). It stays for the
+// window to say, which takes it: this may be read by nobody.
 struct CrashesKept {
     explicit CrashesKept(const Kit& kit) {
         const fs::path folder = kit.shared_user();
-        if (take_own_crash(folder))
+        if (const fs::path report = own_crash_waiting(folder); !report.empty())
             std::fprintf(stderr, "The launcher stopped unexpectedly the last time. What happened is written in %s: send it with a problem report.\n",
-                         show(folder / kOwnCrashReport).c_str());
+                         show(report).c_str());
         keep_own_crashes(folder, crash_about(kit));
     }
     CrashesKept(const CrashesKept&) = delete;
@@ -1126,15 +1127,16 @@ public:
         char* text = SDL_GetClipboardText();
         const std::string path = path_from_text(text ? text : "", home_folder());
         SDL_free(text);
-        if (path.empty() || path.size() > 1024 || path.find_first_of("/\\") == std::string::npos) return;  // (not a path)
         std::error_code ec;
-        if (from_utf8(path).is_absolute() && fs::exists(long_path(from_utf8(path)), ec)) return offer_disc(from_utf8(path));
+        const bool there = !path.empty() && from_utf8(path).is_absolute() && fs::exists(long_path(from_utf8(path)), ec);
+        if (there) return offer_disc(from_utf8(path));
+        // (Nothing happened at all before: a path that isn't there, or only the end of one.)
+        const std::string said = pasted_path_note(path, there);
+        if (said.empty()) return;
         {
             const std::lock_guard lock(mutex_);
             if (!can_take_disc()) return;
         }
-        // (Nothing happened at all before: a path that isn't there, or only the end of one.)
-        const std::string said = "There is nothing at " + path + ". Copy the whole path, from the drive or the first slash on.";
         if (several()) {
             list_notice_ = said;
             list_notice_good_ = false;
@@ -1816,7 +1818,7 @@ private:
 #if defined(__APPLE__)
         if (!apple_tools_.ready(g.kit, [this, index, use_cache] { start_build(index, use_cache); }, [this, index] {
                 // "Not now": it isn't being built any more, nor are those waiting behind it, which need the compiler too.
-                building_ = -1;
+                building_ = play_built_ = -1;
                 std::vector<std::size_t> waiting{index};
                 for (const auto& [other, cache] : queue_) waiting.push_back(other);
                 queue_.clear();
@@ -1846,6 +1848,7 @@ private:
             if (!vulkan) {
                 post([this, index, why = vulkan.error()] {
                     building_ = -1;
+                    if (play_built_ == static_cast<int>(index)) play_built_ = -1;  // (a later Try again isn't Steam asking)
                     games_[index].screen = Screen::BuildFailed;
                     games_[index].failure = why;
                     games_[index].paused = false;
@@ -1900,6 +1903,7 @@ private:
     void remove(std::size_t index) {
         Game& g = games_[index];
         confirm_remove_ = -1;
+        if (play_built_ == static_cast<int>(index)) play_built_ = -1;
         std::erase_if(queue_, [&](const auto& waiting) { return waiting.first == index; });
         g.notice = "Removing...";
         g.notice_good = true;
@@ -2021,7 +2025,7 @@ private:
             return;
         }
         // Its drive was taken out while this window was open: the game would only start and stop again.
-        if (std::error_code gone; !fs::exists(long_path(*g.disc), gone)) {
+        if (disc_gone(*g.disc)) {
             lose_disc(g, *g.disc);
             return;
         }
@@ -2132,8 +2136,8 @@ private:
     void make_crash_report(std::size_t index) {
         Game& g = games_[index];
         g.crash_message = "Saving the report...";
-        run_task([this, index, kit = g.kit, code = g.exit_code] {
-            auto saved = save_crash_report(kit, code, describe_graphics());
+        run_task([this, index, kit = g.kit, code = g.exit_code, updates = games_.front().kit.user] {
+            auto saved = save_crash_report(kit, code, describe_graphics(), updates);
             post([this, index, report = std::move(saved)] {
                 Game& done = games_[index];
                 if (report) {

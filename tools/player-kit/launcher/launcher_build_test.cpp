@@ -56,6 +56,7 @@
 #include "ios_text.hpp"
 #include "ios_transfer.hpp"
 #include "kit.hpp"
+#include "own_crash.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "profile_redaction.hpp"
@@ -378,6 +379,9 @@ void test_crash_report(Kit kit) {
         // At a sentence's end, in quotes with each separator twice, and by a program that prints in Windows' own code
         // page; a longer name that begins the same is another's.
         set_env("USERPROFILE", "C:\\Users\\Jos\xC3\xA9");
+        text = "c:\\users\\JOS\xC3\x89\\x C:\\USERS\\jos\xC3\xA9\\x C:\\Users\\JOS\xC3\x89PHINE\\x";  // (in another case: the same folder)
+        qilin::ProfileRedaction().redact(text);
+        CHECK(text == "%USERPROFILE%\\x %USERPROFILE%\\x C:\\Users\\JOS\xC3\x89PHINE\\x");
         text = "at C:\\Users\\Jos\xC3\xA9. C:\\Users\\Jos\xC3\xA9.";
         qilin::ProfileRedaction().redact(text);
         CHECK(text == "at %USERPROFILE%. %USERPROFILE%.");
@@ -438,6 +442,32 @@ void test_crash_report(Kit kit) {
 #endif
     kit.work = kit.top / "report-work";
     kit.user = kit.top / "report-user";
+    {
+        // A home path on every line, cut at every place of several lines: no part of the name is left, however much
+        // shorter the text became (its cut is behind the looked-behind bytes then).
+        const qilin::ProfileRedaction privacy;
+        const fs::path log = kit.top / "excerpt.log";
+        int shown = 0;
+        for (int more = 0; more < 120; ++more) {
+            std::string text = "first line\n" + std::string(static_cast<std::size_t>(more), 'y') + "\n";
+            for (int line = 0; line < 60; ++line) text += profile_path + "/a\n";
+            put(log, text + "last line\n");
+            for (const auto& [limit, head] : {std::pair{600, 0}, std::pair{600, 200}, std::pair{1200, 400}}) {
+                const auto kept = log_excerpt(log, privacy, limit, head);
+                CHECK(kept && kept->ends_with("/a\nlast line\n") && kept->size() < static_cast<std::size_t>(limit) + 80 && (!head || kept->starts_with("first line\n")));
+                // (Each line is whole.)
+                std::string_view rest = kept ? std::string_view(*kept) : std::string_view();
+                while (!rest.empty()) {
+                    const std::string_view line = rest.substr(0, rest.find('\n'));
+                    rest.remove_prefix(line.size() + 1);
+                    shown += line != display_profile + "/a" && line != "last line" && line != "first line" && !line.starts_with("[... ") &&
+                             line.find_first_not_of('y') != std::string_view::npos;
+                }
+            }
+        }
+        CHECK(shown == 0);
+        fs::remove(log);
+    }
     kit.crash_report = true;
     CHECK(crash_captures_folder(kit).empty());
     kit.crash_captures = "captures";
@@ -517,11 +547,15 @@ void test_crash_report(Kit kit) {
     CHECK(!fs::exists(extracted / "build-failed.log") && !fs::exists(extracted / "run-errors-failed.log"));
     {
         // Without the game having just stopped (a failed build, a wrong picture), and with what the program knows of the card.
-        const auto plain = save_crash_report(kit, std::nullopt, "Graphics: a card\n");
+        // The updates' logs of a download of several games are in its first game's folder.
+        fs::create_directories(kit.top / "first game");
+        put(kit.top / "first game" / "update.log", "the first game's\n");
+        const auto plain = save_crash_report(kit, std::nullopt, "Graphics: a card\n", kit.top / "first game");
         CHECK(plain && show(plain->filename()).starts_with("report-"));
         const fs::path opened = kit.work / "extracted-plain";
         fs::create_directory(opened);
         CHECK(plain && unpack(*plain, opened, kit.work / "unpack-plain.log").has_value());
+        CHECK(read_file(opened / "update.log") == "the first game's\n");
         const auto about = read_file(opened / "report.txt");
         CHECK(about && about->contains("\nExit: none") && about->contains("\nGraphics: a card\n") && fs::exists(opened / "build.log"));
         // Counted by themselves, and removed by themselves.
@@ -735,10 +769,11 @@ int test_front(const fs::path& program, const fs::path& stub, const fs::path& sc
     said = prepare(top / "good.iso", no_driver);
     CHECK(said.code != 0 && said.err.contains(kNeeds) && !said.wrong_input() && unpacked());
 #endif
-    // The launcher's own crash in a setup without a window: said at the next one, once.
+    // The launcher's own crash in a setup without a window: said at the next one, and left for the window to say.
     put(kit.shared_user() / "launcher-crash-new.txt", "stopped there\n");
     const Said after_crash = prepare(top / "broken.iso", {});
-    CHECK(after_crash.err.contains("The launcher stopped unexpectedly the last time.") && read_file(kit.shared_user() / "launcher-crash.txt") == "stopped there\n");
+    CHECK(after_crash.err.contains("The launcher stopped unexpectedly the last time."));
+    CHECK(take_own_crash(kit.shared_user()) && read_file(kit.shared_user() / "launcher-crash.txt") == "stopped there\n");
     CHECK(!prepare(top / "broken.iso", {}).err.contains("stopped unexpectedly"));
 
     // `--play` (Steam, a frontend) when an update has to be built first: the game starts once it is. In the launcher's

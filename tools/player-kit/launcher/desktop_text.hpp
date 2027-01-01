@@ -187,9 +187,12 @@ inline std::vector<std::string> restart_arguments(std::string_view game, bool pl
     return out;
 }
 
-// The memory new programs can have on Windows: what is free of the memory itself, and of what Windows promises
-// altogether (with the page file off or small that runs out first, and a compiler then fails with gigabytes free).
-inline std::uint64_t usable_memory(std::uint64_t physical, std::uint64_t promised) { return promised ? std::min(physical, promised) : physical; }
+// What Ctrl+V says of a pasted path that can't be taken; "" for one that can (`there`: whole, and something is at it), and
+// for text that isn't a path.
+inline std::string pasted_path_note(std::string_view path, bool there) {
+    if (there || path.empty() || path.size() > 1024 || path.find_first_of("/\\") == std::string_view::npos) return {};
+    return "There is nothing at " + std::string(path) + ". Copy the whole path, from the drive or the first slash on.";
+}
 
 // Where macOS runs an app from when it was opened without having been moved
 // out of the disk image or the downloads folder: a read-only copy with

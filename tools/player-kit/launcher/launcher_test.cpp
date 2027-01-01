@@ -474,7 +474,9 @@ void test_kit() {
     // After an update: what this launcher was started with (Steam's --play, a shortcut's game, the game's own options).
     CHECK((restart_arguments("", false, {}).empty() &&
            restart_arguments("one", true, {"--a", "b c"}) == std::vector<std::string>({"--game", "one", "--play", "--", "--a", "b c"})));
-    CHECK(usable_memory(8, 3) == 3 && usable_memory(8, 30) == 8 && usable_memory(8, 0) == 8);
+    // Ctrl+V: a path with nothing at it is answered, one that is taken and ordinary text aren't.
+    CHECK(pasted_path_note("D:\\Games\\gone", false).starts_with("There is nothing at D:\\Games\\gone. ") && pasted_path_note("Games/gone", false).contains("whole path") &&
+          pasted_path_note("/games/here", true).empty() && pasted_path_note("a word", false).empty() && pasted_path_note("", false).empty());
     CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
           zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
@@ -1047,6 +1049,16 @@ void test_words() {
     const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
     code += content;
 
+    // A drive named in a message about room is in the message's language, and fits into it.
+    CHECK(translate(Language::German, "Building the game needs about 2 GB free on drive C:, and it has 1 GB free.").find("drive") == std::string::npos);
+    CHECK(translate(Language::Italian, "The update needs over 2 GB free on the disk holding /x, and it has 1 GB free.").find("su il") == std::string::npos);
+    for (const Language language : {Language::German, Language::French, Language::Spanish, Language::Italian})
+        for (const char* text : {"Building the game needs about 2 GB free on drive C:, and it has 1 GB free.", "The disk is full: drive C: has 1 GB free.",
+                                 "The update needs over 2 GB free on drive C:, and it has 1 GB free.", "The update needs over 2 GB free on the disk holding /x, and it has 1 GB free."}) {
+            const std::string said = translate(language, text);
+            if (said.find("drive") != std::string::npos || said.find("the disk") != std::string::npos || said.find(" free") != std::string::npos)
+                std::printf("English left in: %s\n", said.c_str()), ++failures;
+        }
     // The troubleshooting page's table of a build that fails: its messages are looked for there, so they must be the launcher's.
     {
         std::string page = source(std::filesystem::path(QILIN_LAUNCHER_SOURCE) / "../../../docs/troubleshooting.md");

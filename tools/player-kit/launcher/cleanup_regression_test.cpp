@@ -787,6 +787,8 @@ int main(int argc, char** argv) {
             check(up_to_date(game, "kit", root / "read elsewhere"), "a disc's folder that was moved asks for a new build");
             write(root / "read elsewhere" / "default.xbe", "xbf");
             check(!up_to_date(game, "kit", root / "read elsewhere"), "another disc is taken for the one built");
+            check(disc_gone(read) && disc_gone(root / "no drive" / "game") && !disc_gone(root / "read elsewhere") && !disc_gone(root / "read elsewhere" / "default.xbe"),
+                  "Play takes a game folder that is there for one that is gone, or the other way round");
             fs::remove_all(game.work);
         }
 

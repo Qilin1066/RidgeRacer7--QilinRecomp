@@ -998,13 +998,12 @@ struct Renderer {
         uint32_t lines = 0;  // raster height at the console's resolution
         uint64_t flip = 0;   // the last it was one of (Renderer::flips)
     };
-    std::array<FrameImage, 12> frames;  // Keep three flips with up to four pictures each.
+    std::array<FrameImage, InterpolationCadence::kFlipsKept * (InterpolationCadence::kMaxExtraFrames + 1)> frames;
     InterpolationCadence interpolation;
-    uint64_t flips = 0;
+    uint64_t flips = 1;  // (0 in a frame's image: none made yet)
     uint32_t split_screen = 0;  // the flips for which the screen is still taken to be split (kSplitFlips since a half was copied)
     bool split_told = false;
     std::vector<SurfaceEntry*> screen_copies;  // (those with images)
-    uint32_t next_frame = 0;
     bool no_between = false;      // no memory for the pictures between the game's (no_pictures_between): none until they may be tried again
     bool between_back = false;    // ...and what they had given back since (between_turn)
     uint64_t frames_back = 0;     // the flip at which the window's pictures past the game's own are looked at once more (0: not)
@@ -2352,7 +2351,7 @@ std::atomic<uint32_t> g_scale_answered{0};  // the render resolution asked for t
 std::atomic<bool> g_scale_again{false};     // renderer_try_scale_again
 void renderer_try_scale_again() { g_scale_again.store(true, std::memory_order_relaxed); }
 std::atomic<uint8_t> g_between_expected{0};
-void renderer_expect_interpolation(double hz) { g_between_expected.store(hz > 120.5 ? 2 : hz > 60.5 ? 1 : 0, std::memory_order_relaxed); }
+void renderer_expect_interpolation(double hz) { g_between_expected.store(hz > 60.5 ? static_cast<uint8_t>(InterpolationCadence::pictures(hz)) : uint8_t{0}, std::memory_order_relaxed); }
 std::atomic<bool> g_in_front{true};
 void renderer_set_in_front(bool in_front) { g_in_front.store(in_front, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
@@ -7177,11 +7176,15 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     width = std::max(1u, width / decimate);
     height = std::max(1u, height / decimate);
     const host::Gpu& gpu = *r.gpu;
-    const double hz = between_hz(r);
-    const unsigned slots = r.no_between ? 3 : hz > 120.5 ? 12 : hz > 60.5 || r.fsr3.fg ? 6 : 3;
-    if (r.next_frame >= slots) r.next_frame = 0;
-    const int index = static_cast<int>(r.next_frame);
-    r.next_frame = (r.next_frame + 1) % slots;
+    // (Where there is no memory for more, the oldest there is.)
+    std::array<uint64_t, std::tuple_size_v<decltype(r.frames)>> made;
+    size_t there = 0;
+    for (size_t i = 0; i < made.size(); ++i) {
+        made[i] = r.frames[i].flip;
+        if (r.frames[i].image.image && there == i) ++there;
+    }
+    const size_t kept = r.no_between ? std::max<size_t>(there, InterpolationCadence::kFlipsKept) : made.size();
+    const int index = static_cast<int>(InterpolationCadence::next_picture(std::span<const uint64_t>(made.data(), kept), r.flips));
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
     const bool resize = f.image.image && (f.image.width != width || f.image.height != height);
     // Publish the aspect and raster height with the image, even when its dimensions are unchanged.
@@ -7203,7 +7206,7 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
         } else if (r.scale == 1) {
             // (Those past the three the game's own pictures take turns in are for the pictures between: done without.)
             if (!host::Image::try_create(f.image, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) {
-                no_pictures_between(r), r.fsr3.fg_no_memory = true, r.next_frame = 0;
+                no_pictures_between(r), r.fsr3.fg_no_memory = true;
                 return -1;
             }
         } else if (!host::Image::try_create(f.image, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) {
@@ -7265,7 +7268,11 @@ static void between_turn(Renderer& r) {
     if (off && (players || let_go)) r.no_between = false;
     // (The window shows one of the last few flips', so those pictures go a second later.)
     constexpr uint64_t kShownNoMore = 60;
-    if (!let_go && (!r.frames_back || r.flips < r.frames_back)) return;
+    // (And those a display of a higher rate had, once not used for five seconds. Not while there are none between for a while only.)
+    bool idle = false;
+    if (!off && r.flips % 64 == 0)
+        for (size_t i = InterpolationCadence::kFlipsKept; i < r.frames.size(); ++i) idle = idle || (r.frames[i].image.image && r.flips - r.frames[i].flip > OffFor::kFlips);
+    if (!let_go && !idle && (!r.frames_back || r.flips < r.frames_back)) return;
     renderer_flush("the pictures between the game's let go of");
     for (Renderer::Batch& b : r.batches) finish_batch(r, b);
     bool waiting = false;
@@ -7386,12 +7393,14 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines, decimate, surface.layer);
         submit_flip_commands(r);
     }
+    const bool unshown = !generating && r.replay_matched && extra_count != 0 && extra_count == samples.count && !samples.native;
+    if (index >= 0) r.frames[static_cast<size_t>(index)].flip = InterpolationCadence::kept_from(r.flips, !unshown);
     if (index < 0) return false;  // (from guest memory this once, and the next at a size there is memory for)
     for (size_t i = 0; i < extra_count; ++i) present_frame(extra[i]);
     if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
     Frame native{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)};
     if (generating) native.paced = extra_count != 0;
-    else native.paced = r.replay_matched, native.lead = lead, native.between_samples = extra_count != 0 && extra_count == samples.count && !samples.native;
+    else native.paced = r.replay_matched, native.lead = lead, native.between_samples = unshown;
     present_frame(native);
     return true;
 }

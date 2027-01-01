@@ -5,6 +5,7 @@
 // player's own) as the argument: where its cameras' constants are.
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -18,9 +19,11 @@
 #include "elf.hpp"
 #include "graphics_care.hpp"
 #include "heap_guard.hpp"
+#include "interpolation_cadence.hpp"
 #include "hud_groups.hpp"
 #include "left_out.hpp"
 #include "picture_memory.hpp"
+#include "picture_schedule.hpp"
 #include "render_formats.hpp"
 #include "renderer_pipelines.hpp"
 #include "spare_memory.hpp"
@@ -350,6 +353,58 @@ void short_memory() {
     using enum rr7::MemoryStep;
     check(rr7::memory_step(0, true) == none && rr7::memory_step(1, true) == textures && rr7::memory_step(4, true) == textures && rr7::memory_step(5, true) == smaller &&
               rr7::memory_step(5, false) == say && rr7::memory_step(6, false) == none, "textures first, then the picture's size, or said once");
+    // The pictures kept for the window, at a display's rates, changing from one to another, with the game's frames early and late: none is
+    // made where one is that is shown or still to be.
+    {
+        using Cadence = rr7::InterpolationCadence;
+        using Clock = std::chrono::steady_clock;
+        check(Cadence::pictures(60) == 3 && Cadence::pictures(90) == 6 && Cadence::pictures(119.88) == 6 && Cadence::pictures(144) == 9 && Cadence::pictures(165) == 10 &&
+                  Cadence::pictures(240) == 12 && Cadence::pictures(360) == 12, "as many pictures as three flips show, and one that isn't shown");
+        const auto at = [](double flips) { return Clock::time_point{} + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(flips * 16.683)); };
+        std::array<uint64_t, 12> made{};
+        Cadence cadence;
+        rr7::PictureSchedule<size_t> schedule;
+        size_t shown = 99, highest = 0;
+        bool over = false, more = false;
+        uint64_t flip = 0, made_in_all = 0;
+        for (const double hz : {144.0, 165.0, 240.0, 120.0, 240.0, 60.0, 240.0, 75.0, 144.0, 90.0, 240.0, 144.0}) {
+            for (uint32_t n = 0; n < 200; ++n) {
+                ++flip, highest = n < 3 ? 0 : highest;
+                // (A flip up to a fifth of a frame early or late; its pictures are made from half a frame before it on.)
+                const double when = static_cast<double>(flip) + 0.2 * std::sin(static_cast<double>(flip) * 1.7);
+                schedule.take_due(at(when - 0.5), [&](size_t picture) { shown = picture; });
+                const auto take = [&](bool kept) {
+                    const size_t picture = Cadence::next_picture(made, flip);
+                    over = over || picture == shown;
+                    auto waiting = schedule;
+                    waiting.take_due(Clock::time_point::max(), [&](size_t other) { over = over || other == picture; });
+                    made[picture] = Cadence::kept_from(flip, kept), highest = std::max(highest, picture), ++made_in_all;
+                    return picture;
+                };
+                const auto samples = cadence.next(hz);
+                std::array<size_t, Cadence::kMaxExtraFrames> between{};
+                for (size_t i = 0; i < samples.count; ++i) between[i] = take(true);
+                const size_t game = take(samples.native || !samples.count);
+                const double lead = double{Cadence::lead(hz)};
+                schedule.take_due(at(when), [&](size_t picture) { shown = picture; });
+                const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(16683));
+                if (samples.count) {
+                    for (size_t i = 0; i < samples.count; ++i) schedule.add(between[i], at(when), period, double{samples.phases[i]}, lead);
+                    if (samples.native) schedule.add(game, at(when), period, 1.0, lead);
+                } else if (hz > 60.5) {
+                    schedule.add(game, at(when), period, 1.0, lead);
+                } else {
+                    schedule.clear(), shown = game;
+                }
+            }
+            more = more || highest + 1 > Cadence::pictures(hz);
+        }
+        check(!over && made_in_all > 5000, "a picture shown or still to be shown is never drawn over");
+        check(!more, "and no more are used than a rate takes");
+        rr7::PictureExtras at_144, at_240;
+        at_144.between = 9, at_240.between = 12;
+        check(rr7::picture_bytes(4, 1.0f, at_240) - rr7::picture_bytes(4, 1.0f, at_144) == uint64_t{3} * 7680 * 4320 * 4, "the memory reckoned is that of the pictures there are");
+    }
     rr7::OffFor off;
     uint32_t turns = 0;
     for (int i = 0; i < 1000; ++i) turns += off.turn(true);

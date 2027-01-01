@@ -9,7 +9,7 @@ namespace rr7 {
 // What takes graphics memory by the picture's size beside the game's own surfaces.
 struct PictureExtras {
     bool fsr3 = false, frame_generation = false;
-    uint8_t between = 0;  // the pictures drawn between the game's: 1 for a display up to 120 Hz, 2 above
+    uint8_t between = 0;  // with pictures drawn between the game's: how many are kept for the window (InterpolationCadence::pictures); 0 without
     bool operator==(const PictureExtras&) const = default;
 };
 struct GraphicsMemory {
@@ -43,7 +43,7 @@ constexpr GraphicsMemory graphics_memory_of(std::span<const MemoryHeap> heaps, b
 // The surfaces' images, the frames kept for the window and FSR 3's, at `scale` times 1920 by 1080 each way, `wide` times wider.
 constexpr uint64_t picture_bytes(uint32_t scale, float wide, const PictureExtras& extras) {
     const double pixels = 1920.0 * 1080.0 * scale * scale * static_cast<double>(wide);
-    return static_cast<uint64_t>(pixels * (40.0 + (extras.fsr3 ? 60.0 : 0.0) + (extras.frame_generation ? 60.0 : 0.0) + (extras.between ? extras.between == 1 ? 36.0 : 60.0 : 0.0)));
+    return static_cast<uint64_t>(pixels * (40.0 + (extras.fsr3 ? 60.0 : 0.0) + (extras.frame_generation ? 60.0 : 0.0) + (extras.between ? 24.0 + 4.0 * (extras.between - 3) : 0.0)));
 }
 // The most, up to `asked` and at least 1, that the memory holds. `held`: what the picture there is now has of it, given back for the
 // new one. A part is left for what the game loads: more before it has drawn anything (`first`).

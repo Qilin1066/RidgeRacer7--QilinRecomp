@@ -90,7 +90,9 @@ the game again first, recompiling only what changed. Leave the game folder
 where it is: the game reads its files from it while you play.
 
 The game's output is in work/run.log and work/run-errors.log, and the
-build's in work/build.log. Send them when reporting a problem.
+build's in work/build.log. To report a problem, press "Save a report" (on the
+More page, or where a build or the game failed): it packs them into one file,
+without your account's name.
 
 Needs: a 64-bit Linux on x86-64 (the linux-x86_64 download; a processor
 with SSSE3) with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or

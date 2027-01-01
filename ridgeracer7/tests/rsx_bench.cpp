@@ -3264,6 +3264,26 @@ bool verify_short_memory(rr7::RsxState& s, uint32_t bytes, qilin::host::Gpu& gpu
             if (const int kept = pictures(hz, 24); kept != most || early)
                 return std::fprintf(stderr, "at %.0f Hz %d pictures are kept for the window, not %d%s\n", hz, kept, most, early ? ", and one still to be shown is drawn over" : ""), false;
         static_cast<void>(pictures(240, 24));
+        // (None of a flip's pictures waits for the GPU to have finished the one before: for no fence of the last three
+        // submissions. At most two flips' worth are in flight.)
+        {
+            static std::vector<VkFence> submitted;
+            static unsigned soon;
+            submitted.clear(), soon = 0;
+            const auto submit = vkQueueSubmit;
+            const auto wait = vkWaitForFences;
+            static PFN_vkQueueSubmit submit_as;
+            static PFN_vkWaitForFences wait_as;
+            submit_as = submit, wait_as = wait;
+            vkQueueSubmit = [](VkQueue to, uint32_t n, const VkSubmitInfo* submits, VkFence fence) { return submitted.push_back(fence), submit_as(to, n, submits, fence); };
+            vkWaitForFences = [](VkDevice device, uint32_t n, const VkFence* fences, VkBool32 all, uint64_t timeout) {
+                for (size_t i = submitted.size(); i && i + 3 > submitted.size(); --i) soon += submitted[i - 1] == fences[0];
+                return wait_as(device, n, fences, all, timeout);
+            };
+            static_cast<void>(pictures(240, 24));
+            vkQueueSubmit = submit, vkWaitForFences = wait;
+            if (submitted.size() < 24 * 4 || soon) return std::fprintf(stderr, "%u of %zu submissions of flips with pictures between were waited for at once\n", soon, submitted.size()), false;
+        }
         const size_t high = had();
         static_cast<void>(pictures(120, 400));
         if (had() > high - 6) return std::fprintf(stderr, "a lower rate keeps the pictures a higher one had: %zu pieces of memory, %zu before\n", had(), high), false;

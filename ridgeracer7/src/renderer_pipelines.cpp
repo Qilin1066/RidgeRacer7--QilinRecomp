@@ -137,10 +137,8 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     const float min_lod = s.mip ? s.min_lod : 0.0f;
     const float max_lod = s.mip ? std::max(s.min_lod, s.max_lod) : 0.25f;
     const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
-    // Mip counts belong to the image view. The border's colour counts in every mode made CLAMP_TO_BORDER, not only
-    // BORDER (4): by that one alone, a texture with CLAMP was given the sampler, and the border, of another.
-    const bool bordered = std::ranges::any_of(s.wrap, [](uint32_t mode) { return address_mode(mode) == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; });
-    const uint32_t border = bordered ? s.border : 0;
+    // Mip counts belong to the image view. The sampler uses a border colour only in border clamp mode.
+    const uint32_t border = s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4 ? s.border : 0;
     // Magnification and minification use one bit each, mip mode uses two, and each wrap mode uses three.
     const uint32_t modes = s.mag | (s.min << 1) | (s.mip << 2) | (s.wrap[0] << 4) | (s.wrap[1] << 7) | (s.wrap[2] << 10);
     const std::array<uint32_t, 6> key{modes, std::bit_cast<uint32_t>(bias), std::bit_cast<uint32_t>(min_lod),
@@ -160,7 +158,8 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     info.maxAnisotropy = anisotropy;
     // (Every mode drawn with the border, not only BORDER (4): CLAMP and the mirror-once ones are made CLAMP_TO_BORDER too
     // (address_mode), and were drawn with transparent black whatever the game's border colour.)
-    if (bordered) {
+    if (info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || info.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+        info.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
         // The border colour (A, R, G, B): Vulkan's three standard ones are taken.
         switch (s.border) {
         case 0x00000000u: info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK; break;

@@ -374,14 +374,18 @@ void short_memory() {
         std::array<uint64_t, 12> made{};
         Cadence cadence;
         rr7::PictureSchedule<size_t> schedule;
+        rr7::FlipPeriod flips;
+        double turn = 0;
         size_t shown = 99, highest = 0;
         bool over = false, more = false;
         uint64_t flip = 0, made_in_all = 0;
         for (const double hz : {144.0, 165.0, 240.0, 120.0, 240.0, 60.0, 240.0, 75.0, 144.0, 90.0, 240.0, 144.0}) {
             for (uint32_t n = 0; n < 200; ++n) {
                 ++flip, highest = n < 3 ? 0 : highest;
-                // (A flip up to a fifth of a frame early or late; its pictures are made from half a frame before it on.)
-                const double when = static_cast<double>(flip) + 0.2 * std::sin(static_cast<double>(flip) * 1.7);
+                // (A flip up to a fifth of a frame early or late; its pictures are made from half a frame before it on. Some forty at
+                // half the rate, as a film's, and back.)
+                turn += n >= 80 && n < 120 ? 2 : 1;
+                const double when = turn + 0.2 * std::sin(static_cast<double>(flip) * 1.7);
                 schedule.take_due(at(when - 0.5), [&](size_t picture) { shown = picture; });
                 const auto take = [&](bool kept) {
                     const size_t picture = Cadence::next_picture(made, flip);
@@ -397,7 +401,8 @@ void short_memory() {
                 const size_t game = take(samples.native || !samples.count);
                 const double lead = double{Cadence::lead(hz)};
                 schedule.take_due(at(when), [&](size_t picture) { shown = picture; });
-                const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(16683));
+                flips.flip(at(when));
+                const auto period = flips.period();
                 if (samples.count) {
                     for (size_t i = 0; i < samples.count; ++i) schedule.add(between[i], at(when), period, double{samples.phases[i]}, lead);
                     if (samples.native) schedule.add(game, at(when), period, 1.0, lead);

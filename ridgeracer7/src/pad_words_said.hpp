@@ -41,6 +41,7 @@ inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool spl
 
 // The controllers that went, each told of only once it has been away for a second: Steam Input takes its own away and makes it
 // anew (another layout chosen, a Deck's dock), and nobody pulled anything out. Back later, what was said of it is over.
+// With the setting that pauses, the game pauses at once, and stays so until the menu is closed.
 class PadsAway {
 public:
     static constexpr uint64_t kSoonMs = 1000;
@@ -64,8 +65,9 @@ public:
     std::vector<PadWords> due(uint64_t now_ms, bool pause, bool split, bool others) {
         std::vector<PadWords> out;
         for (Away& a : away_) {
-            if (a.said || now_ms - a.since < kSoonMs) continue;
+            if (a.said) continue;
             PadWords words = a.text.empty() ? pad_words(a.news, pause, split, others) : PadWords{a.text, false};
+            if (!words.pauses && now_ms - a.since < kSoonMs) continue;  // (a pause doesn't wait: a car without a driver for a second is a lost race)
             a.said = true;
             // (The paused one stays until the menu is closed: it says to do so.)
             a.text = words.pauses ? "" : words.text;

@@ -7,6 +7,7 @@
 #include "../src/menu.cpp"
 
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 

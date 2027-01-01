@@ -307,6 +307,14 @@ int main() {
         d.set_wheel("", 50);
         settle();
         check(x > 0.99f, "with half of its turn for full lock: all of it");
+        // The page that tests the controllers: what the game is given, not what SDL's layout says.
+        const auto tested = [&] {
+            for (const h::PadShown& one : d.pads_shown())
+                if (one.id == id) return one;
+            return h::PadShown{};
+        };
+        check(SDL_GetGamepadAxis(SDL_GetGamepadFromID(id), SDL_GAMEPAD_AXIS_LEFTX) < 17000 && tested().x[0] > 0.99f, "and the test page shows full lock, not half");
+        check(tested().wheel && tested().ring == 0, "with no dead zone round it");
         check(d.menu_pads().empty() && d.pads_used_within(60000) && d.last_pad() == id, "it doesn't move about the menu");
         // Shown by the player: the third axis is the gas, the first the brake.
         d.learn_pedals(true);
@@ -321,6 +329,8 @@ int main() {
         SDL_SetJoystickVirtualAxis(w, 3, -32768);
         settle();
         check(gas > 0.99f && brake == 0, "the pedal shown first is the gas now");
+        check(SDL_GetGamepadAxis(SDL_GetGamepadFromID(id), SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) == 0 && tested().bars[1] > 0.99f && tested().bars[0] == 0,
+              "and the test page shows it, where SDL's layout has nothing");
         SDL_CloseJoystick(w);
         SDL_DetachVirtualJoystick(id);
         d.poll();

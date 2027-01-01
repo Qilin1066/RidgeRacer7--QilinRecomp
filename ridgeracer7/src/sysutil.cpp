@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "computer_time_zone.hpp"
 #include "kernel.hpp"
 #include "renderer.hpp"
 #include "settings.hpp"
@@ -60,8 +61,8 @@ void cellSysutilGetSystemParamInt(Cpu& c) {
     case kEnterButton: value = console_settings().enter_button; break;
     case kDateFormat: value = g_settings.date_format; break;
     case kTimeFormat: value = g_settings.time_format; break;
-    case kTimeZone: value = console_settings().time_zone; break;
-    case kSummerTime: value = g_settings.summer_time; break;
+    case kTimeZone: value = console_time_zone_minutes(); break;
+    case kSummerTime: value = console_summer_time_minutes() ? 1 : 0; break;
     case kParentalLevel: value = g_settings.parental_level; break;
     case kRestrictLevelZero:
     case kHasNetworkAccount: value = 0; break;
@@ -368,9 +369,15 @@ constexpr NativeImport kImports[] = {
 
 }  // namespace
 
-int32_t console_time_zone_minutes() { return console_settings().time_zone; }
+int32_t console_time_zone_minutes() {
+    const int32_t set = console_settings().time_zone;
+    return set == kComputerTimeZone ? computer_time_zone().standard : set;
+}
 // (SUMMERTIME is 0 or 1, as cellSysutilGetSystemParamInt gives it: on, the clock is an hour ahead, not a minute.)
-int32_t console_summer_time_minutes() { return g_settings.summer_time ? 60 : 0; }
+int32_t console_summer_time_minutes() {
+    if (console_settings().time_zone == kComputerTimeZone) return computer_time_zone().summer;
+    return g_settings.summer_time ? 60 : 0;
+}
 
 uint64_t take_dialog(std::string& text, uint32_t& buttons) {
     const std::lock_guard lock(g_callbacks_mutex);

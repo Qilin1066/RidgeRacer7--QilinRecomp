@@ -54,12 +54,14 @@
 #include "test_driver.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
+#include "pad_words_said.hpp"
 #include "pause.hpp"
 #include "phone.hpp"
 #include "read_ahead.hpp"
 #include "save_files.hpp"
 #include "save_screens.hpp"
 #include "settings.hpp"
+#include "sound_calls.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/capture.hpp"
@@ -1477,7 +1479,7 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)
     bool away = false;                          // (pause_unfocused holds the game)
 #endif
-    unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
+    bool was_split = false;                     // two play
     while (display.poll() && !qilin::host::quit_requested()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         rr7::clock_beat();
@@ -1497,10 +1499,11 @@ int main(int argc, char** argv) {
 #endif
         }
 #endif
-        if (const unsigned pads = display.pad_count(); pads != pads_there) {
-            if (pads < pads_there && !quiet && settings.pause_on_disconnect)
-                menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu.");
-            pads_there = pads;
+        for (const qilin::host::PadNews& news : display.take_pad_news()) {
+            const rr7::PadWords said = rr7::pad_words(news, settings.pause_on_disconnect && !quiet, was_split);
+            if (said.text.empty() || quiet) continue;
+            if (said.pauses) menu.pause_for(said.text);
+            else menu.notify(said.text, 8000);
         }
 #if defined(QILIN_IOS) || defined(__ANDROID__)
         if (display.take_low_memory()) rr7::renderer_low_memory();
@@ -1585,7 +1588,9 @@ int main(int argc, char** argv) {
             published_volume = volume;
         }
         rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
+        rr7::set_audio_device(settings.sound_device);
         display.set_stick_deadzone(settings.stick_deadzone);
+        display.set_wheel(settings.wheel_pedals, settings.wheel_turn);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
@@ -1594,6 +1599,8 @@ int main(int argc, char** argv) {
         // setting stays the player's: another program may have taken the memory, and is gone at the next start.
         if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) menu.notify(no_memory_for_it(lowered));
         if (const uint32_t instead = rr7::renderer_take_refused_scale()) menu.notify(no_memory_for_it(instead));
+        if (rr7::renderer_take_lowered_width()) menu.notify("The graphics card's memory doesn't hold the wide picture. The game draws 16:9 now.");
+        if (rr7::renderer_take_fsr3_given_up()) menu.notify("FSR 3 is off until the next start: the graphics card couldn't run it.");
         rr7::renderer_set_in_front(quiet || display.focused());
         // Another shape of the picture, by the setting or as the window goes to another monitor: the renderer's from its next
         // flip, and the game's cameras' as soon as it is so.
@@ -1724,7 +1731,6 @@ int main(int argc, char** argv) {
             static rr7::TwoPlay two_play;
             const rr7::TwoPlay::Now players = two_play.look(rr7::two_players_now(), settings.second_player, second_there, first_away);
             const bool split = players.split;
-            static bool was_split = false;
             if (players.changed) let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
             if (split != was_split) {
                 was_split = split;

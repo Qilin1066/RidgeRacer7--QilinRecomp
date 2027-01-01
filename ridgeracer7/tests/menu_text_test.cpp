@@ -250,10 +250,10 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     for (const Literal& each : literals(source(folder / "pad_words_said.hpp")))
         if (!each.before.ends_with("#include ") && has_words(each.text) && !covered(each.text) && !in_a_phrase(with_places(each.text)))
             fail("no phrase for pad_words_said.hpp line " + std::to_string(each.line) + ": " + each.text);
-    // The notices the main loop says through the menu.
+    // The notices the main loop says through the menu (those it also takes back have a name: ..._text).
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
-            if ((each.before.ends_with("notify(") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
+            if ((each.before.ends_with("notify(") || std::string_view(each.before).substr(0, each.before.find_last_not_of(' ') + 1).ends_with("_text =") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
                  (each.before.ends_with("settings_problems.push_back(") && each.text.starts_with("This "))) && !covered(each.text) && !in_a_phrase(with_places(each.text))) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)

@@ -181,7 +181,7 @@ struct Settings {
     bool night_mode = false;          // loud moments quieter, quiet ones louder
     int balance = 0;                  // -100 (left only) to 100 (right only)
     bool mute_unfocused = false;      // silent while another window has the keyboard
-    std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
+    std::string sound_device;         // the playback device by its name; empty: the system's default
     unsigned sound_extra_ms = 0;      // sound kept queued for the device beyond the usual, 0 to kSoundExtraMost
     // [controls]
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged

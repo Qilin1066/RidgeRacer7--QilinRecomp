@@ -59,6 +59,7 @@
 #include "qilin/host/audio_cushion.hpp"
 #include "qilin/host/audio_pacer.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "sound_calls.hpp"
 #include "test_sound.hpp"
 
@@ -193,6 +194,7 @@ TakenBlock take_blocks(std::array<double, kBlockSamples * 2>& mix) {
 }
 
 void mixer() {
+    qilin::rt::name_this_thread("sound mixer");
     using Clock = std::chrono::steady_clock;
     const auto now_ns = [] { return int64_t{std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()}; };
     if (!qilin::host::set_audio_thread_priority(qilin::host::AudioThread::mixer))

@@ -89,6 +89,13 @@ int main() {
     check(call(get_int, {0x111, 4}) == 0 && rr7::load32(4) == 2, "language");
     check(last_write == std::pair<uint32_t, uint64_t>{4, 4}, "system integer query guards its output");
     check(call(get_int, {0x116, 4}) == 0 && rr7::load32(4) == uint32_t(-60), "time zone");
+    {
+        const int32_t was = std::exchange(console.time_zone, rr7::kComputerTimeZone);
+        const rr7::ComputerTimeZone here = rr7::computer_time_zone();
+        check(call(get_int, {0x116, 4}) == 0 && rr7::load32(4) == uint32_t(here.standard) && rr7::console_time_zone_minutes() == here.standard, "the computer's time zone");
+        check(call(get_int, {0x117, 4}) == 0 && rr7::load32(4) == (here.summer ? 1u : 0u) && rr7::console_summer_time_minutes() == here.summer, "and its summer time");
+        console.time_zone = was;
+    }
     check(call(get_int, {0x123, 4}) == 0 && rr7::load32(4) == 0, "parental restrictions");
     check(call(get_int, {0x141, 4}) == 0 && rr7::load32(4) == 0, "offline account flag");
     check(call(get_int, {0x000, 4}) == 0x8002b102 && call(get_int, {0x111, 0}) == 0x8002b102 &&

@@ -1015,7 +1015,7 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[sound]\n"
         "# How loud, 0 to 100; silent while another window has the keyboard (mute_unfocused); and the playback\n"
-        "# device, by name (empty: the system's default). The device from the next start.\n"
+        "# device, by name (empty: the system's default).\n"
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "# muted: no sound at all, the volume kept. mono: both ears hear both sides. night_mode: loud moments quieter and\n"

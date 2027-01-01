@@ -57,7 +57,7 @@ constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
 // The menu waits this long for the game's frames to stop (pause.hpp) before it opens over a game that hasn't (one
 // loading, say, with no flips to hold it at).
 constexpr uint64_t kPauseWaitMs = 1000;
-constexpr uint64_t kDisplayTrialMs = 15000;  // how long the window stays on a display nobody has said they see
+[[maybe_unused]] constexpr uint64_t kDisplayTrialMs = 15000;  // how long the window stays on a display nobody has said they see
 constexpr uint64_t kRestAfterMs = 700, kRestingMs = 250;  // an open menu left alone this long is drawn this rarely
 
 #if defined(QILIN_MENU_HANDHELD)
@@ -223,12 +223,6 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     // Every controller works the menu, not only the first one SDL lists (which can be a virtual pad, or a wheel's base).
     if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     if (!start_drawing()) return;
-    // A picture that is in the window already isn't presented again: the main loop waits for the game's next one. (With
-    // pictures between the game's, which are due by the clock, only a millisecond at a time.)
-    display.set_idle_wait([this](std::chrono::nanoseconds most) {
-        constexpr std::chrono::nanoseconds by_the_clock = std::chrono::milliseconds(1);
-        wait_for_flip(s_.interpolate ? std::min(most, by_the_clock) : most);
-    });
     display.set_event_hook([this](const void* e) { return handle(e); });
     display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
     ok_ = true;

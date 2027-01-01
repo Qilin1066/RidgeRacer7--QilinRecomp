@@ -27,6 +27,12 @@
 	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
+	<!-- Game Mode: fewer background tasks beside the game, and controllers answered sooner. The first key is for iOS 18, the
+	     second the one that replaces it from 26 on. -->
+	<key>GCSupportsGameMode</key>
+	<true/>
+	<key>LSSupportsGameMode</key>
+	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(QILIN_DISPLAY_NAME) QilinRecomp, All rights reserved. Built from your own copy of the game; no game data included.</string>
 	<!-- The Files app shows Documents (On My iPad, the game's name): the game's

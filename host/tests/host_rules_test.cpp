@@ -42,6 +42,9 @@ int main() {
             "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
         check(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7", "the controller, and neither keyboard nor mouse");
         check(listed_pads("").empty(), "an empty list");
+        check(pads[0].vendor == 0x045e && pads[0].product == 0x028e, "its maker's numbers");
+        check(!read_another_way(pads[0], {{0x046d, 0xc24f}}), "a wheel SDL reads says nothing of the controller it may not");
+        check(read_another_way(pads[0], {{0x045e, 0x028e}}) && read_another_way(pads[0], {{0x28de, 0x11ff}}), "read through another device, or given by Steam: it is there");
     }
     {
         // AMD's list: its types for finding faults have the properties asked for too, and may not be used without a feature.

@@ -107,6 +107,16 @@ final class DocumentTree {
         return DiscNeeds.problem(path -> has(resolver, tree, folder, path), image);
     }
 
+    // The game's folder in the one chosen (DiscNeeds.discFolder).
+    static String discFolder(ContentResolver resolver, Uri tree, String chosen) throws IOException {
+        List<String> inside = new ArrayList<>();
+        for (Entry entry : children(resolver, tree, chosen)) if (entry.folder && inside.size() < 200) inside.add(entry.id);
+        return DiscNeeds.discFolder(chosen, inside, folder -> {
+            stopIfAsked();
+            return has(resolver, tree, folder, "PS3_GAME");
+        });
+    }
+
     private static boolean has(ContentResolver resolver, Uri tree, String folder, String path) throws IOException {
         int slash = path.indexOf('/');
         String name = slash < 0 ? path : path.substring(0, slash);
@@ -132,6 +142,7 @@ final class DocumentTree {
             String at = pending.pop();
             if (!seen.add(at)) throw new IOException("A folder points back to one of its parents.");
             for (Entry entry : children(resolver, tree, at)) {
+                if (at.equals(folder) && DiscNeeds.leftOut("", entry.name)) continue;
                 if (entry.folder) pending.push(entry.id);
                 else all += Math.max(entry.size, 0);
             }
@@ -152,6 +163,7 @@ final class DocumentTree {
             Folder at = pending.pop();
             if (!seen.add(at.id)) throw new IOException("A folder points back to one of its parents: " + at.path.getFileName());
             List<Entry> entries = children(resolver, tree, at.id);
+            entries.removeIf(entry -> DiscNeeds.leftOut(at.place, entry.name));
             Set<String> names = new HashSet<>();
             for (Entry entry : entries)
                 if (!names.add(DiscNeeds.name(at.place, entry.name))) throw new IOException("The chosen folder contains two entries named " + entry.name + ".");

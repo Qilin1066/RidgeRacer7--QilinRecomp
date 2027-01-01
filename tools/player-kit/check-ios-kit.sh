@@ -83,6 +83,9 @@ build_app() {  # <kit> <sdk> <destination> <name>
     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" = "$TITLE" ] || fail "CFBundleDisplayName"
     [ "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$plist")" = true ] || fail "UIFileSharingEnabled"
     [ "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$plist")" = 16.0 ] || fail "MinimumOSVersion"
+    for key in GCSupportsGameMode LSSupportsGameMode; do
+        [ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist")" = true ] || fail "$key"
+    done
     /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons' "$plist" >/dev/null 2>&1 || fail "no icon in the app"
     [ -f "$app/Assets.car" ] || fail "no Assets.car (the icon)"
     otool -L "$app/$EXE"

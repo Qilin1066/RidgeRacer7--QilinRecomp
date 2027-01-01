@@ -145,6 +145,31 @@ int main() {
     rr7::answer_dialog(second, 1);
     check(call(poll) == 0 && callbacks.size() == 4 && callbacks.back()[2] == 2, "reply dispatched once");
 
+    {
+        // Drawn over the picture, where a controller answers it: then no message box is asked for.
+        rr7::SystemDialog drawn;
+        const size_t so_far = callbacks.size();
+        check(!rr7::system_dialog(drawn), "no dialog to draw");
+        rr7::system_dialog_drawn(true);
+        check(call(open, {0x10, 300, 200, 12}) == 0 && !rr7::take_dialog(text, buttons), "drawn: the message box gets none");
+        check(rr7::system_dialog(drawn) && drawn.id && drawn.text == "OK?" && drawn.yes_no && rr7::system_dialog(drawn), "there until it is answered");
+        rr7::answer_dialog(drawn.id, 3);
+        check(!rr7::system_dialog(drawn) && call(poll) == 0 && callbacks.size() == so_far + 1 && callbacks.back()[2] == 3, "backed out of: the game is told once");
+        check(call(open, {0x20, 300, 200, 12}) == 0 && rr7::system_dialog(drawn) && !drawn.yes_no, "the next, with OK alone");
+        check(call(close) == 0 && !rr7::system_dialog(drawn) && call(poll) == 0 && callbacks.size() == so_far + 2, "taken away by the game: gone from the picture");
+        check(call(open, {0x20, 300, 200, 12}) == 0 && rr7::system_dialog(drawn), "a third");
+        rr7::system_dialog_drawn(false);
+        const uint64_t left = rr7::take_dialog(text, buttons);
+        check(!rr7::system_dialog(drawn) && left == drawn.id, "the menu gone: the message box has it");
+        rr7::system_dialog_drawn(true);
+        check(!rr7::system_dialog(drawn) || drawn.id != left, "one the message box shows isn't drawn too");
+        rr7::system_dialog_drawn(false);
+        check(!rr7::take_dialog(text, buttons), "nor asked for twice");
+        rr7::answer_dialog(left, 1);
+        check(call(poll) == 0 && callbacks.size() == so_far + 3 && callbacks.back()[2] == 1, "and its answer counts");
+        callbacks.resize(so_far);
+    }
+
     constexpr auto net_init = "cellNetCtlInit", net_term = "cellNetCtlTerm", net_state = "cellNetCtlGetState",
                    net_info = "cellNetCtlGetInfo", net_nat = "cellNetCtlGetNatInfo",
                    add_handler = "cellNetCtlAddHandler", del_handler = "cellNetCtlDelHandler",

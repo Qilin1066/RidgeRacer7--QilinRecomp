@@ -57,6 +57,13 @@ final class CopyMarks {
         }
     }
 
+    // The folder chosen in Android's picker, of a copy's `from` (a folder in it can be the game's: of()).
+    static String of(String chosen, String folder) { return folder == null ? chosen : chosen + "#" + folder; }
+    static String chosen(String from) {
+        int end = from == null ? -1 : from.indexOf('#');
+        return end < 0 ? from : from.substring(0, end);
+    }
+
     void begin() throws IOException {
         if (!goesOn) {
             Files.deleteIfExists(file);

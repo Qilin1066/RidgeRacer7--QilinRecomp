@@ -9,13 +9,18 @@
 //   the second pedal (brake)         the left trigger
 //   buttons 0 to 3                   south, east, west, north (A, B, X, Y by position)
 //   buttons 4 and 5 (the paddles)    the right and the left shoulder
+//   buttons 6 and 7                  the right and the left trigger, all the way (wheel_button; the pedals aren't them)
 //   buttons 8 and 9                  back and start
+//   buttons 10 and 11                the right and the left stick, pressed in
+//   buttons 12 to 17                 a pad's paddles, Share and touchpad, for the settings to bind
 //   the first hat                    the D-pad
 //
 // A pedal rests at one end of its axis: one resting at the top is read the
 // other way up. Pedals sharing one axis (the gas one way, the brake the
 // other, resting in the middle) are its two halves. A wheel's inputs can be
 // bound again in the settings like any pad's.
+//
+// Where its pedals are is seen better than a line of SDL's can say: wheel_pedals.hpp.
 //
 // No SDL here: wheel_test.cpp checks the layouts made.
 #pragma once
@@ -48,9 +53,10 @@ inline std::string wheel_mapping(const std::string& guid, const std::string& nam
     if (found > 0) line += "righttrigger:" + pedal(pedals[0]) + ",";
     if (found > 1) line += "lefttrigger:" + pedal(pedals[1]) + ",";
     if (found == 0 && axes > 1) line += "righttrigger:-a1,lefttrigger:+a1,";  // one axis, resting in the middle: both pedals
-    static constexpr const char* kButtons[] = {"a", "b", "x", "y", "rightshoulder", "leftshoulder", nullptr, nullptr, "back", "start"};
+    static constexpr const char* kButtons[] = {"a", "b", "x", "y", "rightshoulder", "leftshoulder", "misc3", "misc2", "back", "start",
+                                               "rightstick", "leftstick", "paddle1", "paddle2", "paddle3", "paddle4", "misc1", "touchpad"};
     for (int b = 0; b < buttons && b < int(std::size(kButtons)); ++b)
-        if (kButtons[b]) line += std::string(kButtons[b]) + ":b" + std::to_string(b) + ",";
+        line += std::string(kButtons[b]) + ":b" + std::to_string(b) + ",";
     if (hats > 0) line += "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,";
     return line;
 }

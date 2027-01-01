@@ -98,14 +98,17 @@ public final class LauncherActivity extends Activity {
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
-            if (workStatus == null) pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT);
+            if (workStatus == null) pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), IMPORT);
         });
         play = new Button(this); play.setText(Say.it(this, "Play")); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (workStatus != null) return;
             File disc = gameFolder(this);
             if (!DiscImport.complete(disc.toPath())) {
-                update();
+                Uri rest = unfinished();
+                if (rest != null) transfer(IMPORT, rest);
+                else update();
                 return;
             }
             if (DeviceBuild.ready(this, disc)) {
@@ -122,7 +125,8 @@ public final class LauncherActivity extends Activity {
         help.setOnClickListener(v -> message("Playing Ridge Racer 7",
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
             + "dev_flash fonts. On a PC, this project's launcher makes the whole folder from your disc image or disc folder and your RPCS3: "
-            + "copy that folder to this device. Import that folder here. Play it by touch or with a game controller."));
+            + "copy that folder to this device. Import that folder here. Play it by touch or with a game controller.\n\nAndroid lets no app use the Download folder itself, or the top of a "
+            + "memory card: put the game's folder in them, and choose that one."));
         log = new Button(this); log.setText(Say.it(this, "Save troubleshooting log")); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> chooseLog());
         backUp = new Button(this); backUp.setText(Say.it(this, "Back up saves")); backUp.setAllCaps(false); view.addView(backUp);
@@ -217,7 +221,8 @@ public final class LauncherActivity extends Activity {
         android.content.SharedPreferences told = getSharedPreferences("launcher", MODE_PRIVATE);
         if (run.getTimestamp() <= told.getLong("exit", 0)) return;
         told.edit().putLong("exit", run.getTimestamp()).apply();
-        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
+        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance(),
+            ActivityManager.isLowMemoryKillReportSupported(), GameExit.left(getFilesDir(), run.getPid()));
         if (!text.isEmpty() && System.currentTimeMillis() - run.getTimestamp() < 10 * 60 * 1000) message("The game stopped", text);
     }
     private static void refresh() {
@@ -407,9 +412,36 @@ public final class LauncherActivity extends Activity {
         play.setEnabled(supported && imported);
         Path copy = discDestination(this).toPath();
         boolean begun = CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)) != null;
+        boolean goesOn = !imported && !away && begun && supported && unfinished() != null;
+        if (goesOn) {
+            play.setText(Say.it(this, "Go on copying"));
+            play.setEnabled(true);
+        }
         if (!imported && !away && begun && supported && resultStatus == null)
-            status.setText(Say.it(this, "Part of your disc is copied: choose the same folder again to go on"));
+            status.setText(Say.it(this, goesOn ? "Part of your disc is copied" : "Part of your disc is copied: choose the same folder again to go on"));
         remove.setVisibility(discs(this).stream().anyMatch(DiscImport::anything) ? android.view.View.VISIBLE : android.view.View.GONE);
+    }
+    // The folder of a copy that was cut off, where Android still lets the app read it; else null.
+    private Uri unfinished() {
+        Path copy = discDestination(this).toPath();
+        String chosen = CopyMarks.chosen(CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)));
+        if (chosen == null) return null;
+        for (android.content.UriPermission leave : getContentResolver().getPersistedUriPermissions())
+            if (leave.isReadPermission() && leave.getUri().toString().equals(chosen)) return leave.getUri();
+        return null;
+    }
+    // Kept while its copy isn't whole, so that the copy can go on without the folder being looked for and chosen again.
+    // (Android keeps a limited number of them for an app: every other one is given back.)
+    private static void keepLeave(Context context, Uri uri) {
+        android.content.ContentResolver resolver = context.getContentResolver();
+        for (android.content.UriPermission old : resolver.getPersistedUriPermissions())
+            if (!old.getUri().equals(uri)) resolver.releasePersistableUriPermission(old.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (uri == null) return;
+        try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            android.util.Log.w("QilinLauncher", "This folder's app lets it be read only once", e);  // (chosen again, then)
+        }
     }
     private void removeGame() {
         if (!beginWork("Removing the game…")) return;
@@ -499,15 +531,26 @@ public final class LauncherActivity extends Activity {
                     try {
                         try (OutputStream out = Files.newOutputStream(made.toPath())) { SaveBackup.write(home, out); }
                         try (OutputStream out = openOutput(context, uri)) { Files.copy(made.toPath(), out); }
+                        checkBackup(context, made.toPath(), uri);
                     } finally {
                         Files.deleteIfExists(made.toPath());
                     }
                     finishWork("Your saves are backed up. Keep a copy of the file somewhere other than this device.", null, null);
                 }
             } catch (Exception e) {
-                finishWork(null, back ? "Could not restore the saves" : "Could not back up the saves", String.valueOf(e.getMessage()));
+                finishWork(null, back ? "Could not restore the saves" : "Could not back up the saves", Room.explainSaves(e));
             }
         }, "saves").start();
+    }
+    private static void checkBackup(Context context, Path made, Uri uri) throws IOException {
+        boolean whole;
+        try (InputStream back = context.getContentResolver().openInputStream(uri)) {
+            whole = back == null || WholeCopy.same(made, back);
+        } catch (IOException | RuntimeException e) {
+            android.util.Log.w("QilinLauncher", "The backup can't be read back", e);  // (an app that only takes files: nothing is known)
+            return;
+        }
+        if (!whole) throw new IOException(WholeCopy.CUT);
     }
     private static OutputStream openOutput(Context context, Uri uri) throws IOException {
         // "wt" empties a file chosen over an old one; a provider that refuses that mode is given "w".
@@ -525,8 +568,12 @@ public final class LauncherActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == BACK_UP || request == RESTORE) { moveSaves(data.getData(), request == RESTORE); return; }
         if (request < IMPORT || request > EXPORT_PREVIOUS_GAME_LOG) return;
+        if (request == IMPORT && workStatus == null) keepLeave(this, data.getData());
+        transfer(request, data.getData());
+    }
+    // The disc copied from the folder `uri`, or a log written to it.
+    private void transfer(int request, Uri uri) {
         if (!beginWork(request == IMPORT ? "Copying the game…" : "Exporting log…")) return;
-        Uri uri = data.getData();
         Context context = getApplicationContext();
         File sourceLog = request == IMPORT ? null : logFile(request);
         CancellationSignal signal = new CancellationSignal();
@@ -535,12 +582,13 @@ public final class LauncherActivity extends Activity {
                 if (request == IMPORT) {
                     Path disc = discDestination(context).toPath();
                     Path temporary = DiscImport.importing(disc);
+                    progress("Looking through the folder…");
+                    String chosen = DocumentsContract.getTreeDocumentId(uri);
+                    String folder = DocumentTree.discFolder(context.getContentResolver(), uri, chosen);
                     // One that was cut off goes on from the files it has, if it is of the same folder.
-                    CopyMarks marks = new CopyMarks(DiscImport.marks(disc), uri.toString(), temporary);
+                    CopyMarks marks = new CopyMarks(DiscImport.marks(disc), CopyMarks.of(uri.toString(), folder.equals(chosen) ? null : folder), temporary);
                     boolean copied = false;
                     try {
-                        String folder = DocumentsContract.getTreeDocumentId(uri);
-                        progress("Looking through the folder…");
                         GameName.check(context.getContentResolver(), uri, folder, signal);
                         String needs = DocumentTree.needs(context.getContentResolver(), uri, folder);
                         if (needs != null) throw new IOException(needs);
@@ -563,6 +611,7 @@ public final class LauncherActivity extends Activity {
                         progress("Finishing the copy…");
                         DiscImport.publish(temporary, disc);
                         marks.discard();
+                        keepLeave(context, null);
                     } catch (Exception failure) {
                         // (Cut off part way: what is there is kept, for the same folder chosen again.)
                         if (!copied || stopped(failure)) throw failure;

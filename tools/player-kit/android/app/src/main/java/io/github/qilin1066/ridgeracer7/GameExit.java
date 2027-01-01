@@ -3,6 +3,10 @@ package io.github.qilin1066.ridgeracer7;
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -12,6 +16,31 @@ final class GameExit {
     private static final int RUNS = 5;
 
     private GameExit() {}
+
+    // The game's process is about to end itself, which Android records as a signal: noted, or it couldn't be told from
+    // Android ending it for want of memory on a phone that has no record of its own for that.
+    static void leaving(File home, int process) {
+        try {
+            Files.write(new File(home, "game.left").toPath(), String.valueOf(process).getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            android.util.Log.w("QilinLauncher", "The game's own end can't be noted", e);
+        }
+    }
+    static boolean left(File home, int process) {
+        try {
+            return new String(Files.readAllBytes(new File(home, "game.left").toPath()), StandardCharsets.US_ASCII).equals(String.valueOf(process));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    // `memoryTold`: this phone's Android records an end for want of memory as one (ActivityManager says whether it does).
+    // `left`: the game ended itself.
+    static String text(int reason, int status, int importance, boolean memoryTold, boolean left) {
+        // (SIGKILL, in front of the player, and not by the game: nothing else does that.)
+        boolean memory = reason == ApplicationExitInfo.REASON_SIGNALED && status == 9 && !memoryTold && !left;
+        return text(memory ? ApplicationExitInfo.REASON_LOW_MEMORY : reason, status, importance);
+    }
 
     // For the player; "" where there's nothing to say: the game was left (GameActivity ends its own process, which
     // Android records as a signal), or Android ended it while the player was elsewhere.

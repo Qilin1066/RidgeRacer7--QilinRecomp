@@ -98,6 +98,7 @@ void store64(uint32_t at, uint64_t value) {
 }
 bool pause_requested() { return paused.load() || quick_pause == QuickPause::requested; }
 std::atomic<bool> woken{false}, seen_closed{false}, seen_open{false};
+std::atomic<unsigned> holds{0};
 void wake_held(HoldPoint) { woken = true; }
 bool held_for(HoldPoint, std::chrono::milliseconds most) {
     if (quick_pause == QuickPause::requested) {
@@ -108,6 +109,7 @@ bool held_for(HoldPoint, std::chrono::milliseconds most) {
         return false;
     }
     parked = true;
+    ++holds;
     const auto until = std::chrono::steady_clock::now() + most;
     if (watched_output) (watched_output->playing() ? seen_open : seen_closed) = true;
     while (paused && !woken.exchange(false) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
@@ -181,7 +183,10 @@ int main(int argc, char** argv) {
         rr7::set_audio_output([]() -> std::unique_ptr<qilin::host::AudioOut> {
             throw std::runtime_error("test audio device refused to open");
         });
+        rr7::set_audio_rest_after(20);
         check(call("cellAudioInit") == 0 && wait_for([] { return parked.load(); }), "the mixer runs after host open throws");
+        std::this_thread::sleep_for(150ms);
+        check(rr7::holds < 10, "without an output a long pause is waited for, not looked at again and again");
         check(open(0, 2) == 0 && call("cellAudioPortStart", 0) == 0, "the guest can still start a clock-only port");
         live_queue = 5;
         check(call("cellAudioSetNotifyEventQueue", key) == 0, "register clock notifications after host failure");

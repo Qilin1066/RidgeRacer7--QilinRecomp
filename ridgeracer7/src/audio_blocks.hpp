@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -219,7 +220,7 @@ inline float fade_gain(size_t frame, size_t frames) {
     }
 }
 
-// In the place of a block that never came: from the last frame played down to silence (the next that comes is faded in).
+// From the last frame played down to silence (the next that comes is faded in).
 // Plain zeroes clicked at both their ends.
 inline void fade_from(int16_t left, int16_t right, int16_t* out, size_t frames) {
     for (size_t i = 0; i < frames; ++i) {
@@ -328,5 +329,32 @@ inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp 
 }
 
 #undef RR7_AUDIO_NEON
+
+// The blocks given to the card, one after another, and what is faded so that a gap among them doesn't click: where one
+// never came, the sound goes down to silence from where it was, if it still plays, and the next block comes up from it.
+class Joined {
+public:
+    // The next block, `mix` or (null) one that never came, into `out`. `playing`: the card still has sound queued. It has
+    // mostly run dry by the time a late block is given up, and a fade then would begin with a step of its own. Returns
+    // the samples clipped.
+    uint32_t next(const double* mix, int16_t* out, size_t frames, bool playing) {
+        if (!mix) {
+            if (!playing) silence();
+            fade_from(last_[0], last_[1], out, frames);
+            silence();
+            return 0;
+        }
+        const uint32_t clipped = to_s16(mix, out, frames, up_ ? 1 : 0);
+        up_ = false;
+        last_ = {out[2 * frames - 2], out[2 * frames - 1]};
+        return clipped;
+    }
+    // Silence comes before the next block (a pause, or the queue filled again after a stall).
+    void silence() { last_ = {}, up_ = true; }
+
+private:
+    std::array<int16_t, 2> last_{};  // the last frame played
+    bool up_ = false;
+};
 
 }  // namespace rr7::audio

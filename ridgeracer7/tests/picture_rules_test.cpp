@@ -382,11 +382,11 @@ void short_memory() {
         for (const double hz : {144.0, 165.0, 240.0, 120.0, 240.0, 60.0, 240.0, 75.0, 144.0, 90.0, 240.0, 144.0}) {
             for (uint32_t n = 0; n < 200; ++n) {
                 ++flip, highest = n < 3 ? 0 : highest;
-                // (A flip up to a fifth of a frame early or late; its pictures are made from half a frame before it on. Some forty at
+                // (A flip up to a fifth of a frame early or late; its pictures are made from a quarter of one before it on. Some forty at
                 // half the rate, as a film's, and back.)
                 turn += n >= 80 && n < 120 ? 2 : 1;
                 const double when = turn + 0.2 * std::sin(static_cast<double>(flip) * 1.7);
-                schedule.take_due(at(when - 0.5), [&](size_t picture) { shown = picture; });
+                schedule.take_due(at(when - 0.25), [&](size_t picture) { shown = picture; });
                 const auto take = [&](bool kept) {
                     const size_t picture = Cadence::next_picture(made, flip);
                     over = over || picture == shown;

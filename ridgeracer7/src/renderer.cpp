@@ -33,6 +33,7 @@
 #include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
 #endif
 
+#include "blit_down.hpp"
 #include "computer.hpp"
 #include "fault_retry.hpp"
 #include "texture_forms.hpp"
@@ -1161,6 +1162,7 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<RetiredTexture> retired_textures;
+    BlitDown blit_down;  // the pictures between a surface's and a texture much smaller (blit_down.hpp)
     // Textures' images let go as long unused (in no batch in flight, nor any set), destroyed a few at a flush.
     struct EvictedImage {
         host::Image image;
@@ -2071,6 +2073,11 @@ void destroy_evicted(Renderer& r, size_t most) {
         r.texture_pool.release(e.slot);
         r.evicted_images.pop_back();
     }
+}
+
+// The pictures for a blit in these steps, there or made now (those too small let go of once no batch in flight uses them).
+bool blit_by_halves(Renderer& r, const HalfSteps& steps) {
+    return r.blit_down.ready(*r.gpu, steps, [&](const host::Image& small) { r.retired_textures.push_back({small, {}, {}, r.flushes}); });
 }
 
 // The pools' blocks nothing is in, let go where memory is short (the RSX's thread only).
@@ -3425,6 +3432,7 @@ void take_size(Renderer& r) {
         for (auto& [key, e] : r.shadows) drop_images(r, e), e.shadow_replay = 0;
         r.cube_wanted = {}, r.cubes_made.clear();
         r.surface_pool.let_go(*r.gpu);
+        r.blit_down.let_go(*r.gpu);
         if ((fits.wide > 1.0f) != (r.wide > 1.0f)) {  // (each made for a wide picture, or for one never wide)
             for (const auto& [key, pipeline] : r.fsr3.motion_pipelines) vkDestroyPipeline(r.gpu->device, pipeline, nullptr);
             r.fsr3.motion_pipelines.clear();
@@ -5360,20 +5368,40 @@ bool fsr3_camera(const Fsr3State& f, std::array<float, 16>& rows) {
 
 // The scene's end: FSR 3 run on it (its colour, depth and motion) into the image of its surface's size, which replaces
 // the surface's picture; what is drawn on it after (the 2D) is drawn as it is, whole.
+// The scene, drawn smaller in its surface's corner and not to be made larger by FSR 3 after all, stretched over it (its image in
+// this layout, and left ready to draw to): the frame was shown with the race small in a corner of it.
+void fsr3_stretch_scene(Renderer& r, SurfaceEntry& colour, VkImageLayout is) {
+    const Fsr3State& f = r.fsr3;
+    VkImageLayout now = is;
+    const HalfSteps aside{1, {{{f.render_w, f.render_h}}}};
+    if ((f.render_w != f.out_w || f.render_h != f.out_h) && blit_by_halves(r, aside)) {
+        host::transition(r.cmd, colour.image.image, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        r.blit_down.stretch(r.cmd, colour.image.image, f.render_w, f.render_h, f.out_w, f.out_h);
+        now = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        colour.written = true, ++colour.version;
+        colour.add_drawn(0, 0, colour.desc.width, colour.desc.height);
+    }
+    if (now != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) host::transition(r.cmd, colour.image.image, now, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    r.bound = {};
+}
+
 void fsr3_end_scene(Renderer& r) {
     Fsr3State& f = r.fsr3;
     if (!f.active || f.ended) return;
     f.ended = true;
     const auto colour_it = r.surfaces.find(f.colour), depth_it = r.surfaces.find(f.depth);
-    if (!f.drawn || colour_it == r.surfaces.end() || depth_it == r.surfaces.end()) return;
+    if (!f.drawn || colour_it == r.surfaces.end()) return;
     SurfaceEntry& colour = colour_it->second;
-    SurfaceEntry& depth = depth_it->second;
     if (colour.cube) return;  // (a cube map's face: no picture for the screen)
-    if (!colour.image.image || !depth.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h || depth.image.width < f.render_w ||
-        depth.image.height < f.render_h)
-        return;
+    if (!colour.image.image || colour.image.width != f.out_w || colour.image.height != f.out_h) return;
     const host::Gpu& gpu = *r.gpu;
     begin_batch(r);
+    if (depth_it == r.surfaces.end() || !depth_it->second.image.image || depth_it->second.image.width < f.render_w || depth_it->second.image.height < f.render_h) {
+        open_rendering(r, &colour, nullptr, false, false, 0);
+        end_rendering(r);
+        return fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+    SurfaceEntry& depth = depth_it->second;
     open_rendering(r, &colour, &depth, false, false, 0);  // (both as the batch has them: brought from guest memory or a batch before)
     end_rendering(r);
     if (f.inputs.needs_images(f.render_w, f.render_h, f.out_w, f.out_h)) {
@@ -5384,7 +5412,7 @@ void fsr3_end_scene(Renderer& r) {
         if (!f.inputs.make_images(r.cmd, f.render_w, f.render_h, f.out_w, f.out_h)) {
             qilin::rt::log("FSR 3 is off: its images couldn't be made");
             f.ready = 0;
-            return;
+            return fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
         f.reset = true;
     }
@@ -5445,10 +5473,10 @@ void fsr3_end_scene(Renderer& r) {
         colour.written = true, ++colour.version;
         colour.add_drawn(0, 0, colour.desc.width, colour.desc.height);
     } else {
-        // Off from the next frame (this one's scene stays as it was drawn).
+        // Off from the next frame (this one's scene as it was drawn, as large as its surface).
         qilin::rt::log("FSR 3 is off: the upscaler failed");
         f.ready = 0;
-        host::transition(cmd, colour.image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        fsr3_stretch_scene(r, colour, VK_IMAGE_LAYOUT_GENERAL);
     }
     host::transition(cmd, depth.image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, aspects(depth));
     r.bound = {};
@@ -6447,8 +6475,12 @@ static void draw_now(const Draw& d) {
                         blit.srcOffsets[0] = {static_cast<int32_t>(from.hx(up.from_x)), static_cast<int32_t>(up.from_y * r.scale), 0};
                         blit.srcOffsets[1] = {static_cast<int32_t>(from.hx(up.from_x + up.texels.width)), static_cast<int32_t>((up.from_y + up.texels.height) * r.scale), 1};
                         blit.dstOffsets[1] = {static_cast<int32_t>(up.texels.width), static_cast<int32_t>(up.texels.height), 1};
-                        vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                                       VK_FILTER_LINEAR);
+                        const HalfSteps steps = half_steps(static_cast<uint32_t>(blit.srcOffsets[1].x - blit.srcOffsets[0].x),
+                                                           static_cast<uint32_t>(blit.srcOffsets[1].y - blit.srcOffsets[0].y), up.texels.width, up.texels.height);
+                        if (steps.count && blit_by_halves(r, steps)) r.blit_down.record(cmd, from.image.image, image.image, blit, steps);
+                        else
+                            vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                                           VK_FILTER_LINEAR);
                     } else {
                         VkImageCopy copy{};
                         copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, from.layer, 1};

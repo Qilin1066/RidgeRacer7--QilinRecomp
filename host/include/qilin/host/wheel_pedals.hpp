@@ -22,14 +22,14 @@ public:
     PedalAxes() = default;
     // Where each axis is as it is opened. `known`: whether SDL has a first value of its driver's (rests() gives it later).
     explicit PedalAxes(const std::vector<int16_t>& start, const std::vector<bool>& known = {}) {
-        for (size_t i = 0; i < start.size(); ++i) axes_.push_back({start[i], start[i], start[i], i >= known.size() || known[i], false, false});
+        for (size_t i = 0; i < start.size(); ++i) axes_.push_back({start[i], start[i], start[i], i >= known.size() || known[i]});
     }
     bool knows(size_t axis) const { return axis >= axes_.size() || axes_[axis].known; }
     // SDL's first value of an axis that had none as it was opened.
     void rests(size_t axis, int value) {
         if (axis >= axes_.size() || axes_[axis].known) return;
         Axis& a = axes_[axis];
-        a.rest = value, a.known = true;
+        a.rest = a.heard = value, a.known = true;
         if (!a.reported) a.now = value;
     }
     // Every report of an axis, in order.
@@ -40,6 +40,7 @@ public:
         a.jumped = axis > 0 && a.known && !a.reported && std::abs(value) > 29000 && std::abs(value - a.rest) > 24000;
         if (a.jumped) a.first = value;
         a.reported = true, a.now = value;
+        if (std::abs(value) < 29000 && std::abs(value - a.heard) > 1500) a.stepped = true;
     }
     // After each poll's reports. A wheel that hasn't sent any yet has values of its driver's own: the middle, or (Linux) the
     // bottom of each axis, which for pedals that rest at the top is all the way down. Its first report then puts all its
@@ -49,9 +50,10 @@ public:
         if (!since_) since_ = now + 1;
         const bool first_report = now < since_ + 1000 && std::count_if(axes_.begin(), axes_.end(), [](const Axis& a) { return a.jumped; }) > 1;
         for (Axis& a : axes_) {
-            if (first_report && a.jumped) a.rest = a.first;
+            if (first_report && a.jumped) a.rest = a.heard = a.first;
             a.jumped = false;
         }
+        for (size_t i = 1; i < axes_.size(); ++i) doubt(i, now);
     }
     size_t size() const { return axes_.size(); }
     int value(size_t axis) const { return axis < axes_.size() ? axes_[axis].now : 0; }
@@ -62,14 +64,57 @@ private:
     struct Axis {
         int rest = 0, now = 0, first = 0;
         bool known = true, reported = false, jumped = false;
+        // (doubt())
+        int heard = rest, still = rest;  // the first value heard of it; where it has been since `still_at`
+        uint64_t still_at = 0;
+        bool stepped = false;            // it was somewhere between: a lever that knows only its ends never is
+        bool settled = false;
     };
+    static bool at_end(int value) { return std::abs(value) > 16384; }
+    // The end where all the other pedals rest: 1 the top, -1 the bottom, 0 none or not the same.
+    int others_rest(size_t axis) const {
+        int end = 0;
+        for (size_t i = 1; i < axes_.size(); ++i) {
+            const Axis& a = axes_[i];
+            if (i == axis || !a.known || !at_end(a.rest)) continue;
+            const int its = a.rest > 0 ? 1 : -1;
+            if (end && end != its) return 0;
+            end = its;
+        }
+        return end;
+    }
+    // A foot may be on a pedal as the wheel is opened: the first value heard of it is then not where it rests. Doubtful is
+    // one that doesn't rest where all the others do; once it has gone to their end and stayed for half a second, that is
+    // where it rests. Only until it has been still for five seconds: pedals that do rest at different ends are left so, and
+    // full throttle later on is never a pedal let go.
+    void doubt(size_t axis, uint64_t now) {
+        Axis& a = axes_[axis];
+        if (a.settled || !a.known) return;
+        if (!a.still_at || std::abs(a.now - a.still) > (std::abs(a.now) > 29000 ? 1500 : 300)) a.still = a.now, a.still_at = now + 1;
+        const uint64_t still_for = now + 1 - a.still_at;
+        const int others = others_rest(axis);
+        const bool middle = !at_end(a.rest);
+        if (others && a.now * others > 29000 && (middle ? a.stepped : a.rest * others < 0)) {
+            if (still_for >= 500) a.rest = a.now, a.settled = true;
+            return;
+        }
+        // (All the way down from half way: held, wherever it rests.)
+        if (middle && a.stepped && others && a.now * others < -29000) return;
+        a.settled = still_for >= 5000;
+    }
+    // May yet be a pedal, so that the one after it isn't taken for it: nothing heard of it, or held part way down. (One in
+    // the very middle that never was anywhere else is no pedal.)
+    static bool open(const Axis& a) { return !a.known || (!a.settled && (a.stepped || std::abs(a.heard) > 1500)); }
     // The axes after the wheel's own that rest at an end, in order: the first is the accelerator, the second the brake. None:
     // both share the axis after the wheel's, which rests in the middle.
     float pedal(size_t which) const {
         size_t found = 0;
-        for (size_t i = 1; i < axes_.size(); ++i) {
+        const bool apart = std::any_of(axes_.begin() + (axes_.empty() ? 0 : 1), axes_.end(), [](const Axis& a) { return at_end(a.rest); });
+        for (size_t i = 1; apart && i < axes_.size(); ++i) {
             const Axis& a = axes_[i];
-            if (std::abs(a.rest) <= 16384 || found++ != which) continue;
+            if (!at_end(a.rest) && !open(a)) continue;
+            if (found++ != which) continue;
+            if (!at_end(a.rest)) return 0;
             return std::clamp(static_cast<float>(a.rest > 0 ? 32767 - a.now : a.now + 32768) / 65535.0f, 0.0f, 1.0f);
         }
         if (found || axes_.size() < 2) return 0;

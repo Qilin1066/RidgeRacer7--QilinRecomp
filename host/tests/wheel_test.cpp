@@ -111,6 +111,71 @@ int main() {
         a.moved(1, -32768), a.polled(9016);
         check(near(a.gas(), 1) && a.brake() == 0, "and pressed from there");
     }
+    {
+        // A foot on a pedal as the wheel is opened. Every 16 ms a poll; `hold` is how long an axis stays where it was put.
+        struct Feet {
+            PedalAxes a;
+            uint64_t now = 1000;
+            void hold(uint64_t ms) {
+                for (const uint64_t end = now + ms; now < end; now += 16) a.polled(now);
+            }
+            void go(int axis, int to, uint64_t ms) {  // (over six reports)
+                for (int from = a.value(static_cast<size_t>(axis)), i = 1; i <= 6; ++i) a.moved(axis, from + (to - from) * i / 6), hold(16);
+                hold(ms);
+            }
+        };
+        for (const int top : {32767, -32768}) {
+            const int pressed = -1 - top;
+            const auto v = [](int value) { return static_cast<int16_t>(value); };
+            Feet held{PedalAxes({0, v(pressed), v(top), v(top)})};
+            held.hold(1000), held.go(1, top, 600);
+            check(held.a.gas() == 0 && held.a.brake() == 0, "the gas held down as the wheel is opened: let go, it is let go");
+            held.go(1, pressed, 30000);
+            check(near(held.a.gas(), 1) && held.a.brake() == 0, "and half a minute of full throttle stays that");
+            held.go(1, top, 1000), held.go(2, pressed, 8000);
+            check(held.a.gas() == 0 && near(held.a.brake(), 1), "the brake is the brake");
+
+            Feet brake{PedalAxes({0, v(top), v(pressed)})};
+            brake.hold(1000), brake.go(2, top, 600);
+            check(brake.a.gas() == 0 && brake.a.brake() == 0, "the brake held down as it is opened, two pedals only");
+
+            Feet half{PedalAxes({0, 3000, v(top), v(top)})};
+            half.hold(500), half.a.moved(2, pressed), half.hold(16);
+            check(half.a.gas() == 0 && near(half.a.brake(), 1), "the gas first heard of half way: the brake isn't the gas");
+            half.a.moved(2, top), half.go(1, pressed, 7000), half.go(1, top, 600);
+            check(half.a.gas() == 0 && half.a.brake() == 0, "pressed on and let go");
+            half.go(1, pressed, 20000);
+            check(near(half.a.gas(), 1) && half.a.brake() == 0, "it is the gas");
+
+            Feet silent{PedalAxes({0, 0, 0}, {true, false, false})};
+            silent.a.rests(2, top), silent.hold(20000), silent.go(2, pressed, 1000);
+            check(silent.a.gas() == 0 && near(silent.a.brake(), 1), "only the brake heard of: it doesn't drive the gas");
+            silent.a.rests(1, top), silent.go(1, pressed, 1000);
+            check(near(silent.a.gas(), 1), "and the gas once it is heard of");
+
+            Feet either{PedalAxes({0, v(pressed), v(top)})};
+            either.hold(6000), either.go(1, top, 20000);
+            check(near(either.a.gas(), 1) && either.a.brake() == 0, "pedals that do rest at different ends stay so");
+            either.go(1, pressed, 1000), either.go(2, pressed, 20000);
+            check(either.a.gas() == 0 && near(either.a.brake(), 1), "both of them");
+
+            Feet soon{PedalAxes({0, v(top), v(top)})};
+            soon.go(1, pressed, 20000);
+            check(near(soon.a.gas(), 1) && soon.a.brake() == 0, "full throttle right after it is opened");
+
+            Feet lever{PedalAxes({0, 0, v(top), v(top)})};
+            lever.a.moved(1, top), lever.hold(2000), lever.go(2, pressed, 1000);
+            check(near(lever.a.gas(), 1) && lever.a.brake() == 0, "a lever that knows only its ends still isn't a pedal");
+            Feet dial{PedalAxes({0, 9000, v(top), v(top)})};
+            dial.hold(6000), dial.go(2, pressed, 1000);
+            check(near(dial.a.gas(), 1) && dial.a.brake() == 0, "nor a dial left part way");
+        }
+        Feet both{PedalAxes({0, 0})};
+        both.go(1, -32768, 20000);
+        check(near(both.a.gas(), 1) && both.a.brake() == 0, "a combined axis, held all the way");
+        both.go(1, 0, 1000), both.go(1, 32767, 20000);
+        check(both.a.gas() == 0 && near(both.a.brake(), 1), "and the other way");
+    }
     const std::string other = "03000000000000000000000000000001";
     {
         // The settings' text, and what isn't one.

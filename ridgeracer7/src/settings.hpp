@@ -219,6 +219,9 @@ void default_picture(Settings& s);
 enum class Level : uint8_t { light, balanced, best };
 void picture_level(Settings& s, Level level);
 void least_delay(Settings& s);
+// Whether the settings are that now.
+bool is_picture_level(const Settings& s, Level level);
+bool is_least_delay(const Settings& s);
 // How to drive, for the menu's Controls page: nothing in the game or the port said which key accelerates (a player's
 // report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
 // `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a

@@ -354,6 +354,14 @@ void least_delay(Settings& s) {
     s.sound_extra_ms = 0;
 }
 
+bool is_picture_level(const Settings& s, Level level) {
+    Settings as = s;
+    picture_level(as, level);
+    return as.render_resolution == s.render_resolution && as.anisotropy == s.anisotropy && as.smaa == s.smaa && as.fsr == s.fsr &&
+           as.fsr3 == s.fsr3 && as.interpolate == s.interpolate;
+}
+bool is_least_delay(const Settings& s) { return !s.interpolate && !s.vsync && s.low_latency && s.sound_extra_ms == 0; }
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -361,8 +369,7 @@ void set_original_display(Settings& s, bool original) {
         s.anisotropy = 1;
         s.motion_blur = true;
         s.smaa = false;
-        s.fsr = false;
-        s.smooth = false;
+        s.fsr = false;  // (smooth stays: 1080 lines on 1440 without it are some once and some twice, which no television showed)
         s.look = qilin::host::Look::plain;
         s.render_resolution = 1;
         s.fsr3 = "off";
@@ -519,8 +526,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "?") return ++under_bad_section, true;  // under a section that isn't one (said once, at its line)
         const std::string v = lower(value);
         const auto boolean = [&](bool& to) {
-            if (v == "true") to = true;
-            else if (v == "false") to = false;
+            // (on, yes and 1 too, as other programs' files have them: written by hand, they put the setting back to its default.)
+            if (v == "true" || v == "on" || v == "yes" || v == "1") to = true;
+            else if (v == "false" || v == "off" || v == "no" || v == "0") to = false;
             else return fail(name + " is true or false");
             return true;
         };
@@ -654,10 +662,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "gpu") {
                 s.gpu = value;
             } else if (name == "menu_language") {
-                bool known = value == "system";
+                bool known = v == "system";
                 if (known) s.menu_language = 0;
                 for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
-                    if (value == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+                    if (v == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
                 if (!known) return fail("menu_language is system, english, german, french, spanish or italian");
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleMin, kMenuScaleMax)) return false;

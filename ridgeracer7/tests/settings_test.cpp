@@ -223,7 +223,12 @@ int main() {
     }
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
     check(refused("[network]\n", "line 1:"), "a section there isn't");
-    check(refused("[display]\nvsync = yes\n", "line 2:"), "a switch that isn't true or false");
+    check(refused("[display]\nvsync = maybe\n", "line 2:"), "a switch that isn't true or false");
+    {
+        Settings t;
+        check(parse_settings("[display]\nvsync = off\nsmooth = No\nfullscreen = ON\nmenu_language = German\n", t, error) && !t.vsync && !t.smooth && t.fullscreen && t.menu_language == 2,
+              "a switch as other programs write it, and a language in capitals");
+    }
     check(refused("[display]\n\nscanlines = 101\n", "line 3:"), "scanlines over 100");
     check(refused("[display]\nscaling = zoom\n", "line 2:"), "a scaling there isn't");
     check(refused("[display]\naspect_ratio = 4:3\n", "line 2:"), "a picture narrower than the game's");
@@ -524,11 +529,17 @@ int main() {
             check(own.brightness == 100 && own.colour_aid == qilin::host::ColourAid::green, "Original shows the game's own colours");
             set_original_display(own, false);
             check(own.brightness == 120 && own.saturation == 0, "and gives the player's back");
+            own.smooth = true, set_original_display(own, true);
+            check(own.smooth, "Original doesn't make some of its lines twice as thick as others");
+            set_original_display(own, false);
             for (const Level level : {Level::light, Level::balanced, Level::best}) {
                 Settings l = own;
                 picture_level(l, level);
+                check(is_picture_level(l, level) && !is_picture_level(l, level == Level::light ? Level::best : Level::light), "the quick choice in force is known");
                 check(l.brightness == own.brightness && l.vsync == own.vsync && (l.render_resolution == 2) == (level == Level::best) && l.smaa == (level != Level::light),
                       "a picture level sets what costs the graphics card, and nothing else");
+                l.render_resolution = 3;
+                check(!is_picture_level(l, level), "and that none is, once a setting of it is changed");
             }
             own.interpolate = true, own.sound_extra_ms = 50;
             least_delay(own);

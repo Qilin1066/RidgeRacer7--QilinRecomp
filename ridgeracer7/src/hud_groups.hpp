@@ -107,6 +107,10 @@ inline std::optional<ScreenCopies::Strip> strip_of_screen(uint32_t from, uint32_
     if (uint64_t{across} + bytes > width_bytes || uint64_t{down} + rows > height) return std::nullopt;
     return ScreenCopies::Strip{across, width_bytes, from - across};
 }
+// Whether such a strip is of one player's half of a split screen: the rows of the screen's upper or lower half, all of them.
+constexpr bool strip_of_half(const ScreenCopies::Strip& strip, uint32_t rows, uint32_t address, uint32_t pitch, uint32_t height) {
+    return rows && rows * 2 == height && (strip.row == address || strip.row == address + rows * pitch);
+}
 inline bool hud_touch(const HudRect& a, const HudRect& b) {
     return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;
 }

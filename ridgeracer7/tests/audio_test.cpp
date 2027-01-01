@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "audio_blocks.hpp"
+#include "test_sound.hpp"
 #include "qilin/host/audio_pacer.hpp"
 
 namespace {
@@ -427,6 +428,49 @@ void blocks() {
         for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(static_cast<float>(pair[j]) * 32767.0f);
     }
     check(same, "PCM rounding agrees on ties and adjacent values");
+
+    // A block that never came between two loud ones, as the card plays them: the steps between neighbouring samples that
+    // are larger than a fade's.
+    {
+        mix.fill(0.9);
+        const auto clicks = [&](bool ran_dry) {
+            audio::Joined joined;
+            std::vector<int16_t> played;
+            std::array<int16_t, 512> one{};
+            const auto next = [&](bool came, bool playing) {
+                joined.next(came ? mix.data() : nullptr, one.data(), 256, playing);
+                played.insert(played.end(), one.begin(), one.end());
+            };
+            joined.silence();
+            next(true, false);
+            next(true, true);
+            if (ran_dry) played.insert(played.end(), 1024, int16_t{0});  // (the card's own silence)
+            next(false, !ran_dry);
+            next(true, true);
+            int steps = 0;
+            for (size_t i = 2; i < played.size(); i += 2) steps += std::abs(played[i] - played[i - 2]) > 32767 / 256 + 2;
+            return steps;
+        };
+        check(clicks(false) == 0, "a missed block has no click at either end while the card has sound");
+        check(clicks(true) == 1, "once the card has run dry, no click is added to the one it made");
+    }
+    // The menu's test sound: left, right, both, without a step, and over by itself.
+    {
+        audio::TestSound test;
+        check(!test.playing(), "silent until asked for");
+        test.start();
+        std::vector<int16_t> lr(2 * (audio::TestSound::kLength + 512));
+        for (size_t at = 0; at < lr.size() / 2; at += 256) test.add(lr.data() + 2 * at, 256);
+        const auto loudest = [&](uint32_t note, uint32_t side) {
+            int most = 0;
+            for (uint32_t i = 0; i < audio::TestSound::kNote; ++i)
+                most = std::max(most, std::abs(int{lr[2 * (note * (audio::TestSound::kNote + audio::TestSound::kGap) + i) + side]}));
+            return most;
+        };
+        check(!test.playing() && loudest(0, 0) > 8000 && loudest(0, 1) == 0 && loudest(1, 0) == 0 && loudest(1, 1) > 8000 && loudest(2, 0) > 8000 &&
+                  loudest(2, 1) > 8000,
+              "left, right, then both");
+    }
 
     const double tail[]{0, 0.5, -0.5, 1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
     std::array<int16_t, 7> odd{};

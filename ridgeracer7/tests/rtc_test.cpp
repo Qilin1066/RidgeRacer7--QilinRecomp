@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <initializer_list>
 
+#include "computer_time_zone.hpp"
 #include "kernel.hpp"
 #include "renderer.hpp"
 
@@ -74,7 +75,34 @@ int32_t console_time_zone_minutes() { return -225; }
 int32_t console_summer_time_minutes() { return 60; }
 }
 
+// The computer's time zone, in winter and summer, at the turn of a day and of a year.
+void computer_zone() {
+    const auto in = [](const char* zone) {
+#if defined(_WIN32)
+        _putenv_s("TZ", zone);
+        _tzset();
+#else
+        setenv("TZ", zone, 1);
+        tzset();
+#endif
+    };
+    const auto is = [](std::time_t when, int32_t standard, int32_t summer) {
+        const auto z = rr7::computer_time_zone(when);
+        return z.standard == standard && z.summer == summer;
+    };
+    constexpr std::time_t january = 1768476600, july = 1784115000, new_year = 1767223800;  // (2026-01-15 11:30, 07-15 11:30, 2025-12-31 23:30)
+    in("CET-1CEST");
+    check(is(january, 60, 0) && is(july, 60, 60) && is(new_year, 60, 0), "central Europe, with its summer time and over the year's end");
+    in("PST8PDT");
+    check(is(january, -480, 0) && is(july, -480, 60), "the west of America");
+    in("IST-5:30");
+    check(is(january, 330, 0) && is(july, 330, 0) && is(new_year, 330, 0), "India's half hour");
+    in("UTC0");
+    check(is(january, 0, 0), "UTC");
+}
+
 int main() {
+    computer_zone();
     constexpr auto encode = "cellRtcGetTick", decode = "cellRtcSetTick", check_date = "cellRtcCheckValid";
     const auto equal = [](uint32_t at, uint64_t expected) { return get(at, 8) == expected; };
     put_date({1970, 1, 1, 0, 0, 0});

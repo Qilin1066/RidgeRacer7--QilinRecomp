@@ -167,11 +167,21 @@ void banner() {
     rr7::Banner b;
     check(!b.any(0), "nothing said, nothing shown");
     b.say("the save wasn't written", 1000, 20'000), b.pause("paused");
-    check(std::string(b.note(5000)) == "the save wasn't written" && std::string(b.paused()) == "paused", "a pause beside another word, which stays");
+    check(b.note(5000) == "the save wasn't written" && std::string(b.paused()) == "paused", "a pause beside another word, which stays");
     b.pause("");
-    check(std::string(b.note(5000)) == "the save wasn't written" && !*b.paused() && b.any(5000) && !b.any(21'000), "the game goes on: the word is there for its time");
+    check(b.note(5000) == "the save wasn't written" && !*b.paused() && b.any(5000) && !b.any(21'000), "the game goes on: the word is there for its time");
+    b.say("the settings were damaged", 1000, 20'000), b.say("sound off", 1000, 3000), b.say("sound on", 2000, 3000);
+    check(b.note(3000) == "the save wasn't written\nthe settings were damaged\nsound on", "two things to know beside each other, and the last answer alone");
+    b.say("sound on", 3000, 3000);
+    check(b.note(4000) == "the save wasn't written\nthe settings were damaged\nsound on" && b.note(10'000) == "the save wasn't written\nthe settings were damaged", "the same words once, and each for its time");
+    check(b.said().size() == 4 && b.said().back() == "sound on", "what was said can be read again");
     b.pause("paused");
     check(b.any(uint64_t{1} << 50), "a pause is said for as long as it lasts");
+    rr7::Banner over;
+    over.say("it stands still", 1000, 600'000), over.say("the save wasn't written", 2000, 20'000), over.unsay("it stands still");
+    check(over.note(5000) == "the save wasn't written", "a word that is over takes no other with it");
+    over.unsay("the save wasn't written");
+    check(!over.any(7000), "and goes itself");
 }
 
 // The camera's movement from a still thing's matrices: a point of the road seen by the camera of one frame and of the next.

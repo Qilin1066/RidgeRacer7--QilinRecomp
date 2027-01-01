@@ -12,6 +12,8 @@
 #include <string>
 #include <system_error>
 
+#include "hash.hpp"
+#include "kit.hpp"
 #include "platform.hpp"
 #include "profile_redaction.hpp"
 
@@ -38,6 +40,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr const char* kNew = "launcher-crash-new.txt";
+constexpr const char* kSaid = "launcher-crash-said.txt";
 constexpr const char* kAborted = "the program or a library in it gave up (abort)\n";
 
 fs::path::value_type g_file[2048];  // where the report goes, "" for nowhere
@@ -182,9 +185,29 @@ void keep_own_crashes(const fs::path& folder, std::string_view about) {
 
 void own_crashes_over() { g_on = false; }
 
+fs::path own_crash_waiting(const fs::path& folder) {
+    std::error_code ec;
+    return fs::is_regular_file(long_path(folder / kNew), ec) ? folder / kNew : fs::path();
+}
+
+fs::path own_crash_to_say(const fs::path& folder) {
+    const fs::path report = own_crash_waiting(folder);
+    if (report.empty()) return {};
+    std::error_code ec;
+    // (Which one, by its time and text: the next crash writes over it.)
+    const auto written = fs::last_write_time(long_path(report), ec);
+    const auto text = read_file(report, 64 * 1024);
+    if (ec || !text) return report;
+    const std::string which = file_timestamp(written.time_since_epoch()) + " " + sha256_hex(*text) + "\n";
+    if (const auto said = read_file(folder / kSaid, 4096); said && *said == which) return {};
+    (void)write_file(folder / kSaid, which);
+    return report;
+}
+
 bool take_own_crash(const fs::path& folder) {
     std::error_code ec;
     if (!fs::is_regular_file(long_path(folder / kNew), ec)) return false;
+    fs::remove(long_path(folder / kSaid), ec);
     fs::rename(long_path(folder / kNew), long_path(folder / kOwnCrashReport), ec);
     return !ec;  // (one that can't be moved would be told of at every start)
 }

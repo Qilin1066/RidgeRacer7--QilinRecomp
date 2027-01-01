@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "font_file.hpp"
 #include "kernel.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -39,7 +40,7 @@ using qilin::rt::fatal;
 
 // The library's errors (the SDK's CELL_FONT_ERROR_...).
 constexpr uint64_t kInvalidParameter = 0x80540002u, kUninitialised = 0x80540003u, kInitialiseFailed = 0x80540004u,
-                   kAlreadyInitialised = 0x80540006u, kUnsupportedSet = 0x80540008u, kReadFailed = 0x8054000au,
+                   kAlreadyInitialised = 0x80540006u, kUnsupportedSet = 0x80540008u,
                    kFontOpenFailed = 0x8054000bu, kAlreadyOpen = 0x8054000fu, kNoCode = 0x80540011u, kNoGlyph = 0x80540012u,
                    kRendererBound = 0x80540020u, kRendererUnbound = 0x80540021u, kRendererAllocationFailed = 0x80540023u,
                    kUnsupportedSurface = 0x80540040u;
@@ -94,6 +95,8 @@ struct Font {
     std::unordered_map<GlyphKey, Glyph, GlyphHash> glyphs;
     size_t glyph_bytes = 0;
     uint32_t renderer = 0;  // bound to this renderer, or 0
+    bool console_set = false;  // one of the console's sets: a character it lacks is looked for in kMoreFonts
+    size_t more_tried = 0;     // how many of those were
 };
 struct Renderer {
     uint32_t image = 0, capacity = 0;  // where a rendered glyph is left for the game, in guest memory
@@ -121,6 +124,11 @@ constexpr FontSet kFontSets[] = {
     // taken from the fonts' names, and to be compared with the console's picture.*
     {0x101, {"SCE-PS3-NR-R-JPN.TTF", "SCE-PS3-NR-R-EXT.TTF", nullptr}},
 };
+
+// Where a character the set lacks is looked for, in this order: the console's fonts for central and eastern Europe's
+// letters (New Rodin has no Polish, Czech or Turkish ones), for Korean and for simplified Chinese, each only if the player's system software has it, and read when it is first needed. (Names
+// hold them: a letter that no font has is left out by the game, with another's width.)
+constexpr const char* kMoreFonts[] = {"SCE-PS3-RD-R-LATIN2.TTF", "SCE-PS3-VR-R-LATIN2.TTF", "SCE-PS3-YG-R-KOR.TTF", "SCE-PS3-DH-R-CGB.TTF"};
 
 void store_float(uint32_t address, float value) { store32(address, std::bit_cast<uint32_t>(value)); }
 
@@ -192,6 +200,7 @@ bool apply_scale(Font& font, double width, double height) {
 bool unicode_scalar(uint32_t code) { return code <= 0x10ffff && (code < 0xd800 || code > 0xdfff); }
 
 bool copy_coverage(uint8_t* out, const FT_Bitmap& bitmap);
+bool add_further_face(Font& font);
 
 // The font's glyph for this character at its scale, with its pixels if `draw`; null if none of its faces gives one.
 // Good until the font's next glyph is asked for.
@@ -204,7 +213,8 @@ const Glyph* glyph_of(Font& font, uint32_t code, bool draw) {
     }
     Glyph glyph;
     bool found = false, given = false;
-    for (const auto& face : font.faces) {
+    for (size_t i = 0; i < font.faces.size() || (!found && add_further_face(font)); ++i) {
+        const auto& face = font.faces[i];
         const FT_UInt index = FT_Get_Char_Index(face.get(), code);
         if (!index) continue;
         found = true;
@@ -236,6 +246,14 @@ const Glyph* glyph_of(Font& font, uint32_t code, bool draw) {
     font.glyph_bytes += glyph.coverage.size();
     const Glyph& kept = font.glyphs.insert_or_assign(key, std::move(glyph)).first->second;
     return given ? &kept : nullptr;
+}
+
+// The same, and for a character that none of the console's fonts has, a question mark: the game gives one without a glyph
+// the width of whatever it measured last, and the rest of the line was out of place.
+const Glyph* glyph_or_stand_in(Font& font, uint32_t code, bool draw) {
+    const Glyph* const glyph = glyph_of(font, code, draw);
+    if (glyph || !font.console_set || !wants_stand_in(code)) return glyph;
+    return glyph_of(font, '?', draw);
 }
 
 // CellFontGlyphMetrics: width, height; then bearing x, bearing y and advance, horizontal and vertical.
@@ -357,6 +375,46 @@ void cellFontDestroyRenderer(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// A console font's file: as it is held, or read; `why` says what is wrong with it otherwise (an errno, or 0 for a file that
+// isn't whole).
+FontFile read_font(const std::filesystem::path& path, int& why) {
+    if (FontFile held = g_font_files[path].lock()) return held;
+    const std::unique_ptr<std::FILE, CloseFile> file(qilin::open_file(path, "rb"));
+    if (!file) {
+        why = errno ? errno : ENOENT;
+        return {};
+    }
+    std::vector<uint8_t> bytes;
+    uint8_t block[65536];
+    for (size_t n; (n = std::fread(block, 1, sizeof block, file.get())) > 0;) bytes.insert(bytes.end(), block, block + n);
+    if (std::ferror(file.get())) {
+        why = EIO;
+        return {};
+    }
+    why = 0;
+    if (!fits_ft_long(bytes.size()) || !whole_font_file(bytes)) return {};
+    auto read = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+    g_font_files[path] = read;
+    return read;
+}
+
+// The next of kMoreFonts that is there, at the font's scale, behind its faces. False when there is none left.
+bool add_further_face(Font& font) {
+    while (font.console_set && font.more_tried < std::size(kMoreFonts)) {
+        const char* const name = kMoreFonts[font.more_tried++];
+        int why = 0;
+        FontFile bytes = read_font(game().flash / "data" / "font" / name, why);
+        FT_Face opened = nullptr;
+        if (!bytes || FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &opened)) continue;
+        Face face(opened);
+        if (font.scaled && FT_Set_Char_Size(face.get(), font.scale_w, font.scale_h, 72, 72)) continue;
+        font.files.push_back(std::move(bytes));
+        font.faces.push_back(std::move(face));
+        return true;
+    }
+    return false;
+}
+
 uint32_t add_font(uint32_t structure, Font font) {
     const uint32_t id = g_next_id++;
     g_fonts.emplace(id, std::move(font));
@@ -391,47 +449,31 @@ void cellFontOpenFontset(Cpu& c) {
     }
     if (game().flash.empty())
         fatal("the game needs the console's own fonts, and no system software folder was given or found: start with --flash <dev_flash> (docs/runtime.md says how to get one)");
+    // (Stops only where there is no drawing with it: FreeType can't open it, or a table it draws from is cut.)
+    const auto damaged = [](const std::filesystem::path& path) {
+        fatal("%s is damaged, most likely cut short in copying: copy it again from the PS3 system software's folder (dev_flash), or install the system software in RPCS3 again",
+              qilin::utf8_path(path).c_str());
+    };
     Font font;
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
-        if (FontFile held = g_font_files[path].lock()) {
-            font.files.push_back(std::move(held));
-            continue;
-        }
-        const std::unique_ptr<std::FILE, CloseFile> file(qilin::open_file(path, "rb"));
-        if (!file) {
+        int why = 0;
+        FontFile bytes = read_font(path, why);
+        if (!bytes) {
             // (There but not readable, another program holding it or no permission, was said to be missing.)
-            const int why = errno;
             std::error_code ec;
+            if (!why) damaged(path);
             if (std::filesystem::exists(path, ec))
                 fatal("%s can't be read (%s): the console's fonts are needed whole", qilin::utf8_path(path).c_str(), std::strerror(why));
             fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         }
-        std::vector<uint8_t> bytes;
-        uint8_t block[65536];
-        for (size_t n; (n = std::fread(block, 1, sizeof block, file.get())) > 0;) {
-            if (!fits_ft_long(static_cast<uint64_t>(bytes.size()) + n)) {
-                c.r[3] = kReadFailed;
-                return;
-            }
-            bytes.insert(bytes.end(), block, block + n);
-        }
-        if (std::ferror(file.get())) {
-            c.r[3] = kReadFailed;
-            return;
-        }
-        font.files.push_back(std::make_shared<const std::vector<uint8_t>>(std::move(bytes)));
-        g_font_files[path] = font.files.back();
-    }
-    for (const FontFile& bytes : font.files) {
-        FT_Face face;
-        if (FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &face)) {
-            c.r[3] = kFontOpenFailed;
-            return;
-        }
+        FT_Face face = nullptr;
+        if (FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &face)) damaged(path);
+        font.files.push_back(std::move(bytes));
         font.faces.push_back(Face(face));
     }
+    font.console_set = true;
     add_font(out, std::move(font));
     c.r[3] = kOk;
 }
@@ -610,7 +652,7 @@ void glyph_metrics(Cpu& c, bool rendered) {
         c.r[3] = kNoCode;
         return;
     }
-    const Glyph* const glyph = glyph_of(*font, code, false);
+    const Glyph* const glyph = glyph_or_stand_in(*font, code, false);
     if (!glyph) {
         c.r[3] = kNoGlyph;
         return;
@@ -684,7 +726,7 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
         return;
     }
     Renderer& renderer = target->second;
-    const Glyph* const glyph = glyph_of(*font, code, true);
+    const Glyph* const glyph = glyph_or_stand_in(*font, code, true);
     if (!glyph) {
         c.r[3] = kNoGlyph;
         return;

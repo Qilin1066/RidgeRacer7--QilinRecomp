@@ -8,6 +8,10 @@
 #include <limits>
 #include <string_view>
 
+#include <filesystem>
+#include <vector>
+
+#include "font_file.hpp"
 #include "kernel.hpp"
 
 namespace {
@@ -72,10 +76,8 @@ uint64_t call(std::string_view name, std::initializer_list<uint64_t> args = {}, 
 
 namespace rr7 {
 uint8_t* guest_memory() { return memory.data(); }
-const GameInfo& game() {
-    static const GameInfo game_info{};
-    return game_info;
-}
+GameInfo game_info{};
+const GameInfo& game() { return game_info; }
 uint32_t try_allocate(uint32_t bytes, uint32_t alignment) {
     if (refuse) return 0;
     const uint32_t at = (next + alignment - 1) & ~(alignment - 1);
@@ -93,7 +95,40 @@ uint32_t load32(uint32_t address) {
 }
 }
 
-int main() {
+// A font file's table of contents, with one table said to be longer than the file.
+void damaged_file() {
+    std::vector<uint8_t> file(12 + 16 + 100);
+    file[5] = 1;                 // one table
+    std::memcpy(file.data() + 12, "glyf", 4);
+    file[12 + 11] = 28;          // at 28
+    file[12 + 15] = 100;         // of 100 bytes
+    check(rr7::whole_font_file(file), "a whole font file");
+    for (size_t size = 0; size < file.size(); ++size)
+        if (rr7::whole_font_file(std::span(file).first(size))) check(false, "a font file cut short anywhere is known for it");
+    std::memcpy(file.data() + 12, "DSIG", 4);
+    check(rr7::whole_font_file(std::span(file).first(60)), "a table nothing is drawn from may be cut");
+    check(rr7::wants_stand_in(0x1f3ce) && rr7::wants_stand_in(0x0e01), "an emoji and a letter no font has are shown as a question mark");
+    for (const uint32_t unseen : {0x0au, 0x200du, 0xfe0fu, 0xe001u, 0x1f3fbu, 0x301u})
+        check(!rr7::wants_stand_in(unseen), "what was never to be seen stays unseen");
+}
+
+// With the folder of a PS3's system software (the owner's, never in CI): letters New Rodin hasn't.
+void real_fonts(const char* flash) {
+    rr7::game_info.flash = flash;
+    const auto library = rr7::load32(library_out);
+    constexpr auto measure = "cellFontGetCharGlyphMetrics";
+    rr7::store32(config, 0x101), rr7::store32(config + 4, 1);
+    check(call("cellFontOpenFontset", {library, config, font}) == 0 && call("cellFontSetScalePixel", {font}, 24, 24) == 0, "open the console's set");
+    for (const uint32_t code : {0x41u, 0x3042u, 0x142u, 0x11bu, 0x15fu, 0xd55cu, 0x4eecu})
+        check(call(measure, {font, code, metrics}) == 0 && std::bit_cast<float>(rr7::load32(metrics)) > 0, "a Latin, Japanese, Polish, Czech, Turkish, Korean and Chinese letter");
+    check(call(measure, {font, '?', metrics}) == 0 && call(measure, {font, 0x1f3ce, info}) == 0 && rr7::load32(metrics + 16) == rr7::load32(info + 16),
+          "an emoji is as wide as the question mark shown for it");
+    check(call(measure, {font, 0xfe0f, metrics}) == 0x80540012u, "a variation mark stays unseen");
+    check(call("cellFontCloseFont", {font}) == 0, "close the set");
+}
+
+int main(int argc, char** argv) {
+    damaged_file();
     constexpr auto init = "cellFontInitializeWithRevision", ft = "cellFontInitLibraryFreeTypeWithRevision";
     constexpr auto open = "cellFontOpenFontMemory", make = "cellFontCreateRenderer", scale = "cellFontSetScalePixel";
     constexpr auto bind = "cellFontBindRenderer", unbind = "cellFontUnbindRenderer", destroy = "cellFontDestroyRenderer";
@@ -110,6 +145,7 @@ int main() {
     check(call(open, {library, UINT32_MAX - 3, 32, 0, 0, font}) == invalid, "font span stays in guest address space");
     check(call(open, {library, font_data, 12, 0, 0, font}) == 0x8054000bu && rr7::load32(font) == 0, "invalid font data fails without publication");
     check(call("cellFontOpenFontset", {library, config, font}) == 0x80540008u, "unsupported font set returns its error");
+    if (argc > 1) real_fonts(argv[1]);
     std::memcpy(memory.data() + font_data, bdf.data(), bdf.size());
     check(call(open, {library, font_data, bdf.size(), 0, 0, font}) == 0, "open bitmap font");
     const auto opened = rr7::load32(font + 4);

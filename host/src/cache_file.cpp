@@ -30,7 +30,10 @@
 
 namespace qilin::host::cache_file {
 
+bool has_no_sync(int error) { return error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP; }
+
 namespace {
+std::atomic<int (*)(std::FILE*)> g_sync{nullptr};
 #if !defined(_WIN32)
 bool sync_descriptor(int fd) {
     // macOS and iOS: their fsync only hands the data to the drive, whose own cache a power cut still empties; F_FULLFSYNC has
@@ -53,6 +56,22 @@ bool sync_descriptor(int fd) {
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
+
+}  // namespace
+
+int sync_file(std::FILE* file) {
+    if (const auto other = g_sync.load()) return other(file);
+#ifdef _WIN32
+    if (_commit(_fileno(file)) == 0) return 0;
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED: errno has the same number for these as for others.
+    const unsigned long why = _doserrno;
+    return why == 1 || why == 50 || why == 120 ? ENOTSUP : why == ERROR_DISK_FULL ? ENOSPC : EIO;  // (errno says EBADF for any)
+#else
+    return sync_descriptor(fileno(file)) ? 0 : errno ? errno : EIO;
+#endif
+}
+
+namespace {
 
 constexpr std::string_view kTemporary = ".qilin.tmp.cache.";
 
@@ -197,11 +216,10 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         std::filesystem::remove(temporary, ec);
         throw;
     }
-#ifdef _WIN32
-    if (ok) ok = _commit(_fileno(file)) == 0;
-#else
-    if (ok) ok = sync_descriptor(fileno(file));
-#endif
+    if (ok) {
+        const int error = sync_file(file);
+        ok = error == 0 || has_no_sync(error);
+    }
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
@@ -248,6 +266,8 @@ bool put(std::FILE* file, std::string_view bytes) {
     return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
 }
 }  // namespace
+
+void set_sync(int (*sync)(std::FILE*)) { g_sync = sync; }
 
 bool write(const std::filesystem::path& path, std::string_view bytes) {
     return replace(path, [&](std::FILE* file) { return put(file, bytes); });

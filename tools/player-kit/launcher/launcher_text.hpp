@@ -125,6 +125,9 @@ inline std::optional<std::string> translate_one(Language language, std::string_v
 inline std::string translate(Language language, std::string_view text, int depth) {
     if (language == Language::English || text.empty() || text.size() > 4000 || depth > 4) return std::string(text);
     if (auto whole = translate_one(language, text, depth)) return *std::move(whole);
+    // Each line by itself: a sentence that ends one isn't followed by a space.
+    if (const std::size_t line = text.find('\n'); line != std::string_view::npos)
+        return translate(language, text.substr(0, line), depth) + "\n" + translate(language, text.substr(line + 1), depth);
     if (text.front() == ' ') return " " + translate(language, text.substr(1), depth);  // (a sentence that is added to others)
     for (std::size_t at = text.find(". "); at != std::string_view::npos; at = text.find(". ", at + 1))
         if (auto first = translate_one(language, text.substr(0, at + 1), depth))

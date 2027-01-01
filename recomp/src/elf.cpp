@@ -1,8 +1,11 @@
 #include "elf.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <thread>
 
 #include "bytes.hpp"
 #include "qilin/path.hpp"
@@ -18,6 +21,15 @@ std::string hex(uint64_t value) {
 
 std::expected<std::vector<uint8_t>, std::string> read_file(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
+#if defined(_WIN32)
+    // (Just copied or unpacked, a file may be open in a virus scanner that shares it with nobody: waited for, two seconds at most. The
+    // start ended with "cannot open", and worked the next time.)
+    for (int tries = 0; !f && tries < 40 && (_doserrno == 32 || _doserrno == 33); ++tries) {  // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        f.clear();
+        f.open(path, std::ios::binary | std::ios::ate);
+    }
+#endif
     if (!f) return std::unexpected("cannot open " + utf8_path(path));
     const std::streamoff size = f.tellg();
     if (size < 0) return std::unexpected("cannot read " + utf8_path(path));

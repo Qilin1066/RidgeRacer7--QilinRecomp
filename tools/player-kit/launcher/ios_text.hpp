@@ -1023,6 +1023,7 @@ struct Install {
     std::string app;             // the built .app (for Reinstall)
     std::string disc;            // the source whose files were copied
     std::string transfer_fingerprint;
+    std::string extra_fingerprint;  // and of the files copied beside it (game.txt's ios_extra), which change on their own
     std::string without;         // the entitlements the app asked for and was built without (entitlement_names), or empty
 };
 
@@ -1040,6 +1041,7 @@ inline Install installed_over(Install now, const std::optional<Install>& before)
     if (before && before->device == now.device && before->bundle_id == now.bundle_id) {
         now.disc = before->disc;
         now.transfer_fingerprint = before->transfer_fingerprint;
+        now.extra_fingerprint = before->extra_fingerprint;
     }
     return now;
 }
@@ -1059,7 +1061,7 @@ inline bool copy_still_there(const std::vector<RemoteFile>& files, std::string_v
 inline std::string format_install(const Install& i) {
     return "installed=" + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
            "\nteam=" + i.team + "\ndevice=" + i.device + "\ndevice_name=" + i.device_name + "\nbundle_id=" + i.bundle_id + "\napp=" + i.app +
-           "\ndisc=" + i.disc + "\ntransfer_fingerprint=" + i.transfer_fingerprint + "\nwithout=" + i.without + "\n";
+           "\ndisc=" + i.disc + "\ntransfer_fingerprint=" + i.transfer_fingerprint + "\nextra_fingerprint=" + i.extra_fingerprint + "\nwithout=" + i.without + "\n";
 }
 
 inline std::optional<Install> parse_install(std::string_view text) {
@@ -1089,6 +1091,7 @@ inline std::optional<Install> parse_install(std::string_view text) {
     i.app = get("app");
     i.disc = get("disc");
     i.transfer_fingerprint = get("transfer_fingerprint");
+    i.extra_fingerprint = get("extra_fingerprint");
     i.without = get("without");
     return i;
 }

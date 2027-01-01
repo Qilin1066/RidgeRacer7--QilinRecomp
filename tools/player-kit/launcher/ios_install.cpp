@@ -10,6 +10,7 @@
 #include <system_error>
 #include <thread>
 
+#include "extras.hpp"
 #include "imgui.h"
 #include "ios_archive.hpp"
 #include "ios_transfer.hpp"
@@ -506,8 +507,12 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         return finish("Your " + kit.input_noun + " isn't at " + selected_disc + " any more. Connect its drive, or go back and choose it again; then try again.",
                       true, false);
     std::optional<ios::TransferPlan> transfer;
+    fs::path extra;
     if (!reinstall || !same_target || !source_missing) {
-        auto plan = ios::plan_transfer(disc_);
+        // What the game reads beside its folder on this Mac (a PS3's fonts, in RPCS3's folder): the iPad has no such place.
+        extra = ios_extra(kit, disc_);
+        if (!extra.empty()) log.line("Copied with it: " + show(extra) + " as " + kit.ios_extra_folder);
+        auto plan = ios::plan_transfer(disc_, extra, kit.ios_extra_folder);
         if (!plan) return finish(plan.error(), true, false);
         transfer = std::move(*plan);
     }
@@ -716,59 +721,81 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     std::string without_disc;
     if (transfer) {
         step_ = Step::CheckingFiles;
-        const auto transfer_fingerprint = ios::transfer_contents(*transfer, &cancel_);
+        const auto game = ios::transfer_contents(*transfer, &cancel_), extras = ios::transfer_contents(*transfer, &cancel_, true);
         if (cancel_) return finish("The copy was stopped.", true, false);
-        if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
+        if (!game) return finish(game.error(), true, false);
+        if (!extras) return finish(extras.error(), true, false);
         const std::vector<ios::RemoteFile> remote = in_documents().value_or(std::vector<ios::RemoteFile>{});
-        const bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
+        if (cancel_) return finish("The copy was stopped.", true, false);
         copy_count_ = static_cast<int>(transfer->files.size());
         copy_total_ = transfer->total;
         copy_done_ = 0;
         copy_index_ = 0;
         step_ = Step::Copying;
-        for (std::size_t i = 0; i < transfer->files.size(); ++i) {
-            if (cancel_) return finish("The copy was stopped.", true, false);
-            const auto& file = transfer->files[i];
-            copy_index_ = static_cast<int>(i) + 1;
-            {
-                const std::lock_guard lock(mutex_);
-                copying_ = file.destination;
+        std::uint64_t done = 0;
+        const auto at = [&](const ios::TransferFile& file) {
+            done = 0;
+            int index = 1;
+            for (const auto& each : transfer->files) {
+                if (&each == &file) break;
+                done += each.size;
+                ++index;
             }
-            if (previously_copied && ios::already_there(remote, file.destination, file.size)) {
-                log.line("Already on the device: Documents/" + file.destination);
-            } else {
-                if (!record.disc.empty() || !record.transfer_fingerprint.empty()) {
-                    // A copy can leave partial data even when repairing a previously copied transfer.
-                    record.disc.clear();
-                    record.transfer_fingerprint.clear();
-                    const auto invalidated = keep();
-                    if (!invalidated) return finish("Can't update the previous transfer record (" + invalidated.error() + ").", true, true);
-                }
-                if (cancel_) return finish("The copy was stopped.", true, false);
-                const Ran copied = run_tool("/usr/bin/xcrun", {"devicectl", "device", "copy", "to", "--device", device.identifier, "--domain-type",
-                                                               "appDataContainer", "--domain-identifier", bundle, "--source",
-                                                               file.source.string(), "--destination", "Documents/" + file.destination},
-                                           here, env, log, cancel_);
-                if (cancel_) return finish("The copy was stopped.", true, false);
-                if (!copied.ok()) {
-                    std::string why = ios::install_failure(copied.text, device.name);
-                    if (why.starts_with("Installing")) why = "Copying the " + kit.input_noun + " to " + device.name + " failed. Unplug it, plug it in again and unlock it, then try again.";
-                    return finish(why + kSeeLog, true, true);
-                }
-            }
-            copy_done_ += file.size;
-        }
-        step_ = Step::VerifyingFiles;
-        const auto final_plan = ios::plan_transfer(disc_);
-        if (!final_plan || final_plan->fingerprint != transfer->fingerprint)
-            return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
-        const auto final_fingerprint = ios::transfer_contents(*final_plan, &cancel_);
+            copy_done_ = done;
+            copy_index_ = index;
+            const std::lock_guard lock(mutex_);
+            copying_ = file.destination;
+        };
+        const auto present = [&](const ios::TransferFile& file) {
+            at(file);
+            if (!ios::already_there(remote, file.destination, file.size)) return false;
+            log.line("Already on the device: Documents/" + file.destination);
+            return true;
+        };
+        const auto copy = [&](const ios::TransferFile& file) -> std::expected<void, std::string> {
+            at(file);
+            if (cancel_) return std::unexpected("The copy was stopped.");
+            const Ran copied = run_tool("/usr/bin/xcrun", {"devicectl", "device", "copy", "to", "--device", device.identifier, "--domain-type",
+                                                           "appDataContainer", "--domain-identifier", bundle, "--source",
+                                                           file.source.string(), "--destination", "Documents/" + file.destination},
+                                       here, env, log, cancel_);
+            if (copied.ok()) return {};
+            std::string why = ios::install_failure(copied.text, device.name);
+            if (why.starts_with("Installing")) why = "Copying the " + kit.input_noun + " to " + device.name + " failed. Unplug it, plug it in again and unlock it, then try again.";
+            return std::unexpected(why + kSeeLog);
+        };
+        const auto note = [&]() -> std::expected<void, std::string> {
+            if (const auto kept = keep(); !kept) return std::unexpected("Can't update the previous transfer record (" + kept.error() + ").");
+            return {};
+        };
+        const auto unchanged = [&] {
+            const auto now = ios::plan_transfer(disc_, extra, kit.ios_extra_folder);
+            return now && now->fingerprint == transfer->fingerprint;
+        };
+        const auto copied = ios::copy_transfer(*transfer, *game, *extras, selected_disc, same_target ? &*before : nullptr, record, present, copy, note, unchanged);
         if (cancel_) return finish("The copy was stopped.", true, false);
-        if (!final_fingerprint) return finish(final_fingerprint.error(), true, false);
-        if (*final_fingerprint != *transfer_fingerprint)
+        if (!copied) return finish(copied.error(), true, true);
+        copy_done_ = transfer->total;
+        step_ = Step::VerifyingFiles;
+        // What changed meanwhile isn't noted as copied.
+        const auto changed = [&](bool games_own) {
+            if (games_own) record.disc.clear(), record.transfer_fingerprint.clear();
+            else record.extra_fingerprint.clear();
+            if (const auto kept = keep(); !kept) log.line("The install's record can't be saved: " + kept.error());
             return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
+        };
+        const auto final_plan = ios::plan_transfer(disc_, extra, kit.ios_extra_folder);
+        if (!final_plan || final_plan->fingerprint != transfer->fingerprint) return changed(true);
+        if (final_plan->extra_fingerprint != transfer->extra_fingerprint) return changed(false);
+        const auto final_game = ios::transfer_contents(*final_plan, &cancel_), final_extras = ios::transfer_contents(*final_plan, &cancel_, true);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!final_game) return finish(final_game.error(), true, false);
+        if (!final_extras) return finish(final_extras.error(), true, false);
+        if (*final_game != *game) return changed(true);
+        if (*final_extras != *extras) return changed(false);
         record.disc = selected_disc;
-        record.transfer_fingerprint = *transfer_fingerprint;
+        record.transfer_fingerprint = *game;
+        record.extra_fingerprint = *extras;
     } else {
         // The game's files aren't here to be copied: those copied before serve, unless the app was deleted, and they with it.
         step_ = Step::CheckingFiles;
@@ -779,6 +806,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             if (remote && !remote->empty()) {
                 record.disc.clear();
                 record.transfer_fingerprint.clear();
+                record.extra_fingerprint.clear();
             }
             without_disc = " But the " + kit.input_noun + " wasn't seen on it (deleting the app deletes that too), and isn't at " + selected_disc +
                            " any more to be copied. If the game asks for it, connect its drive or choose it again, then install once more.";

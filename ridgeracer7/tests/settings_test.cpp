@@ -14,6 +14,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <tuple>
 #include <thread>
 
 #include "last_stop.hpp"
@@ -88,6 +89,13 @@ int main() {
         check(let_go.look({}, 5100) == rr7::PadState{} && let_go.look(cross, 5200) == cross, "let go and pressed again: the game's");
         let_go.ask();
         check(let_go.look(cross, 6000) != cross && let_go.look(cross, 7499) != cross && let_go.look(cross, 7500) == cross, "held on: as it is after a second and a half");
+        // The gas held as the menu closes, and the brake pressed for a corner: the brake is the game's at once.
+        let_go.ask();
+        (void)let_go.look(cross, 8000);
+        rr7::PadState both = cross;
+        both.digital2 |= 0x80, both.pressure[7] = 200;
+        const rr7::PadState braked = let_go.look(both, 8100);
+        check(braked.digital2 == 0x80 && braked.pressure[7] == 200 && braked.pressure[6] == 0, "another button pressed meanwhile is the game's at once");
     }
     {
         rr7::Settings display;
@@ -103,6 +111,25 @@ int main() {
         check(display.render_resolution == 3 && display.anisotropy == 8 && display.draw_distance == 16, "leaving Original restores the enhanced settings");
     }
     test_cross_game_settings();
+    {
+        // Two keys for opposite directions, held together as one changes from one to the other: the last one pressed counts.
+        rr7::Settings s = default_settings();
+        const auto key = [](const char* name) { return rr7::Binding{rr7::Binding::kKey, 0, name}; };
+        s.controls[kCtlLeftLeft] = {key("Left")}, s.controls[kCtlLeftRight] = {key("Right")};
+        s.controls[kCtlLeft] = {key("Left")}, s.controls[kCtlRight] = {key("Right")};
+        const ControlTable t = table(s);
+        HostInput in;
+        uint32_t left = 0, right = 0;
+        in.key_down = [&](int code) { return code == code_of("Left") ? left : code == code_of("Right") ? right : 0u; };
+        left = 4, right = 9;
+        rr7::PadState pad = compose(t, in);
+        check(pad.left_x == 255 && (pad.digital1 & 0xa0) == 0x20, "right pressed after left: right, on the stick and the D-pad");
+        left = 12;
+        pad = compose(t, in);
+        check(pad.left_x < 2 && (pad.digital1 & 0xa0) == 0x80, "left pressed again: left");
+        right = 0;
+        check(compose(t, in).left_x < 2, "right let go: left still");
+    }
     // ---- The file ----
     const Settings d = default_settings();
     const std::string text = settings_text(d);
@@ -110,6 +137,11 @@ int main() {
     std::string error;
     check(parse_settings(text, back, error), ("the defaults don't read back: " + error).c_str());
     check(settings_text(back) == text, "the defaults read back differently");
+    {
+        Settings t;
+        check(back.time_zone == kComputerTimeZone && text.contains("time_zone = computer\n"), "the time zone is the computer's until another is chosen");
+        check(parse_settings("[console]\ntime_zone = -300\n", t, error) && t.time_zone == -300 && settings_text(t).contains("time_zone = -300\n"), "a zone that was chosen stays");
+    }
     for (unsigned c = 0; c < kControlCount; ++c) check(!d.controls[c].empty(), "a control with no default");
     check(parse_settings("", back, error) && settings_text(back) == text, "an empty file is the defaults");
 
@@ -131,7 +163,8 @@ int main() {
     changed.performance_overlay = true;
     changed.stick_deadzone = 10;
     changed.second_player = host::SecondPlayer::first_controller;
-    changed.wheel_force = false, changed.wheel_force_strength = 35, changed.wheel_force_reverse = true;
+    changed.wheel_force = false, changed.wheel_force_strength = 35, changed.wheel_force_reverse = true, changed.wheel_turn = 30;
+    changed.wheel_pedals = "030000006d0400004fc2000000000000 2 32767 -32768 030000006d0400004fc2000000000000 3 32767 -32768";
     changed.touch = TouchMode::always, changed.touch_size = 120, changed.touch_opacity = 45, changed.touch_left_handed = true;
     changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
     changed.language = "japanese";
@@ -184,6 +217,7 @@ int main() {
         check(!parse_settings("[controls]\nsecond_player = off\nsecond_player = off\n", t, error), "the second player set twice, as every other setting");
     }
     check(!back.wheel_force && back.wheel_force_strength == 35 && back.wheel_force_reverse, "the steering wheel's forces");
+    check(back.wheel_turn == 30 && back.wheel_pedals == changed.wheel_pedals, "the steering wheel's turn and pedals");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
     const ConsoleSettings console = console_of(back);
@@ -191,7 +225,7 @@ int main() {
               console.user_name == "Reiko",
           "the console's settings in the SDK's numbers (Japanese 0, circle 0)");
     const ConsoleSettings us = console_of(d);
-    check(us.language == 1 && us.enter_button == 1 && us.time_zone == 0, "by default, a US console: English (US) 1, cross 1");
+    check(us.language == 1 && us.enter_button == 1 && us.time_zone == kComputerTimeZone, "by default, a US console: English (US) 1, cross 1, in the computer's time zone");
     set_console_settings(console);
     check(console_settings().nickname == "Racing PS3", "the console's settings, given to the system");
     {
@@ -223,7 +257,12 @@ int main() {
     }
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
     check(refused("[network]\n", "line 1:"), "a section there isn't");
-    check(refused("[display]\nvsync = yes\n", "line 2:"), "a switch that isn't true or false");
+    check(refused("[display]\nvsync = maybe\n", "line 2:"), "a switch that isn't true or false");
+    {
+        Settings t;
+        check(parse_settings("[display]\nvsync = off\nsmooth = No\nfullscreen = ON\nmenu_language = German\n", t, error) && !t.vsync && !t.smooth && t.fullscreen && t.menu_language == 2,
+              "a switch as other programs write it, and a language in capitals");
+    }
     check(refused("[display]\n\nscanlines = 101\n", "line 3:"), "scanlines over 100");
     check(refused("[display]\nscaling = zoom\n", "line 2:"), "a scaling there isn't");
     check(refused("[display]\naspect_ratio = 4:3\n", "line 2:"), "a picture narrower than the game's");
@@ -524,11 +563,17 @@ int main() {
             check(own.brightness == 100 && own.colour_aid == qilin::host::ColourAid::green, "Original shows the game's own colours");
             set_original_display(own, false);
             check(own.brightness == 120 && own.saturation == 0, "and gives the player's back");
+            own.smooth = true, set_original_display(own, true);
+            check(own.smooth, "Original doesn't make some of its lines twice as thick as others");
+            set_original_display(own, false);
             for (const Level level : {Level::light, Level::balanced, Level::best}) {
                 Settings l = own;
                 picture_level(l, level);
+                check(is_picture_level(l, level) && !is_picture_level(l, level == Level::light ? Level::best : Level::light), "the quick choice in force is known");
                 check(l.brightness == own.brightness && l.vsync == own.vsync && (l.render_resolution == 2) == (level == Level::best) && l.smaa == (level != Level::light),
                       "a picture level sets what costs the graphics card, and nothing else");
+                l.render_resolution = 3;
+                check(!is_picture_level(l, level), "and that none is, once a setting of it is changed");
             }
             own.interpolate = true, own.sound_extra_ms = 50;
             least_delay(own);
@@ -559,6 +604,47 @@ int main() {
                       stop_report(dir / "none.log").empty() && !std::filesystem::exists(dir / "crash.log.new"),
                   "a run that ended as asked leaves the last stop's log");
             check(std::filesystem::last_write_time(dir / "crash.log") == std::filesystem::last_write_time(dir / "a.log") && log_time(dir / "crash.log").starts_with("20"), "with its time");
+            // A run that ended without a word is told from one that ended as asked, with a stop, or is still at its last files.
+            {
+                {
+                    // A start during the last run's end: as it is each second, who has the folder and what the log says.
+                    const auto start = [](std::string_view ends, size_t free_at, size_t given_up_at = 99) {
+                        size_t second = 0, shown = 0;
+                        const Restart is = take_over([&] { return ++second == free_at; },
+                                                     [&] {
+                                                         const char at = ends[std::min(second, ends.size()) - 1];
+                                                         return at == 'e' ? LogEnd::ending : at == 'r' ? LogEnd::cut : at == 'n' ? LogEnd::none : LogEnd::asked;
+                                                     },
+                                                     [&] { return ++shown < given_up_at; });
+                        return std::tuple(is, second, shown);
+                    };
+                    check(start("e", 2) == std::tuple(Restart::had, size_t{2}, size_t{0}), "a short end: nothing to see");
+                    check(start("eeeeea", 9) == std::tuple(Restart::had, size_t{9}, size_t{6}), "a long one is shown from the third second");
+                    check(start("r", 99) == std::tuple(Restart::running, size_t{3}, size_t{0}), "a game that runs is said to");
+                    check(start("eeeenr", 99) == std::tuple(Restart::leave, size_t{6}, size_t{3}), "another start had it first: left without a word");
+                    check(start("e", 99, 4) == std::tuple(Restart::leave, size_t{6}, size_t{4}), "given up by the player");
+                    check(std::get<0>(start("e", 99)) == Restart::still_ending, "not for ever");
+                }
+                const auto log = [&](const char* name, std::string_view written) { std::ofstream(dir / name, std::ios::binary) << written; return dir / name; };
+                const std::string first = "Ridge Racer 7 QilinRecomp 0.20.0 (Windows x86-64)\n";
+                const auto cut = log("cut.log", first + "[   1.234] flip 600: 1280x720\r\n[  12.345] watchdog: the game has shown no new frame for 10 s\n");
+                check(log_end(cut) == LogEnd::cut && log_end(dir / "a.log") == LogEnd::stopped && log_end(dir / "b.log") == LogEnd::asked && log_end(dir / "none.log") == LogEnd::none,
+                      "how a run ended, from its log");
+                check(log_end(log("timed.log", first + "stopped: RR7_SECONDS's 5 seconds are over\nthe process ended with code 0\n")) == LogEnd::asked, "a timed run ends as asked");
+                check(log_end(log("ending.log", first + "[  61.002] " + std::string(kEnding) + "\n")) == LogEnd::ending, "a run at its last files");
+                check(log_end(log("two.log", first + "the process ended with code 0\n\n" + first + "[   0.100] on it goes\n")) == LogEnd::cut, "the last run of a log two are in");
+                check(last_lines(cut) == std::vector<std::string>{"Ridge Racer 7 QilinRecomp 0.20.0 (Windows x86-64)", "[   1.234] flip 600: 1280x720",
+                                                                  "[  12.345] watchdog: the game has shown no new frame for 10 s"},
+                      "its last lines");
+                check(without_time("[  12.345] a") == "a" && without_time("[x] a") == "[x] a" && without_time("a") == "a", "a line without its time");
+                keep_stop_log(cut, dir / "crash.log", true);
+                check(stop_in_log(dir / "crash.log") == "the disc's gone", "a stop's log isn't given up for one without a word");
+                keep_stop_log(cut, dir / "other.log");
+                check(!std::filesystem::exists(dir / "other.log"), "not kept where it isn't asked for (a phone's)");
+                keep_stop_log(cut, dir / "other.log", true);
+                check(log_end(dir / "other.log") == LogEnd::cut, "kept where there is no other");
+                check(stop_was_shown(log("shown.log", "stopped: x\n  (said on the screen)\n")) && !stop_was_shown(dir / "a.log"), "whether a stop was shown");
+            }
         }
         {
             // What a report says of the run: hours in, a clock and counts as large as they come, and only a line's room of each.
@@ -643,6 +729,17 @@ int main() {
         request_pause(false);
         flip.join();
         check(through && waited && !frames_held(), "let go when it ends, saying it waited");
+
+        // Held for a while only (the sound's thread, which closes its device in a long pause).
+        check(!held_for(HoldPoint::sound, std::chrono::seconds(5)) && !held_at(HoldPoint::sound), "no pause: not held");
+        request_pause(true);
+        check(held_for(HoldPoint::sound, std::chrono::milliseconds(5)) && held_at(HoldPoint::sound), "the pause goes on after the time: still held");
+        wake_held(HoldPoint::sound);
+        const auto from = std::chrono::steady_clock::now();
+        check(held_for(HoldPoint::sound, std::chrono::seconds(20)) && std::chrono::steady_clock::now() - from < std::chrono::seconds(10),
+              "woken, also before it came to wait");
+        request_pause(false);
+        check(!held_for(HoldPoint::sound, std::chrono::seconds(5)) && !held_at(HoldPoint::sound), "the pause over: let go");
     }
 
     // Two who ask for the pause: it lasts until neither does.

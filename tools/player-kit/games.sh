@@ -97,6 +97,8 @@ write_game_txt() {
         printf 'content_check={qilin} dlc --check {input} --to {data}/dev_hdd0\n'
         printf 'content_unlock={qilin} dlc --unlock {input} --to {data}/dev_hdd0\n'
         printf 'content_label=Unlock the music DLC with RPCS3\n'
+        # "Play on iPad": the PS3's fonts are mostly in RPCS3's folder on the Mac, and the iPad has none.
+        printf 'ios_extra={qilin} fonts {input}\nios_extra_folder=dev_flash/data/font\n'
         printf '# Nothing from before the launcher is in a download folder (the .bat files build in a clone of the source).\n'
         printf 'old_files=\nold_input_file=\n'
         printf 'compiler=%s\n' "$3"

@@ -150,7 +150,7 @@ public:
     struct Stick {
         bool held = false;
         float x = 0, y = 0;        // its middle: where the finger landed
-        float at_x = 0, at_y = 0;  // the finger, never further than it goes
+        float at_x = 0, at_y = 0;  // the finger, never further than it goes each way
         bool operator==(const Stick&) const = default;
     };
     static constexpr uint64_t kSettingsShownMs = 4000;
@@ -207,12 +207,17 @@ public:
         for (Finger& f : fingers_) {
             if (f.id != id) continue;
             f.x = x, f.y = y;
-            if (f.use == Use::Buttons) pull(f);
+            // (A thumb that came down a little beside the gas takes it as it slides there. It did nothing until it was lifted.
+            // The pedals alone: a hand that rests there or brushes past presses no button.)
+            if (f.use == Use::None && f.key == TouchKey::Count && trigger_under(x, y) != TouchKey::Count) f.use = Use::Pedal;
+            if (f.use == Use::Buttons || f.use == Use::Pedal) pull(f);
             if (f.use != Use::Stick) continue;
             // Past the stick's edge its middle comes along, so turning back
-            // answers at once however far the thumb has wandered.
-            const float dx = x - f.from_x, dy = y - f.from_y, length = std::hypot(dx, dy), reach = layout_.stick.w;
-            if (length > reach) f.from_x = x - dx / length * reach, f.from_y = y - dy / length * reach;
+            // answers at once however far the thumb has wandered. Across and
+            // up and down each by itself: a thumb that wanders up while it
+            // steers still steers all the way.
+            const float reach = layout_.stick.w;
+            f.from_x = std::clamp(f.from_x, x - reach, x + reach), f.from_y = std::clamp(f.from_y, y - reach, y + reach);
         }
     }
     // `lifted`: by the player. Not lifted, it was cancelled (the system took
@@ -271,19 +276,20 @@ public:
         s.nitrous = on(TouchKey::Nitrous), s.nitrous2 = on(TouchKey::Nitrous2);
         s.gear_down = on(TouchKey::GearDown), s.gear_up = on(TouchKey::GearUp);
         s.brake = trigger(TouchKey::Brake), s.gas = trigger(TouchKey::Gas);
-        // A finger never rests quite still: the first twelfth of the way is the middle.
+        // A finger never rests quite still: the first twelfth of the way is the middle, each way by itself.
         const Stick at = stick();
-        const float dx = at.at_x - at.x, dy = at.at_y - at.y, reach = std::max(layout_.stick.w, 1e-3f), length = std::hypot(dx, dy) / reach;
+        const float reach = std::max(layout_.stick.w, 1e-3f);
         constexpr float kRest = 1.0f / 12;
-        if (at.held && length > kRest) {
-            const float scale = std::min(1.0f, (length - kRest) / (1 - kRest)) / (length * reach);
-            s.x = std::clamp(dx * scale, -1.0f, 1.0f), s.y = std::clamp(dy * scale, -1.0f, 1.0f);
-        }
+        const auto way = [&](float from, float to) {
+            const float gone = (to - from) / reach, past = std::fabs(gone) - kRest;
+            return past <= 0 ? 0.0f : std::copysign(std::min(1.0f, past / (1 - kRest)), gone);
+        };
+        if (at.held) s.x = way(at.x, at.at_x), s.y = way(at.y, at.at_y);
         return s;
     }
 
 private:
-    enum class Use : uint8_t { None, Stick, Buttons, Pad, Alone };  // Alone: the small ones at the top: never slid onto
+    enum class Use : uint8_t { None, Stick, Buttons, Pedal, Pad, Alone };  // Pedal: slid onto a trigger from beside it; Alone: the small ones at the top: never slid onto
     struct Finger {
         uint64_t id;
         Use use;
@@ -342,6 +348,8 @@ private:
         if (f.use == Use::Buttons) {
             keys |= buttons_under(f.x, f.y);
             if (f.trigger != TouchKey::Count) keys |= bit(f.trigger);
+        } else if (f.use == Use::Pedal) {
+            keys |= bit(f.trigger);
         } else if (f.use == Use::Alone) {
             if (within(f.key, f.x, f.y, 14)) keys |= bit(f.key);
         } else if (f.use == Use::Pad) {

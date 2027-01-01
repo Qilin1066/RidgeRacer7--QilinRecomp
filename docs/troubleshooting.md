@@ -28,9 +28,14 @@ Three things are needed, all from your own disc and console software; the [READM
 | "Smart App Control" | It refuses programs that nobody has signed, and has no exception for a single one: it can only be turned off as a whole, and that protects the whole PC, so it is for you to decide. |
 | "which can be too long for the compiler" | Move the download to a short path, such as `C:\Games`. |
 | "This folder is in" (OneDrive and the like) | Move the download somewhere that isn't synchronised. |
+| "The game needs a graphics driver with Vulkan 1.3." | The launcher looks before it builds. Install the newest driver from the maker of the graphics card (on Linux, what the message names). A card whose newest driver has no Vulkan 1.3 can't run the game. |
+| "No program can be started from the folder" (Linux) | The folder is on a drive that is set to start no programs, or that can't mark them (FAT, exFAT). Unpack the download into your home folder. |
+| "is already open for this folder" | Another window of the launcher has this folder, or the game it started still runs (its window is hidden meanwhile). Close the game first; if nothing is to be seen, end the launcher in the system's list of programs, or restart the computer. |
 | "Building the game needs Apple's command line tools" (Mac) | Install them with the button there, then **Check again**. |
 
 Anything else: **Build again from scratch** compiles everything anew.
+
+**The launcher's window doesn't open.** Windows' blue box "Windows protected your PC" comes first for a program that isn't signed: **More info**, then **Run anyway**. If no window comes at all, build without one, in a terminal in the download's folder, and read what it says: `"Play Ridge Racer 7.exe" --setup "D:\path\to\your game folder"` on Windows, `./"Play Ridge Racer 7" --setup ~/path/to/your-game-folder` on Linux.
 
 ## The update doesn't finish
 
@@ -38,6 +43,7 @@ Anything else: **Build again from scratch** compiles everything anew.
 |---|---|
 | "Unpacking and installing..." stays for more than some minutes (0.18.0's launcher does this) | The new version is in place already, only the launcher doesn't come back. End it (Task Manager on Windows, the system monitor on Linux, Force Quit on a Mac) and start it again. |
 | "The download failed", "The download size differs from the published size" | Nothing was changed, and the version you have still plays. Try again, or get the new version from the release's page and unpack it over the folder. |
+| "the secure connection failed" | Put the computer's date and time right first. Then see whether an antivirus or a proxy reads secure connections, and leave GitHub out of that. |
 | "Can't move the kit folder aside" | A program has a file of the download open: a build, the game, an antivirus scan. Close it and try again. |
 
 Your saves, settings and texture packs are in the data folder, which no update touches.
@@ -46,7 +52,7 @@ Your saves, settings and texture packs are in the data folder, which no update t
 
 | Message | What to do |
 |---|---|
-| "no Vulkan loader was found", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
+| "no working graphics driver with Vulkan", "the Vulkan loader is older than 1.3", "no GPU here has what" | Install the newest driver for the graphics card from its maker. |
 | "This account may not use the graphics card" (Linux) | Add your account to the groups `render` and `video` (`sudo usermod -aG render,video $USER`), then log in again. |
 | "This game was built from ..., but ... is ...'s program" | The folder now holds another disc's `EBOOT.elf`. Choose the folder again and build. |
 | "can't be opened", "can't be read" with a file's name | The game folder's drive isn't connected, the file is held by another program, or the copy is damaged. |
@@ -78,6 +84,7 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 - **A button does nothing:** settings, Controls, **Test the controllers** shows what the controller sends and which of the game's buttons it presses.
 - **The car pulls to one side:** the same page shows a stick that doesn't rest in the middle. Raise the stick's dead zone.
+- **A wheel's pedals do the wrong thing, or nothing:** **Set the pedals** on the same page, and press each as it asks. **Turn for full lock** there sets how far the wheel has to be turned.
 - **No rumble:** the game was made before the DualShock 3 and never asks for it.
 - **"but this account may not read it" (Linux):** install your distribution's `steam-devices` package, then connect the controller again.
 
@@ -85,6 +92,10 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 "DISC 2: Net DISC" is there only when the game finds decrypted music. **Unlock the music DLC with RPCS3** in the launcher does that with your own RPCS3 and its licence files; restart the game afterwards.
 
+## "A PlayStation Network connection is required"
+
+This port has no online play, as the game's servers closed long ago: nothing is wrong with your connection, and there is nothing to set up. Everything else in the game works without it.
+
 ## Reporting a problem
 
-**Copy details for a report** in the settings puts the version, the graphics card and the changed settings on the clipboard; F9 packs the next pictures, the log and the settings into one file in the data folder's `captures`. If the game stopped, **Save crash report** in the launcher packs the logs into one file. Say on which course it happened, and whether it happens again there.
+**Copy details for a report** in the settings puts the version, the disc, the computer, the controllers, the changed settings and the notices on the clipboard; F9 packs the same with the next pictures and the logs into one file in the data folder's `captures`. In the launcher, **Save crash report** (after the game stopped) or **Save a report** (a build that failed, a game that doesn't start, or at any time under **More**) packs the logs, the system and the graphics card into one file, with your home folder's name taken out; look through it before you send it, and send that rather than the logs themselves. Say on which course it happened, and whether it happens again there.

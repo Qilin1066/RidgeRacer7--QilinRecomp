@@ -169,9 +169,18 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     if (!files && files.error().find(" has no USRDIR folder") != std::string::npos)
         return answer(2, "That game folder's PS3_GAME has no USRDIR folder in it, so the copy is incomplete. Copy PS3_GAME from your Ridge "
                          "Racer 7 disc again, whole. " + needed);
-    if (!files || files->usrdir.empty())
+    if (!files || files->usrdir.empty()) {
+        // (A disc image in it: the launcher takes the image itself, which a chooser for folders doesn't show.)
+        std::string image;
+        for (fs::directory_iterator it(input, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code kind;
+            std::string ending = utf8_path(it->path().extension());
+            for (char& c : ending) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            if (const std::string name = utf8_path(it->path().filename()); ending == ".iso" && !name.starts_with('.') && it->is_regular_file(kind) && (image.empty() || name < image)) image = name;
+        }
         return answer(2, "There's no PS3 game in that folder. Choose the folder holding PS3_GAME (with PS3_GAME/USRDIR/EBOOT.BIN in it), the copy of "
-                         "your Ridge Racer 7 disc. " + needed);
+                         "your Ridge Racer 7 disc. " + (image.empty() ? std::string() : "Or choose your disc image: " + image + " in that folder is one. ") + needed);
+    }
     if (files->sfo.empty())
         return answer(2, "That folder has a PS3 game's USRDIR but no PARAM.SFO beside it, so it can't be checked. Choose the folder holding PS3_GAME, "
                          "copied whole from your disc. " + needed);
@@ -261,8 +270,11 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     // The disc's data files, whole: RR7.DAT as long as the program's own directory of it says (archive.hpp).
     {
         const auto archive = find_archive(*elf);
-        if (const std::string problems = check_disc_files(files->usrdir, archive ? archive->size() : 0); !problems.empty())
+        std::string longer;
+        const bool measured = known_disc_file_size(program_hash, "RR7.DAT") != 0;
+        if (const std::string problems = check_disc_files(files->usrdir, archive ? archive->size() : 0, measured ? nullptr : &longer); !problems.empty())
             return with(3, "This is " + what + ", but its game files aren't all there. " + problems);
+        if (!longer.empty()) std::println(stderr, "qilin identify: {}", longer);
     }
     // The console's fonts.
     if (!options.flash || options.flash(*files).empty())

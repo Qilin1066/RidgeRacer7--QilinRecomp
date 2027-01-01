@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -50,7 +51,25 @@ struct GraphicsFacts {
     bool nvidia = false, amd = false, intel = false;  // the cards' makers (PCI)
     bool refused = false;  // the card's device file is there, and this account may not open it
     bool image_based = false;  // an image-based system (rpm-ostree: Fedora Atomic, Bazzite), whose /usr dnf can't change
+    bool flatpak = false;      // started in a Flatpak, whose own runtime has the driver, not the system
 };
+
+// os-release's PRETTY_NAME: the distribution as it names itself, or "".
+inline std::string release_name(std::string_view os_release) {
+    const auto values = parse_settings(os_release);
+    const auto it = values.find("PRETTY_NAME");
+    if (it == values.end()) return {};
+    std::string_view name = trim(it->second);
+    if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front()) name = name.substr(1, name.size() - 2);
+    return std::string(name);
+}
+// The distribution for a report: in a container (a Flatpak's, Steam's) `own` is the container's, `host` the
+// computer's ("" outside one): "Bazzite 41, in Freedesktop SDK 24.08".
+inline std::string distribution_name(std::string_view own, std::string_view host) {
+    const std::string inner = release_name(own), outer = release_name(host);
+    if (outer.empty() || outer == inner) return inner;
+    return inner.empty() ? outer : outer + ", in " + inner;
+}
 
 // os-release's ID and ID_LIKE, without their quotes, one after the other.
 inline std::string system_family(std::string_view os_release) {
@@ -76,6 +95,8 @@ enum class DriverFault {
 inline std::string driver_advice(const GraphicsFacts& facts, DriverFault fault) {
     if (facts.refused && fault != DriverFault::NoLoader)
         return "This account may not use the graphics card: add it to the groups \"render\" and \"video\", then sign out and in again.";
+    if (facts.flatpak)
+        return "This was started inside a Flatpak, which brings its own graphics driver: in a terminal, flatpak update - then start this again.";
     if (fault == DriverFault::TooOld)
         return "Update this system's graphics driver: Mesa 22 and NVIDIA's 510, or later, have Vulkan 1.3 where the graphics card can do it.";
     const auto words = split_names(facts.system);
@@ -105,6 +126,72 @@ inline std::string driver_advice(const GraphicsFacts& facts, DriverFault fault) 
     if (command.empty())
         return "Install your graphics driver's Vulkan support (Mesa's mesa-vulkan-drivers, or your NVIDIA driver's), then start this again.";
     return "In a terminal: " + command + " - then start this again.";
+}
+
+// A Vulkan result by its name, for a message somebody can look up (those starting Vulkan and
+// listing the devices can give), or its number.
+inline std::string vulkan_result_name(int result) {
+    switch (result) {
+        case -1: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case -2: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case -3: return "VK_ERROR_INITIALIZATION_FAILED";
+        case -6: return "VK_ERROR_LAYER_NOT_PRESENT";
+        case -7: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case -9: return "VK_ERROR_INCOMPATIBLE_DRIVER";
+        default: return "VkResult " + std::to_string(result);
+    }
+}
+
+// A graphics device's line in a problem report. `driver`: as the driver itself says it ("NVIDIA 566.36",
+// "radv Mesa 24.2.8"), or its number.
+inline std::string graphics_line(std::string_view name, std::uint32_t api, std::string_view driver, bool software) {
+    return "Graphics: " + std::string(name) + ", Vulkan " + std::to_string(api >> 22 & 0x7F) + "." + std::to_string(api >> 12 & 0x3FF) + "." +
+           std::to_string(api & 0xFFF) + ", driver " + (driver.empty() ? std::string("unknown") : std::string(driver)) +
+           (software ? " (drawn by the processor)" : "") + "\n";
+}
+
+// "Copy the message": what failed, with what the one who reads it asks for first.
+inline std::string copied_message(std::string_view build, std::string_view launcher, std::string_view system, std::string_view failure,
+                                  std::string_view errors) {
+    std::string out = std::string(build) + "\nLauncher " + std::string(launcher) + ", " + std::string(system) + "\n" + std::string(failure);
+    if (!errors.empty()) out += "\n" + std::string(errors);
+    return out;
+}
+
+// A failed secure connection (WinHTTP's code, curl's 35 and 60): what is wrong is nearly always on this computer.
+inline constexpr const char* kSecureFailure =
+    "the secure connection failed (check this computer's date and time, then whether an antivirus or a proxy reads secure connections)";
+
+// The launcher's window in the room the screen has for windows (0: unknown): a small screen at a large scale
+// (1280x800 at 150 %, a handheld) had its lowest row of buttons below the edge.
+struct WindowSize {
+    int width = 0, height = 0;
+    bool operator==(const WindowSize&) const = default;
+};
+inline WindowSize fit_window(WindowSize wanted, WindowSize room) {
+    // (The frame and its title bar are around the size asked for.)
+    if (room.width > 0) wanted.width = std::min(wanted.width, room.width * 95 / 100);
+    if (room.height > 0) wanted.height = std::min(wanted.height, room.height * 90 / 100);
+    return wanted;
+}
+
+// What the launcher is started again with after an update: what it was started with.
+inline std::vector<std::string> restart_arguments(std::string_view game, bool play, const std::vector<std::string>& extra) {
+    std::vector<std::string> out;
+    if (!game.empty()) out.insert(out.end(), {"--game", std::string(game)});
+    if (play) out.emplace_back("--play");
+    if (!extra.empty()) {
+        out.emplace_back("--");
+        out.insert(out.end(), extra.begin(), extra.end());
+    }
+    return out;
+}
+
+// What Ctrl+V says of a pasted path that can't be taken; "" for one that can (`there`: whole, and something is at it), and
+// for text that isn't a path.
+inline std::string pasted_path_note(std::string_view path, bool there) {
+    if (there || path.empty() || path.size() > 1024 || path.find_first_of("/\\") == std::string_view::npos) return {};
+    return "There is nothing at " + std::string(path) + ". Copy the whole path, from the drive or the first slash on.";
 }
 
 // Where macOS runs an app from when it was opened without having been moved

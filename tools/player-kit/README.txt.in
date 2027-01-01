@@ -69,8 +69,8 @@ Playing
 1. Unzip the download anywhere. Building the game needs about 2 GB free on
    that drive, and a few minutes the first time.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your game folder" and pick the folder above, or drag it
-   onto the window.
+3. Click "Choose your game folder" and pick the folder above ("Choose your
+   disc image" for an image), or drag it onto the window.
 4. Wait for the first build. The game's code is recompiled from your
    EBOOT.elf and compiled with the compiler in this download, as many files
    at once as your PC's memory allows (each takes up to about
@@ -84,7 +84,9 @@ the game again first, recompiling only what changed. Leave the game folder
 where it is: the game reads its files from it while you play.
 
 The game's output is in work\run.log and work\run-errors.log, and the
-build's in work\build.log. Send them when reporting a problem.
+build's in work\build.log. To report a problem, press "Save a report" (on the
+More page, or where a build or the game failed): it packs them into one file,
+with your home folder's name taken out. Look through it before you send it.
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
@@ -123,6 +125,14 @@ bug report (in captures, in the folder below).
 Settings (ridgeracer7.ini), saves (dev_hdd0) and the shader cache are kept
 in %LOCALAPPDATA%\qilin\@GAME@, with the folder you chose and the build's
 cache of compiled files (build-cache).
+
+Saves from a phone or another computer: copy the .zip of the Android app's
+"Back up saves" into that folder, or a .zip of the other computer's savedata
+folder (dev_hdd0/home/00000001/savedata), or of one save's folder in it. In
+the game: F1, Save recovery, Previous saves, "Use this save...". It takes the
+place of yours at the next start; yours is kept as a copy first. To bring this
+computer's save to the phone, zip the savedata folder and choose it with the
+app's "Restore saves".
 
 The big files can go to another folder or drive: More, Room on the disk,
 "Keep them in another folder..." (D:\Games, say).

@@ -430,4 +430,11 @@ bool png_pixels(std::span<const uint8_t> file, uint32_t width, uint32_t height, 
     return true;
 }
 
+bool inflate_raw(std::span<const uint8_t> packed, std::string& out, size_t size) {
+    out.resize(size + kSlack);
+    const bool whole = inflate(packed, reinterpret_cast<uint8_t*>(out.data()), size);
+    out.resize(whole ? size : 0);
+    return whole;
+}
+
 }  // namespace qilin::host

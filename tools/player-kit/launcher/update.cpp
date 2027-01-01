@@ -612,8 +612,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     // (Unpacked it is about what this version's files are, more than twice the download.)
     const std::uint64_t need = progress.total + std::max<std::uint64_t>(progress.total, progress.total ? folder_size(kit.kit) : 0);
     if (const std::uintmax_t left = room_at(staging); left < need)
-        return give_up("The update needs over " + show_bytes(need) + " free beside this folder, and there are " +
-                       show_bytes(left) + ". Free some space, then try again.");
+        return give_up("The update needs over " + show_bytes(need) + " free on " + disk_of(staging.parent_path()) + ", and it has " +
+                       show_bytes(left) + " free. Free some space there, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
     if (const auto got = fetch(release.asset_url, archive, progress.received, cancel, &progress.waiting); !got) {
         if (cancel) return stopped();
@@ -1111,10 +1111,10 @@ std::string remove_update_leftovers(const Kit& kit) {
     return problem;
 }
 
-std::expected<void, std::string> start_detached(const fs::path& exe, std::string_view game) {
+std::expected<void, std::string> start_detached(const fs::path& exe, std::vector<std::string> args) {
     Command c;
     c.exe = exe;
-    if (!game.empty()) c.args = {"--game", std::string(game)};
+    c.args = std::move(args);
 #if defined(__APPLE__)
     // The executable is in <app>/Contents/MacOS, under the installed app's name.
     c.cwd = exe.parent_path().parent_path().parent_path();

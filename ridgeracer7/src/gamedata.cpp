@@ -36,6 +36,7 @@
 #include "bytes.hpp"
 #include "kernel.hpp"
 #include "renderer.hpp"
+#include "save_screens.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -215,7 +216,7 @@ void cellGameDataCheckCreate2(Cpu& c) {
         return;
     }
     const std::filesystem::space_info space = std::filesystem::space(game().hdd, error);
-    const uint64_t free_kb = error || space.available == std::uintmax_t(-1) ? 0 : space.available / 1024;
+    const uint64_t free_kb = room_to_tell_kb(space, error);
     uint64_t system_kb = 1;
     uint32_t size_kb = 0;
     if (made_up) {

@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <SDL3/SDL_video.h>
+
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "../src/swapchain.hpp"
@@ -180,6 +182,84 @@ bool vulkan_13_device() {
     return ok;
 }
 
+// No graphics driver: told in plain words, with what to do, not as a Vulkan call's result.
+int no_driver_test() {
+    try {
+        const qilin::host::Attempt attempt;
+        qilin::host::Gpu gpu = qilin::host::Gpu::create({}, false);
+        gpu.destroy();
+        return std::puts("vktest: this computer's driver is found all the same: skipped"), 77;
+    } catch (const qilin::host::NoDevice& none) {
+        std::printf("vktest: without a driver: %s\n", none.why.c_str());
+        const bool plain = (none.why.find("no working graphics driver") != std::string::npos || none.why.find("may not use the graphics card") != std::string::npos) && none.why.find("VK_ERROR") == std::string::npos;
+        return plain ? 0 : 1;
+    }
+}
+
+// A window that can be seen, maximised and minimised: only by hand, on a desktop of its own (QILIN_TEST_WINDOW_STATES=1).
+int window_states_test() {
+    namespace host = qilin::host;
+    if (!std::getenv("QILIN_TEST_WINDOW_STATES")) return std::puts("vktest: --window-states shows a window (QILIN_TEST_WINDOW_STATES=1)"), 77;
+    host::Display::Options o;
+    o.width = 640, o.height = 360, o.x = 120, o.y = 130, o.remembered = true;
+    host::Display display(o);
+    auto* const window = static_cast<SDL_Window*>(display.sdl_window());
+    const std::vector<uint8_t> frame(8 * 4 * 4, 200);
+    (void)display.take_present_stats();
+    const auto go_on = [&](int ms) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        uint32_t shown = 0;
+        while (std::chrono::steady_clock::now() < until) {
+            (void)display.poll();
+            display.present(8, 4, frame.data(), 2.0f, 4);
+            shown += display.take_present_stats().presents;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return shown;
+    };
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+        failures += !ok;
+    };
+    int x = 0, y = 0, w = 0, h = 0;
+    bool maximized = false;
+    const auto place = [&](const char* when) {
+        const bool known = display.window_geometry(x, y, w, h, maximized);
+        std::printf("     %s: %d, %d, %dx%d%s\n", when, x, y, w, h, maximized ? " maximised" : "");
+        return known;
+    };
+    check(go_on(1000) > 10 && place("open") && x == 120 && y == 130 && w == 640 && h == 360, "opens where it was left");
+    SDL_MaximizeWindow(window);
+    (void)go_on(700), x = y = w = h = 0;
+    check(place("maximised") && maximized && x == 120 && y == 130 && w == 640 && h == 360, "maximised: the place before it is known");
+    display.move_to("");
+    (void)go_on(700);
+    check((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0, "moved to a display while maximised: maximised there");
+    SDL_RestoreWindow(window);
+    (void)go_on(1000);
+    check(place("restored") && !maximized && x != 120 && w == 640, "and it did move");
+    const int own_x = x, own_y = y;
+    // (In the desktop's own mode: Windows refuses another to a desktop nobody sees, where this runs.)
+    host::Picture as_it_is;
+    as_it_is.match_refresh = false;
+    display.set_picture(as_it_is);
+    display.set_fullscreen(true);
+    (void)go_on(700), x = y = w = h = 0;
+    check(display.fullscreen() && place("full screen") && !maximized && x == own_x && y == own_y && w == 640 && h == 360, "full screen: the place before it is known");
+    display.set_fullscreen(false);
+    (void)go_on(700);
+    SDL_MinimizeWindow(window);
+    (void)go_on(300), x = y = w = h = 0;
+    check(display.minimized() && display.out_of_sight() && go_on(1500) == 0, "minimised: nothing is drawn");
+    check(place("minimised") && x == own_x && w == 640, "minimised: the place before it is known");
+    SDL_RestoreWindow(window);
+    check(go_on(700) > 10, "pictures again once it is back");
+    std::printf("     the worst frame: %.0f ms\n", display.frame_times().summary().worst_ms);
+    check(display.frame_times().summary().worst_ms < 1000, "the time minimised isn't a frame's");
+    return failures != 0;
+}
+
 // A window (hidden) whose surface and device are lost, as a driver's update, a screen's change or a remote session's start
 // takes them: pictures reach it again after each. QILIN_TEST_SURFACE_LOST names the images the surface is lost at.
 int window_test() {
@@ -240,12 +320,58 @@ int window_test() {
         return VK_SUCCESS;
     };
     if (!lose_and_make_again("a window moved to another device's screen")) return 1;
+    // No memory for a moment, wherever the window's images are asked for, handed over or looked up: the picture comes later.
+    static PFN_vkQueuePresentKHR present;
+    static PFN_vkGetPhysicalDeviceSurfaceFormatsKHR formats;
+    static PFN_vkGetPhysicalDeviceSurfacePresentModesKHR modes;
+    static int refusals, asked;
+    acquire = vkAcquireNextImageKHR, present = vkQueuePresentKHR;
+    formats = vkGetPhysicalDeviceSurfaceFormatsKHR, modes = vkGetPhysicalDeviceSurfacePresentModesKHR;
+    refusals = 12;
+    vkAcquireNextImageKHR = [](VkDevice device, VkSwapchainKHR chain, uint64_t limit, VkSemaphore s, VkFence f, uint32_t* i) {
+        if (refusals > 6) return --refusals, VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return acquire(device, chain, limit, s, f, i);
+    };
+    vkQueuePresentKHR = [](VkQueue queue, const VkPresentInfoKHR* info) {
+        if (refusals > 0) return --refusals, VK_ERROR_OUT_OF_HOST_MEMORY;
+        return present(queue, info);
+    };
+    const auto steps = [&] { vkGetPhysicalDeviceSurfaceFormatsKHR = formats, vkGetPhysicalDeviceSurfacePresentModesKHR = modes; };
+    static int looks;
+    looks = 6;
+    vkGetPhysicalDeviceSurfaceFormatsKHR = [](VkPhysicalDevice gpu, VkSurfaceKHR surface, uint32_t* n, VkSurfaceFormatKHR* out) {
+        if (looks > 3) return --looks, VK_ERROR_OUT_OF_HOST_MEMORY;
+        return formats(gpu, surface, n, out);
+    };
+    vkGetPhysicalDeviceSurfacePresentModesKHR = [](VkPhysicalDevice gpu, VkSurfaceKHR surface, uint32_t* n, VkPresentModeKHR* out) {
+        if (looks > 0) return --looks, VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return modes(gpu, surface, n, out);
+    };
+    try {
+        const host::Attempt attempt;
+        if (!reach(20) || refusals || looks) return std::printf("vktest: no picture after memory was short (%d, %d left)\n", refusals, looks), 1;
+    } catch (const host::NoDevice& ended) {
+        return std::printf("vktest: memory short for a moment ends the game: %s\n", ended.why.c_str()), 1;
+    }
+    steps();
+    vkQueuePresentKHR = present;
+    // Out of date each time: tried at the display's pace, not as fast as the processor goes.
+    vkAcquireNextImageKHR = [](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*) { return ++asked, VK_ERROR_OUT_OF_DATE_KHR; };
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < until) {
+        (void)display->poll();
+        display->present(8, 4, frame.data(), 2.0f, 4);
+    }
+    vkAcquireNextImageKHR = acquire;
+    std::printf("vktest: always out of date: the images made anew %d times in half a second\n", asked);
+    if (asked > 40 || !reach(6)) return std::puts("vktest: a window always out of date isn't paced, or never comes back"), 1;
     std::puts("vktest: the window's surface and device lost and made again: passed");
     return 0;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--no-driver") return no_driver_test();
     if (!swapchain_capabilities()) {
         std::fputs("vktest: swapchain capability selection failed\n", stderr);
         return 1;
@@ -255,6 +381,7 @@ int main(int argc, char** argv) {
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;  // CI under Xvfb and Mesa: a skip is a failure
     }
     if (argc > 1 && std::string_view(argv[1]) == "--window") return window_test();
+    if (argc > 1 && std::string_view(argv[1]) == "--window-states") return window_states_test();
     qilin::host::Display::Options o;
     o.headless = true;
     o.width = 64;
@@ -620,6 +747,13 @@ int main(int argc, char** argv) {
         const auto refreshed = d.read_back();
         if (refreshed != first || d.frame_times().size() != frame_samples) {
             std::puts("vktest: refreshing an external image changed output or counted a new game frame");
+            ++failures;
+        }
+        // Shown another way from here on: what was measured before says nothing of it, nor does the time until the next picture.
+        d.forget_frame_times();
+        d.present_image(ready.image, ready.view, 8, 4, 2.0f, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (frame_samples == 0 || d.frame_times().size() != 0) {
+            std::puts("vktest: the frame times of before are still counted after a setting changed");
             ++failures;
         }
         vkCmdPipelineBarrier2 = forward_barrier;

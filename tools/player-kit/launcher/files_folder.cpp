@@ -39,6 +39,11 @@ std::expected<void, std::string> copy_file_checked(const fs::path& from, const f
     if (!in) return std::unexpected("can't read " + show(from));
     std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
+    // (A read that fails part-way, a bad sector or a drive taken out, ends the stream like the file's end.)
+    std::error_code size_ec;
+    const std::uintmax_t size = fs::file_size(long_path(from), size_ec);
+    if (size_ec) return std::unexpected("can't read " + show(from) + ": " + size_ec.message());
+    std::uintmax_t copied = 0;
     Sha256 hash;
     std::vector<char> buffer(std::size_t{1} << 20);
     while (in) {
@@ -48,9 +53,11 @@ std::expected<void, std::string> copy_file_checked(const fs::path& from, const f
         if (got <= 0) break;
         hash.add(std::string_view(buffer.data(), static_cast<std::size_t>(got)));
         if (!out.write(buffer.data(), got)) return std::unexpected("can't write " + show(to));
+        copied += static_cast<std::uintmax_t>(got);
         if (progress) progress->done += static_cast<std::uint64_t>(got);
     }
     if (in.bad() || !in.eof()) return std::unexpected("can't read " + show(from));
+    if (copied != size) return std::unexpected("can't read " + show(from) + " to its end");
     out.close();
     if (!out) return std::unexpected("can't write " + show(to));
     const Settling settled = settle_on_disk(to, 0, cancel);
@@ -189,9 +196,13 @@ std::expected<bool, std::string> copy_disc(const fs::path& from, const fs::path&
 #endif
     if (ec) return give_up("can't make " + show(to) + ": " + ec.message());
     for (const std::string_view suffix : kDiscNotes) {
+        // (An earlier launcher's disc has fewer. One that is there and can't be read isn't left out:
+        // the old disc goes with its notes, and the new one would never have it.)
+        std::error_code status;
+        if (fs::symlink_status(long_path(note_of(from, suffix)), status).type() == fs::file_type::not_found) continue;
         const auto text = read_file(note_of(from, suffix), 16 << 20);
-        if (!text) continue;  // (an earlier launcher's disc has fewer)
-        if (const auto written = write_file(note_of(to, suffix), *text); !written) {
+        const auto written = text ? write_file(note_of(to, suffix), *text) : std::unexpected(text.error());
+        if (!written) {
             const std::string why = written.error();
             std::string ignored;
             remove_unpacked_disc(to, ignored);

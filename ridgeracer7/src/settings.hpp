@@ -22,6 +22,7 @@
 #include <string_view>
 #include <vector>
 
+#include "computer_time_zone.hpp"
 #include "machine.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/player_places.hpp"
@@ -85,7 +86,7 @@ const Language* language_named(std::string_view name);
 struct ConsoleSettings {
     int32_t language = 1;      // CELL_SYSUTIL_LANG_ (kLanguages): 1 English (US), 0 Japanese, 2 French, ...
     int32_t enter_button = 1;  // which button confirms: 1 cross, 0 circle (a Japanese console's)
-    int32_t time_zone = 0;     // minutes from UTC
+    int32_t time_zone = 0;     // minutes from UTC, or kComputerTimeZone
     std::string nickname = "PS3";
     std::string user_name = "User";
 };
@@ -180,7 +181,7 @@ struct Settings {
     bool night_mode = false;          // loud moments quieter, quiet ones louder
     int balance = 0;                  // -100 (left only) to 100 (right only)
     bool mute_unfocused = false;      // silent while another window has the keyboard
-    std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
+    std::string sound_device;         // the playback device by its name; empty: the system's default
     unsigned sound_extra_ms = 0;      // sound kept queued for the device beyond the usual, 0 to kSoundExtraMost
     // [controls]
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
@@ -189,6 +190,8 @@ struct Settings {
     bool wheel_force = true;          // a steering wheel is given the game's forces
     unsigned wheel_force_strength = 30;  // of the wheel's own most, 0-100
     bool wheel_force_reverse = false; // its driver has left and right the other way round
+    std::string wheel_pedals;         // its pedals as the player set them (wheel_pedals.hpp's text); empty: found by themselves
+    unsigned wheel_turn = 100;        // this much of its turn is full lock, 10-100
     std::array<std::vector<Binding>, kControlCount> controls;
     std::vector<Binding> mute;        // the inputs that turn the sound off and on; none unless the player gives it some
     // The inputs of one row of the menu's table: a control, or (kMuteRow) the mute.
@@ -207,7 +210,7 @@ struct Settings {
     std::string enter_button = "cross";  // cross or circle
     std::string nickname = "PS3";
     std::string user_name = "User";
-    int time_zone = 0;  // minutes from UTC, -720 to 840
+    int time_zone = kComputerTimeZone;  // minutes from UTC, -720 to 840, or as the computer's
 };
 
 Settings default_settings();
@@ -219,6 +222,9 @@ void default_picture(Settings& s);
 enum class Level : uint8_t { light, balanced, best };
 void picture_level(Settings& s, Level level);
 void least_delay(Settings& s);
+// Whether the settings are that now.
+bool is_picture_level(const Settings& s, Level level);
+bool is_least_delay(const Settings& s);
 // How to drive, for the menu's Controls page: nothing in the game or the port said which key accelerates (a player's
 // report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
 // `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a
@@ -296,7 +302,8 @@ ControlTable control_table(const Settings& s, const std::function<int(const std:
 // What the host has, as of one poll.
 struct HostInput {
     uint32_t buttons = 0;                  // host::PadButton bits (and kPadClick)
-    std::function<bool(int)> key_down;     // by code; may be empty (no keyboard)
+    // By code, 0: not held; held, higher the later it was pressed, where that is known. May be empty (no keyboard).
+    std::function<uint32_t(int)> key_down;
     float left_x = 0, left_y = 0, right_x = 0, right_y = 0;  // -1 to 1, y up
     float left_trigger = 0, right_trigger = 0;               // 0 to 1
     // A steering wheel's pedals, 0 to 1: they press the buttons that accelerate and brake in the game's own controller
@@ -312,7 +319,9 @@ struct HostInput {
 // to a trigger (pad:LT, pad:RT) is held from a sixteenth of its pull and
 // takes its pressure from it, so that throttle and brake can be held part
 // way; any other input presses its button all the way. A key bound to a
-// stick's direction pushes that stick all the way.
+// stick's direction pushes that stick all the way. Of two keys held for
+// opposite directions the one pressed last counts: no stick or D-pad goes
+// both ways, and changing from one to the other overlaps.
 PadState compose(const ControlTable& t, const HostInput& in);
 // The same as a steering wheel does it (usb_wheel.hpp), for the game's own wheel driver: `pad` is compose's of `in`
 // without its pedals. The pedals are the wheel's, or how far the configuration's accelerator and brake are pressed.

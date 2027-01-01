@@ -34,6 +34,14 @@ enum class PauseFor : unsigned { menu = 1, unfocused = 2, background = 4, lost_d
 // From the window's thread: ask for the pause, or end it (every held thread goes on).
 void request_pause(bool on, PauseFor who = PauseFor::menu);
 bool pause_requested();
+// Whether the game is to be paused now for something that `happened` (the computer was locked), which is settled with it.
+// Not where the setting is off, nor with a pause the player ends already there (the menu's, another window's); one that ends
+// by itself (the graphics device gone for a moment) is waited for.
+constexpr bool pause_for_it(bool& happened, bool wanted, bool players_pause, bool any_pause) {
+    if (!happened || (wanted && !players_pause && any_pause)) return false;
+    happened = false;
+    return wanted && !players_pause;
+}
 // Whether that thread is held now.
 bool held_at(HoldPoint where);
 // The game's frames have stopped: the RSX's thread is held at a flip.
@@ -42,6 +50,11 @@ inline bool frames_held() { return held_at(HoldPoint::flip); }
 // From the runtime's thread at that point: returns at once unless a pause is
 // asked for, or else waits until it's over. True if it waited.
 bool hold_while_paused(HoldPoint where);
+
+// The same, but for `most` at the longest, or until wake_held: true if the pause still goes on then (and the thread, held
+// until it is back here, has something else to see to).
+bool held_for(HoldPoint where, std::chrono::milliseconds most);
+void wake_held(HoldPoint where);
 
 // From the window's thread, with nothing to do: until the game hands over another flip's picture (its thread comes to
 // HoldPoint::flip), or `most` is over. At once if one came since the last call.

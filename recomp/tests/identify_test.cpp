@@ -15,6 +15,7 @@
 #include "elf.hpp"
 #include "elf_builder.hpp"
 #include "identify.hpp"
+#include "launcher_words.hpp"
 #include "sha256.hpp"
 #include "title.hpp"
 #include "qilin/command_line.hpp"
@@ -159,6 +160,13 @@ int test_command_line(const fs::path& qilin_exe) {
     CHECK(run_program(qilin_exe, {"identify", game, "--build", "--json"}, out) == 2);
     CHECK(has(file_text(out), "--build needs a name after it"));
 
+    // The folder of the fonts, for "Play on iPad", in UTF-8; none named for a folder that isn't a game's.
+    CHECK(run_program(qilin_exe, {"fonts", game}, out) == 0);
+    std::string fonts = file_text(out);
+    while (fonts.ends_with('\n') || fonts.ends_with('\r')) fonts.pop_back();
+    CHECK(fs::equivalent(native_path(fonts), game / "dev_flash" / "data" / "font"));
+    CHECK(run_program(qilin_exe, {"fonts", game / u8"\u4fdd"}, out) == 1 && file_text(out).empty());
+
     // A file read and one written (--json), both named by arguments.
     const fs::path info = root / u8"info \u4fdd\u5b58 \u00e9.json";
     CHECK(run_program(qilin_exe, {"info", game / "PS3_GAME" / "PARAM.SFO", "--json", info}, root / "info.txt") == 0);
@@ -200,6 +208,12 @@ int main(int argc, char** argv) {
     if (!program) return 1;
     const std::string self_hash = sha256_hex(make_self(elf)), program_hash = program_sha256(*program);
     const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash, "Ridge Racer 7"}};
+    // (The launcher shows each answer in its language: no sentence of one is left in English.)
+    const auto look = [](const fs::path& input, const IdentifyOptions& o) {
+        Identity id = identify(input, o);
+        failures += english_left(id.message);
+        return id;
+    };
     const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game, .make_program = nullptr};
 
     // A file another program holds alone, or a folder that can't be listed, is called that: not damaged, not without a game.
@@ -209,14 +223,14 @@ int main(int argc, char** argv) {
                                  game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {
         const HANDLE h = CreateFileW(held.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         CHECK(h != INVALID_HANDLE_VALUE);
-        const Identity id = identify(game, options);
+        const Identity id = look(game, options);
         CHECK(id.code == 2 && has(id.message, "can't be opened: another program may ") && !has(id.message, "damaged"));
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
 #else
     fs::permissions(game, fs::perms::none);
     if (std::error_code closed; fs::directory_iterator(game, closed), closed) {  // (root lists it all the same)
-        const Identity id = identify(game, options);
+        const Identity id = look(game, options);
         CHECK(id.code == 2 && has(id.message, "That folder can't be opened"));
     }
     fs::permissions(game, fs::perms::owner_all);
@@ -225,7 +239,7 @@ int main(int argc, char** argv) {
     // The supported build, from the disc's folder, PS3_GAME or USRDIR.
     make_game(game, elf, "BLUS30001", "01.02", true, true);
     for (const fs::path& given : {game, game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {
-        const Identity i = identify(given, options);
+        const Identity i = look(given, options);
         CHECK(i.code == 0 && i.ok);
         CHECK(i.title == "Ridge Racer 7 (USA)" && i.id == "BLUS30001" && i.version == "01.02");
         CHECK(has(i.message, "the right game folder"));
@@ -255,7 +269,7 @@ int main(int argc, char** argv) {
     // No decrypted program: how to make it with RPCS3.
     make_game(game, elf, "BLUS30001", "01.02", false, true);
     {
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLUS30001");
         CHECK(has(i.message, "EBOOT.elf") && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "PS3_GAME/USRDIR"));
         CHECK(!has(i.message, "fonts weren't found"));
@@ -263,7 +277,7 @@ int main(int argc, char** argv) {
     // Neither: both said at once (with RPCS3 beside the game, which does both), not the fonts only after EBOOT.elf is made.
     make_game(game, elf, "BLUS30001", "01.02", false, false);
     {
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "The PS3's fonts weren't found either") &&
               has(i.message, "Install Firmware") && has(i.message, "named RPCS3"));
     }
@@ -271,10 +285,10 @@ int main(int argc, char** argv) {
     {
         const fs::path above = game.parent_path() / "games";
         make_game(above / "Ridge Racer 7 (USA)", elf, "BLUS30001", "01.02", true, true);
-        const Identity one = identify(above, options);
+        const Identity one = look(above, options);
         CHECK(one.code == 0 && one.ok && one.id == "BLUS30001");
         make_game(above / "Another copy", elf, "BLUS30001", "01.02", true, true);
-        const Identity two = identify(above, options);
+        const Identity two = look(above, options);
         CHECK(two.code == 2 && has(two.message, "more than one game folder (Another copy, Ridge Racer 7 (USA))"));
         std::error_code ec;
         fs::remove_all(above, ec);
@@ -284,7 +298,7 @@ int main(int argc, char** argv) {
         const fs::path above = game.parent_path() / "Games (PS3)";
         make_game(above / "A", elf, "BLUS30001", "01.02", true, true);
         make_game(above / "B", elf, "BLUS30001", "01.02", true, true);
-        const Identity two = identify(above, options);
+        const Identity two = look(above, options);
         CHECK(two.code == 2 && has(two.message, "more than one game folder (A, B): choose"));
         std::error_code ec;
         fs::remove_all(above, ec);
@@ -293,7 +307,7 @@ int main(int argc, char** argv) {
     {
         const fs::path cut = game.parent_path() / "cut short";
         write(cut / "PS3_GAME" / "PARAM.SFO", Bytes{1});
-        const Identity i = identify(cut, options);
+        const Identity i = look(cut, options);
         CHECK(i.code == 2 && has(i.message, "no USRDIR folder") && has(i.message, "incomplete"));
         const auto found = find_game(cut);
         CHECK(!found && has(found.error(), "has no USRDIR folder"));
@@ -312,7 +326,7 @@ int main(int argc, char** argv) {
             CHECK(by_name && !by_name->elf.empty() && !by_name->sfo.empty());
             const auto here = find_game(".");
             CHECK(here && !here->self.empty() && !here->sfo.empty());
-            const Identity dot = identify(".", options);
+            const Identity dot = look(".", options);
             if (dot.code != 0) std::println(stderr, "identify(.): {}", dot.message);
             CHECK(dot.code == 0);
             fs::current_path(was, ec);
@@ -321,70 +335,70 @@ int main(int argc, char** argv) {
     // No fonts: how to install the system software.
     make_game(game, elf, "BLUS30001", "01.02", true, false);
     {
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && !i.ok);
         CHECK(has(i.message, "fonts") && has(i.message, "Install Firmware") && has(i.message, "dev_flash"));
     }
     // Another game, another version.
     make_game(game, elf, "BLES00001", "01.00", true, true);
     {
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLES00001" && i.version == "01.00");
         CHECK(has(i.message, "BLES00001, Europe, version 01.00") && has(i.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02."));
     }
     make_game(game, elf, "BLUS30001", "01.00", true, true);
-    CHECK(identify(game, options).code == 3);
+    CHECK(look(game, options).code == 3);
     // Another program (a changed EBOOT.BIN; a decrypted program that isn't this EBOOT.BIN's).
     {
         Bytes changed = elf;
         changed[kTextAt] ^= 0xff;
         make_game(game, changed, "BLUS30001", "01.02", true, true);
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && has(i.message, "EBOOT.BIN isn't the one on the disc"));
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         write(game / "PS3_GAME" / "USRDIR" / "EBOOT.elf", changed);
-        const Identity j = identify(game, options);
+        const Identity j = look(game, options);
         CHECK(j.code == 3 && has(j.message, "isn't the decrypted program"));
         write(game / "PS3_GAME" / "USRDIR" / "EBOOT.elf", Bytes{1, 2});
-        CHECK(identify(game, options).code == 3);
+        CHECK(look(game, options).code == 3);
     }
     // What can't be read: nothing there, a file, an empty folder, a folder with no PARAM.SFO; a build it doesn't know.
     {
-        CHECK(identify(root / "nothing", options).code == 2);
+        CHECK(look(root / "nothing", options).code == 2);
         write(root / "two bytes.bin", Bytes{9, 0});
-        CHECK(identify(root / "two bytes.bin", options).code == 2);
-        CHECK(has(identify(root / "two bytes.bin", options).message, "That's a file, not a game folder."));
+        CHECK(look(root / "two bytes.bin", options).code == 2);
+        CHECK(has(look(root / "two bytes.bin", options).message, "That's a file, not a game folder."));
         write(root / "Ridge Racer 7.ISO", Bytes{9, 0});
-        const Identity image = identify(root / "Ridge Racer 7.ISO", options);
+        const Identity image = look(root / "Ridge Racer 7.ISO", options);
         CHECK(image.code == 2 && has(image.message, "disc image (.iso)") && has(image.message, "PS3_GAME"));
-        CHECK(has(identify(root / "nothing", options).message, "That isn't a game folder."));
+        CHECK(has(look(root / "nothing", options).message, "That isn't a game folder."));
         fs::create_directories(root / "empty");
-        const Identity i = identify(root / "empty", options);
+        const Identity i = look(root / "empty", options);
         CHECK(i.code == 2 && !i.ok && has(i.message, "PS3_GAME"));
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         fs::remove(game / "PS3_GAME" / "PARAM.SFO");
-        CHECK(identify(game, options).code == 2);
+        CHECK(look(game, options).code == 2);
         IdentifyOptions unknown = options;
         unknown.want = "Ridge Racer 7 (Japan)";
-        CHECK(identify(game, unknown).code == 2);
+        CHECK(look(game, unknown).code == 2);
     }
     // The downloads' name takes every build under it: the USA disc pinned, the Japanese one (not yet seen) on its title id.
     {
         const SupportedBuild both[] = {builds[0], {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"}};
         const IdentifyOptions any{.want = "Ridge Racer 7", .builds = both, .flash = flash_in_game, .make_program = nullptr};
         make_game(game, elf, "BLUS30001", "01.02", true, true);
-        CHECK(identify(game, any).code == 0 && identify(game, any).title == "Ridge Racer 7 (USA)");
+        CHECK(look(game, any).code == 0 && look(game, any).title == "Ridge Racer 7 (USA)");
         make_game(game, elf, "BLJS10001", "01.00", true, true);
-        const Identity j = identify(game, any);
+        const Identity j = look(game, any);
         CHECK(j.code == 0 && j.ok && j.title == "Ridge Racer 7 (Japan)" && j.id == "BLJS10001" && j.version == "01.00");
         CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "isn't officially supported"));
         // The downloads' older name is still the USA disc alone.
-        CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game, .make_program = nullptr}).code == 3);
+        CHECK(look(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game, .make_program = nullptr}).code == 3);
         // Still checked: the decrypted program is there, and is EBOOT.BIN's.
         make_game(game, elf, "BLJS10001", "01.00", false, true);
-        CHECK(identify(game, any).code == 3);
+        CHECK(look(game, any).code == 3);
         make_game(game, elf, "BLES00001", "01.00", true, true);
-        const Identity k = identify(game, any);
+        const Identity k = look(game, any);
         CHECK(k.code == 3 && has(k.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or Ridge Racer 7 (Japan), BLJS10001."));
     }
     // A missing EBOOT.elf is made with the RPCS3 found beside the fonts, and checked as one put there by hand.
@@ -401,17 +415,17 @@ int main(int argc, char** argv) {
         make_game(game, elf, "BLUS30001", "01.02", false, true);
         IdentifyOptions with_rpcs3 = options;
         with_rpcs3.make_program = maker(elf, "");
-        const Identity made = identify(game, with_rpcs3);
+        const Identity made = look(game, with_rpcs3);
         CHECK(asked == 1 && made.code == 0 && has(made.message, "EBOOT.elf was made from its EBOOT.BIN with RPCS3"));
-        CHECK(identify(game, with_rpcs3).code == 0 && asked == 1);  // (there now: not made again)
+        CHECK(look(game, with_rpcs3).code == 0 && asked == 1);  // (there now: not made again)
         make_game(game, elf, "BLUS30001", "01.02", false, true);
         with_rpcs3.make_program = maker(elf, "RPCS3's program wasn't found");
-        const Identity failed = identify(game, with_rpcs3);
+        const Identity failed = look(game, with_rpcs3);
         CHECK(asked == 2 && failed.code == 3 && has(failed.message, "Decrypt PS3 Binaries"));
         // No fonts found: no RPCS3 either, so it isn't asked.
         make_game(game, elf, "BLUS30001", "01.02", false, false);
         with_rpcs3.make_program = maker(elf, "");
-        CHECK(identify(game, with_rpcs3).code == 3 && asked == 2);
+        CHECK(look(game, with_rpcs3).code == 3 && asked == 2);
     }
     // Every release: the pinned ones, another version of each, and any other release whose PARAM.SFO names the game.
     {
@@ -420,17 +434,17 @@ int main(int argc, char** argv) {
                                       builds[0]};
         const IdentifyOptions any{.want = "Ridge Racer 7", .builds = all, .flash = flash_in_game, .make_program = nullptr};
         make_game(game, elf, "BLUS30001", "01.02", true, true);
-        const Identity pinned = identify(game, any);
+        const Identity pinned = look(game, any);
         CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "isn't officially supported"));
         make_game(game, elf, "BLUS30001", "01.00", true, true);
-        const Identity older = identify(game, any);
+        const Identity older = look(game, any);
         CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "isn't officially supported"));
         make_game(game, elf, "BCES00009", "01.00", true, true);
-        const Identity europe = identify(game, any);
+        const Identity europe = look(game, any);
         CHECK(europe.code == 0 && europe.title == "Ridge Racer 7" && has(europe.message, "Ridge Racer 7, BCES00009 version 01.00"));
         // Another game isn't taken for it.
         write(game / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "RIDGE RACER 6"}, {"TITLE_ID", "BLES00001"}, {"VERSION", "01.00"}}));
-        const Identity other = identify(game, any);
+        const Identity other = look(game, any);
         CHECK(other.code == 3 && has(other.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or another release of Ridge Racer 7."));
     }
     // An unpinned version of a known regional disc can use a different display title.
@@ -441,7 +455,7 @@ int main(int argc, char** argv) {
             write(game / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "Localized display title"}, {"TITLE_ID", serial}, {"VERSION", "02.00"}}));
             for (const std::string_view want : {std::string_view("Ridge Racer 7"), std::string_view(name)}) {
                 const IdentifyOptions regional{.want = want, .builds = supported_builds(), .flash = flash_in_game, .make_program = nullptr};
-                const Identity alternate = identify(game, regional);
+                const Identity alternate = look(game, regional);
                 CHECK(alternate.ok && alternate.title == name && alternate.id == serial && alternate.version == "02.00");
                 CHECK(has(alternate.message, "isn't officially supported"));
             }
@@ -452,21 +466,39 @@ int main(int argc, char** argv) {
         const fs::path usrdir = game / "PS3_GAME" / "USRDIR";
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         fs::remove(usrdir / "intro.pam");
-        const Identity i = identify(game, options);
+        const Identity i = look(game, options);
         CHECK(i.code == 3 && has(i.message, "Missing from") && has(i.message, ": intro.pam."));
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         fs::remove(usrdir / "RR7.DAT");
         write(usrdir / "RR7.DAT.66600", Bytes{1});
         write(usrdir / "RR7.DAT.66601", Bytes{2});
-        const Identity j = identify(game, options);
-        CHECK(j.code == 3 && has(j.message, "split in 2 parts") && has(j.message, "copy /b RR7.DAT.66600 + RR7.DAT.66601 RR7.DAT"));
+        CHECK(look(game, options).ok && split_parts(usrdir, "RR7.DAT").size() == 2);  // (the game reads them as one: fs.cpp)
+        CHECK(check_disc_files(usrdir, 2).empty() && has(check_disc_files(usrdir, 3), "in 2 parts, is 2 bytes"));
+        write(usrdir / "RR7.DAT.66601", Bytes{});
+        CHECK(look(game, options).code == 3);
+        fs::remove(usrdir / "RR7.DAT.66600");
+        CHECK(has(check_disc_files(usrdir), "Missing from"));
+        fs::remove(usrdir / "RR7.DAT.66601");
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         write(usrdir / "BGM.nub", Bytes{});
-        CHECK(identify(game, options).code == 3);
+        CHECK(look(game, options).code == 3);
         // Shorter than the program's directory says: only with a directory to go by (the test's program has none).
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         CHECK(check_disc_files(usrdir).empty() && check_disc_files(usrdir, 1).empty());
         CHECK(has(check_disc_files(usrdir, 2), "the copy is incomplete"));
+        failures += english_left(check_disc_files(usrdir, 2));
+        failures += english_left("RR7.DAT can't be read (x): another program may hold it, or the folder's permissions keep it out. Close that program, or copy "
+                                 "PS3_GAME again to a folder of your own.");
+        write(usrdir / "RR7.DAT", Bytes{1, 2});
+        CHECK(check_disc_files(usrdir, 2).empty() && has(check_disc_files(usrdir, 1), "longer than"));
+        std::string longer;
+        CHECK(check_disc_files(usrdir, 1, &longer).empty() && has(longer, "longer than"));  // (a disc nobody has measured)
+        // Music and films cut short: named where the disc is known.
+        constexpr std::string_view usa = "689f9704ee9dbd982c48de646f07d69c193a46513d75b6f95f20a206c7754831";
+        CHECK(short_disc_files(usrdir, "another").empty() && short_disc_files(usrdir, usa).starts_with("BGM.nub, Game_DJ.nub, title.pam"));
+        fs::resize_file(usrdir / "menu.pam", known_disc_file_size(usa, "menu.pam"));
+        CHECK(!has(short_disc_files(usrdir, usa), "menu.pam") && has(short_disc_files(usrdir, usa), "e3.pam"));
+        fs::resize_file(usrdir / "menu.pam", 1);
     }
     // The fonts are found beside the game by title.hpp's own search too.
     make_game(game, elf, "BLUS30001", "01.02", true, true);
@@ -474,6 +506,21 @@ int main(int argc, char** argv) {
         const auto files = find_game(game);
         CHECK(files && fs::equivalent(find_flash(*files), game / "dev_flash"));
         CHECK(files && !flash_candidates(*files).empty());
+        // "Play on iPad" of the folder PS3_GAME itself: the fonts are in it there.
+        fs::rename(game / "dev_flash", game / "PS3_GAME" / "dev_flash");
+        const auto alone = find_game(game / "PS3_GAME");
+        CHECK(alone && fs::exists(find_flash(*alone)) && fs::equivalent(find_flash(*alone), game / "PS3_GAME" / "dev_flash"));
+        fs::rename(game / "PS3_GAME" / "dev_flash", game / "dev_flash");
+    }
+    // A folder with the disc's image in it, and no game: the image is what to choose.
+    {
+        const fs::path images = game.parent_path() / "images only";
+        fs::create_directories(images);
+        const Identity none = look(images, options);
+        std::ofstream(images / "Ridge Racer 7.ISO") << "image";
+        const Identity one = look(images, options);
+        CHECK(none.code == 2 && !has(none.message, "disc image"));
+        CHECK(one.code == 2 && has(one.message, "There's no PS3 game in that folder.") && has(one.message, "Or choose your disc image: Ridge Racer 7.ISO in that folder is one. This download is for "));
     }
     // A JSON string keeps quotes, backslashes and control characters escaped.
     CHECK(has(to_json(Identity{0, true, "valid \xc3\xa9 wrong \xed\xa0\x80", "", "", "truncated \xe2\x82"}),

@@ -17,9 +17,11 @@
 #include <sstream>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/host/wheel_pedals.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
@@ -354,6 +356,14 @@ void least_delay(Settings& s) {
     s.sound_extra_ms = 0;
 }
 
+bool is_picture_level(const Settings& s, Level level) {
+    Settings as = s;
+    picture_level(as, level);
+    return as.render_resolution == s.render_resolution && as.anisotropy == s.anisotropy && as.smaa == s.smaa && as.fsr == s.fsr &&
+           as.fsr3 == s.fsr3 && as.interpolate == s.interpolate;
+}
+bool is_least_delay(const Settings& s) { return !s.interpolate && !s.vsync && s.low_latency && s.sound_extra_ms == 0; }
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -361,8 +371,7 @@ void set_original_display(Settings& s, bool original) {
         s.anisotropy = 1;
         s.motion_blur = true;
         s.smaa = false;
-        s.fsr = false;
-        s.smooth = false;
+        s.fsr = false;  // (smooth stays: 1080 lines on 1440 without it are some once and some twice, which no television showed)
         s.look = qilin::host::Look::plain;
         s.render_resolution = 1;
         s.fsr3 = "off";
@@ -519,8 +528,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (section == "?") return ++under_bad_section, true;  // under a section that isn't one (said once, at its line)
         const std::string v = lower(value);
         const auto boolean = [&](bool& to) {
-            if (v == "true") to = true;
-            else if (v == "false") to = false;
+            // (on, yes and 1 too, as other programs' files have them: written by hand, they put the setting back to its default.)
+            if (v == "true" || v == "on" || v == "yes" || v == "1") to = true;
+            else if (v == "false" || v == "off" || v == "no" || v == "0") to = false;
             else return fail(name + " is true or false");
             return true;
         };
@@ -654,10 +664,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "gpu") {
                 s.gpu = value;
             } else if (name == "menu_language") {
-                bool known = value == "system";
+                bool known = v == "system";
                 if (known) s.menu_language = 0;
                 for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
-                    if (value == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+                    if (v == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
                 if (!known) return fail("menu_language is system, english, german, french, spanish or italian");
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleMin, kMenuScaleMax)) return false;
@@ -714,13 +724,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!console_name(value, 63)) return fail("user_name is 1 to 63 printable ASCII characters, no #");
                 s.user_name = value;
             } else if (name == "time_zone") {
+                if (v == "computer") return s.time_zone = kComputerTimeZone, true;
                 const bool minus = !v.empty() && v.front() == '-';
                 unsigned x = 0;
                 const auto digits = std::string_view(v).substr(!v.empty() && (minus || v.front() == '+') ? 1 : 0);
                 const auto end = digits.data() + digits.size();
                 const auto parsed = std::from_chars(digits.data(), end, x);
                 if (digits.size() > 3 || parsed.ec != std::errc{} || parsed.ptr != end || x > (minus ? 720u : 840u))
-                    return fail("time_zone is minutes from UTC, -720 to 840 (-300: New York)");
+                    return fail("time_zone is computer, or minutes from UTC, -720 to 840 (-300: New York)");
                 s.time_zone = minus ? -static_cast<int>(x) : static_cast<int>(x);
             } else {
                 return fail("[console] has no '" + name + "' (language enter_button nickname user_name time_zone)");
@@ -747,6 +758,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         if (name == "wheel_force_reverse") return boolean(s.wheel_force_reverse);
+        if (name == "wheel_turn") return number(s.wheel_turn, 10, 100);
+        if (name == "wheel_pedals") {
+            qilin::host::PedalPlaces places;
+            if (!qilin::host::read_pedals(value, places)) return fail("wheel_pedals is what the settings menu writes as the pedals are set there; nothing for pedals found by themselves");
+            s.wheel_pedals = qilin::host::pedals_text(places);
+            return true;
+        }
         if (name == "touch_controls") {
             if (v == "auto") s.touch = TouchMode::automatic;
             else if (v == "always") s.touch = TouchMode::always;
@@ -868,7 +886,7 @@ std::string settings_text(const Settings& s) {
         "window_y = " + (s.window_y == kWindowCentered ? std::string("center") : std::to_string(s.window_y)) + "\n"
         "window_maximized = " + b(s.window_maximized) + "\n"
         "# pause_unfocused: pause the game while another window has the focus (it goes on when this one has it again).\n"
-        "# pause_asleep: after the computer slept, the settings menu is open and the game waits.\n"
+        "# pause_asleep: after the computer slept (on Windows also after it was locked), the settings menu is open and the game waits.\n"
         "pause_unfocused = " + b(s.pause_unfocused) + "\n"
         "pause_asleep = " + b(s.pause_asleep) + "\n"
         "# The picture's size: integer (whole multiples of the game's, the sharpest), fit (the largest that\n"
@@ -959,6 +977,10 @@ std::string settings_text(const Settings& s) {
         "wheel_force = " + b(s.wheel_force) + "\n"
         "wheel_force_strength = " + std::to_string(s.wheel_force_strength) + "\n"
         "wheel_force_reverse = " + b(s.wheel_force_reverse) + "\n"
+        "# wheel_turn: how much of the wheel's turn is full lock, 10 to 100 percent. wheel_pedals: which pedal is which, as\n"
+        "# the settings menu writes it when they are set there; nothing: as found by themselves.\n"
+        "wheel_turn = " + std::to_string(s.wheel_turn) + "\n"
+        "wheel_pedals = " + s.wheel_pedals + "\n"
         "# The controls drawn on the screen for fingers: auto (on a phone or tablet, once it is touched with no\n"
         "# controller connected), always, or off. Their size, 50 to 150 percent, how solid they are, 10 to 100\n"
         "# percent, and whether the car is steered on the right.\n"
@@ -993,7 +1015,7 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[sound]\n"
         "# How loud, 0 to 100; silent while another window has the keyboard (mute_unfocused); and the playback\n"
-        "# device, by name (empty: the system's default). The device from the next start.\n"
+        "# device, by name (empty: the system's default).\n"
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "# muted: no sound at all, the volume kept. mono: both ears hear both sides. night_mode: loud moments quieter and\n"
@@ -1018,8 +1040,9 @@ std::string settings_text(const Settings& s) {
          "# The console's nickname and the user's name, as the system gives them to the game.\n"
          "nickname = " + q(s.nickname) + "\n"
          "user_name = " + q(s.user_name) + "\n"
-         "# The time zone, in minutes from UTC (-300: New York, 0: London, 540: Tokyo).\n"
-         "time_zone = " + std::to_string(s.time_zone) + "\n";
+         "# The time zone: computer (as this computer's, with its summer time), or minutes from UTC (-300: New York,\n"
+         "# 0: London, 540: Tokyo).\n"
+         "time_zone = " + (s.time_zone == kComputerTimeZone ? std::string("computer") : std::to_string(s.time_zone)) + "\n";
     return t;
 }
 
@@ -1201,7 +1224,7 @@ bool cut_short(const std::string& text, const std::string& last) {
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
-    const std::string name = qilin::utf8_path(file);
+    const std::string name = qilin::shown_path(file);
     std::string raw, text;  // (the file's bytes, and as text)
     bool read = false;
     {
@@ -1311,12 +1334,23 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     const auto trigger = [](float value) { return std::isfinite(value) && value > kHeld ? std::min(value, 1.0f) : 0.0f; };
     const float left_pull = trigger(in.left_trigger), right_pull = trigger(in.right_trigger);
     const uint32_t pressed_triggers = (left_pull > 0 ? host::kPadLT : 0u) | (right_pull > 0 ? host::kPadRT : 0u);
+    // Of the keys for two opposite directions, the one pressed first gives way (bit c: Control c's keys count for nothing).
+    uint32_t gives_way = 0;
+    const auto last_key = [&](Control c) {
+        uint32_t last = 0;
+        for (const int code : t.entries[static_cast<unsigned>(c)].keys) last = std::max(last, in.key_down(code));
+        return last;
+    };
+    if (in.key_down)
+        for (const auto& [one, other] : {std::pair{kCtlLeft, kCtlRight}, std::pair{kCtlUp, kCtlDown}, std::pair{kCtlLeftLeft, kCtlLeftRight},
+                                         std::pair{kCtlLeftUp, kCtlLeftDown}, std::pair{kCtlRightLeft, kCtlRightRight}, std::pair{kCtlRightUp, kCtlRightDown}})
+            if (const uint32_t a = last_key(one), b = last_key(other); a && b && a != b) gives_way |= 1u << static_cast<unsigned>(a < b ? one : other);
     // How far its bound inputs press each control, 0 to 1.
     const auto bound = [&](unsigned c) {
         const ControlTable::Entry& e = t.entries[c];
         if (e.pad & in.buttons & ~kTriggers) return 1.0f;
         if (e.mouse && (in.buttons & host::kPadClick)) return 1.0f;
-        if (in.key_down)
+        if (in.key_down && !((gives_way >> c) & 1u))
             for (const int code : e.keys)
                 if (in.key_down(code)) return 1.0f;
         if (!(e.pad & pressed_triggers)) return 0.0f;

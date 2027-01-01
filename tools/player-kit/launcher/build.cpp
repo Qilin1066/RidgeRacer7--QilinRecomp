@@ -247,8 +247,8 @@ std::expected<std::string, std::string> input_identity_of(const fs::path& input,
 
 // Whether `recorded`, built-with.txt's, is what `input` is now.
 bool is_recorded_input(std::string_view recorded, const fs::path& input, const std::atomic<bool>* cancel, FileDigests& digests,
-                       std::string_view parent_set) {
-    const auto now = input_identity_of(input, cancel, &digests, nullptr, parent_set, false);
+                       std::string_view parent_set, std::atomic<std::uint64_t>* read = nullptr) {
+    const auto now = input_identity_of(input, cancel, &digests, read, parent_set, false);
     if (!now) return false;
     if (*now == recorded) return true;
     if (!is_sheet(input)) return false;
@@ -380,6 +380,9 @@ bool write_cached_object(const fs::path& object, const fs::path& staged, std::st
     Sha256 checksum;
     checksum.add(key);
     if (!stream_object(input, output, checksum, cancel)) return false;
+    // (A read that failed part-way ends like the file's end: half an object isn't cached with a good digest.)
+    std::error_code ec;
+    if (const auto size = fs::file_size(long_path(object), ec); ec || output.tellp() != static_cast<std::streamoff>(size) + 64) return false;
     output.seekp(0);
     output << checksum.hex();
     output.close();
@@ -591,6 +594,12 @@ std::string disk_of(const fs::path& work) {
     return "the disk holding " + show(work);
 #endif
 }
+std::string cache_note(const Kit& kit, const BuildProgress& progress) {
+    if (progress.uncached == 0) return {};
+    // (The cache is often on another drive than the download: the data folder's, which nobody is told is full.)
+    return "Its compiled files couldn't all be kept in " + show(kit.cache()) + " (" + disk_of(kit.cache()) + " has " + show_bytes(room_at(kit.cache())) +
+           " free), so the next update builds slowly again.";
+}
 const char* make_room_advice() {
 #if defined(_WIN32)
     return "Free some space there (or move this folder to another drive), then try again.";
@@ -764,7 +773,7 @@ std::optional<std::string> built_with(const Kit& kit) {
     return std::string(stamp.kit);
 }
 
-bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input, const std::atomic<bool>* cancel) {
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input, const std::atomic<bool>* cancel, ReadingProgress* reading) {
     const auto recorded = read_file(kit.work / "built-with.txt", 8192);
     if (!recorded) return false;
     const auto stamp = parse_build_stamp(*recorded);
@@ -774,7 +783,11 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     const auto executable = digests.digest(kit.game_exe(), cancel);
     bool current = executable && *executable == stamp.executable;
     if (current && !input.empty()) {
-        current = is_recorded_input(stamp.input, input, cancel, digests, kit.input_parent);
+        if (reading) {
+            std::error_code ec;
+            reading->total = fs::is_directory(long_path(input), ec) ? folder_size(input) : 0;
+        }
+        current = is_recorded_input(stamp.input, input, cancel, digests, kit.input_parent, reading ? &reading->done : nullptr);
     }
     digests.save();
     return current;
@@ -936,6 +949,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
     // Without a cache folder the build still works (every file is compiled), but says why it is slow.
     fs::create_directories(long_path(cache), ec);
+    progress.uncached = 0;
     if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
     std::vector<const Source*> misses;
     for (Source& s : sources) {
@@ -1119,7 +1133,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     }, cancel);
                 else keep = std::make_error_code(std::errc::io_error);
                 if (keep) {
-                    if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name);
+                    if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name), ++progress.uncached;
                     std::error_code cleanup;
                     fs::remove(temporary, cleanup);
                 }

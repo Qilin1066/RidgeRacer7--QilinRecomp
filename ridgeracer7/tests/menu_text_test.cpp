@@ -214,12 +214,11 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // stays English).
     const std::set<std::string_view> unseen = {
         "SELECT", "START", "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
-        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms",
+        "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms", "UTC%c%d:%02d",
         "off", "native", "quality", "balanced", "performance", "auto", "edges", "middle", "stretched", "original", "custom", "cross", "circle",
-        "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ", " Hz\nSettings not at their defaults:\n", "graphics device: ", "render resolution: ", "x active, ", "x configured\n", "aspect ratio: %.3f:1 active, %s configured\n",
-        "x (as set; it takes effect at a start)\n", "frames captured: ", " (the settings menu was open: the paused picture)\n",
+        "ridgeracer7.crash.log", "PLAYSTATION", "Network", "frames captured: ", " (the settings menu was open: the paused picture)\n",
         " (the game stopped drawing before capture completed)\n", "frames shown so far: ",
-        "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames\n",
+        "%.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames",
         };
     std::string all = texts_of(folder);
     for (const std::filesystem::path& other : others) all += texts_of(other);
@@ -241,10 +240,19 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         }
     }
     check(shown > 130, "the menu's texts are found");
-    // The notices the main loop says through the menu.
+    // And what the saves and the disc's files say by themselves.
+    for (const char* name : {"savedata.cpp", "fs.cpp"})
+        for (const Literal& each : literals(source(folder / name)))
+            if ((each.before.ends_with("add_player_note(") || each.before.ends_with("tell_of_disc(")) && !covered(each.text) && !in_a_phrase(with_places(each.text)))
+                fail(std::string("no phrase for ") + name + " line " + std::to_string(each.line) + ": " + each.text);
+    // And what is said of the controllers.
+    for (const Literal& each : literals(source(folder / "pad_words_said.hpp")))
+        if (!each.before.ends_with("#include ") && has_words(each.text) && !covered(each.text) && !in_a_phrase(with_places(each.text)))
+            fail("no phrase for pad_words_said.hpp line " + std::to_string(each.line) + ": " + each.text);
+    // The notices the main loop says through the menu (those it also takes back have a name: ..._text).
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
-            if ((each.before.ends_with("notify(") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
+            if ((each.before.ends_with("notify(") || std::string_view(each.before).substr(0, each.before.find_last_not_of(' ') + 1).ends_with("_text =") || each.before.ends_with("pause_for(") || each.before.ends_with("pause_note(away ? ") ||
                  (each.before.ends_with("settings_problems.push_back(") && each.text.starts_with("This "))) && !covered(each.text) && !in_a_phrase(with_places(each.text))) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
@@ -261,7 +269,8 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         // (What stands in brackets is put together from its words.)
         while (longest.starts_with(' ') || longest.starts_with('(')) longest.remove_prefix(1);
         while (longest.ends_with(' ') || longest.ends_with(')') || longest.ends_with(';')) longest.remove_suffix(1);
-        bool said = all.find(longest) != std::string::npos;
+        // (A copy's label, whose words save_files.cpp puts in the middle: ", " + how + " ".)
+        bool said = all.find(longest) != std::string::npos || english == "{0}, deleted {1}" || english == "{0}, replaced {1}";
         for (std::size_t from = 0; !said && from + 14 <= longest.size(); ++from) said = all.find(longest.substr(from, 14)) != std::string::npos;
         if (!said) fail(std::string("in menu_phrases.inc but no longer in the code: ") + phrase.english);
     }
@@ -288,8 +297,17 @@ void test_messages() {
        "ridgeracer7.ini: 2 Zeilen waren nicht lesbar und stehen wieder auf dem Standard:\n  line 3: vsync ist true oder false\n  ... (der Rest steht im Protokoll)");
     is("This graphics device cannot use the requested render resolution. Using 2x.",
        "Dieses Grafikgerät kann die gewünschte Renderauflösung nicht nutzen. Es wird 2x verwendet.");
-    is("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).",
-       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Wieder anschließen, dann dieses Menü schließen (Esc).");
+    is("phone.zip can't be used: it is damaged, or wasn't copied whole.", "phone.zip ist nicht verwendbar: beschädigt oder nicht ganz kopiert.");
+    is("Play Data, User, 120.5km/74.9mi (BLJS10001GAME), in phone.zip, saved 2026-12-30 18:04:06",
+       "Play Data, User, 120.5km/74.9mi (BLJS10001GAME), in phone.zip, gespeichert 2026-12-30 18:04:06");
+    is("It takes the place of Play Data, User, 120.5km/74.9mi (BLJS10001GAME), saved 2026-12-24 18:03:22. That one is kept as a copy first.",
+       "Er ersetzt Play Data, User, 120.5km/74.9mi (BLJS10001GAME), gespeichert 2026-12-24 18:03:22. Der bleibt vorher als Kopie erhalten.");
+    is("phone.zip, BLJS10001GAME can't be used: it has a name no save of this game has.",
+       "phone.zip, BLJS10001GAME ist nicht verwendbar: mit einem Namen, den kein Spielstand dieses Spiels hat.");
+    is("A controller was disconnected: the game is paused. Connect it again, then close this menu.",
+       "Ein Controller wurde getrennt: Das Spiel ist angehalten. Verbinde ihn wieder und schließe dann dieses Menü.");
+    is("Left Shift moved here from X.", "Umschalt links wurde von \"X\" hierher verschoben.");
+    is("R moved here from X. X has nothing to press it now.", "R wurde von \"X\" hierher verschoben. X hat jetzt keine Taste mehr.");
 }
 
 // The names on the player's controller stand in for an Xbox 360 pad's (pad_words.hpp).
@@ -300,6 +318,11 @@ void test_button_names() {
     say::g_buttons = &kPad;
     check(say::say("(controller: Back + Start)") == "(controller: Create + Options)", "a controller's own Back and Start");
     check(say::say("Pad A") == "Pad Cross" && say::say("Pad B") == "Pad B" && say::say("Pad Back") == "Pad Back", "a controller's own letters");
+    static constexpr say::ButtonWords kOwnNames{"Create + Options", {"Cross", nullptr, nullptr, nullptr}, "Create", "Options", {"L1", "R1", "L2", "R2"}};
+    say::g_buttons = &kOwnNames;
+    check(say::say("Pad LB, Pad RT (Pad Back) Pad Start.") == "Pad L1, Pad R2 (Pad Create) Pad Options.", "a controller's own shoulders, Back and Start");
+    check(say::say("Pad Left, Pad Alpha") == "Pad Left, Pad Alpha", "no other word is taken for one");
+    say::g_buttons = &kPad;
     say::g_language = Language::German;
     check(say::say("Pad A") == "Pad Kreuz", "a controller's own letters in German");
     say::g_buttons = nullptr;

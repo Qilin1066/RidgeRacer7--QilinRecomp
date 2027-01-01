@@ -104,6 +104,11 @@ public:
         unread_.insert(key(path));
         tell(held_, path);
     }
+    // There or not can't be told (the drive it is on is away): as one that is held, but what to tell is the caller's.
+    void add_away(const std::filesystem::path& path) {
+        const std::lock_guard lock(mutex_);
+        unread_.insert(key(path));
+    }
     // The game has read from it: it is the game's again.
     void read(const std::filesystem::path& path) {
         const std::lock_guard lock(mutex_);

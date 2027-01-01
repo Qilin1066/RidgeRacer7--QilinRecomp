@@ -430,6 +430,34 @@ int main(int argc, char** argv) {
             fs::permissions(base, fs::perms::owner_all);
         }
 #endif
+#if defined(_WIN32)
+        {   // A read that fails part-way (a bad sector, a drive taken out; here a range another program holds): a short copy isn't the file.
+            const fs::path large = game.cache() / "large.o";
+            put(large, std::string(std::size_t{3} << 20, 'x'));
+            const HANDLE held = CreateFileW(large.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE && LockFile(held, DWORD{3} << 19, 0, 1, 0), "a range of the file can't be held");
+            check(refused(base, "to its end") && fs::file_size(large) == std::size_t{3} << 20 && !fs::exists(files), "a file that can't be read to its end was moved cut short");
+            check(!sha256_file(large).has_value() && !read_file(large).has_value(), "half a file counts as read");
+            CloseHandle(held);
+            fs::remove(large);
+        }
+#endif
+        {   // A disc's note that is there and can't be read (another program has it, or the account may not): not moved without it.
+            const fs::path note = game.discs() / "used.files.txt";
+#if defined(_WIN32)
+            const HANDLE taken = CreateFileW(note.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(taken != INVALID_HANDLE_VALUE, "a note can't be held");
+            check(refused(base, "used.files.txt") && !fs::exists(files), "a disc was moved without a note that can't be read");
+            CloseHandle(taken);
+#else
+            if (geteuid() != 0) {
+                fs::permissions(note, fs::perms::none);
+                check(refused(base, "used.files.txt") && !fs::exists(files), "a disc was moved without a note that can't be read");
+                fs::permissions(note, fs::perms::owner_read | fs::perms::owner_write);
+            }
+#endif
+            check(read_file(note) == std::string("3\tdisc/default.xbe\n"), "the note of a disc that wasn't moved is gone");
+        }
         FilesProgress progress;
         const auto moved = choose_files_folder(kits, base, &progress);
         if (!moved) std::cerr << moved.error() << '\n';
@@ -749,11 +777,18 @@ int main(int argc, char** argv) {
             const auto input = build_input_identity(read), program = sha256_file(game.game_exe());
             check(input && program && write_file(game.work / "built-with.txt", "kit\n" + *input + "\n" + *program + "\n").has_value(), "the build's record");
             check(up_to_date(game, "kit", read) && !up_to_date(game, "kit", read, &closing), "closing waits for the reading");
+            {
+                // How far it is, for the window: a start reads the whole disc again where its drive gives files no stamp.
+                ReadingProgress reading;
+                check(up_to_date(game, "kit", read, nullptr, &reading) && reading.total == 3 && reading.done == 3, "how far the disc's reading is isn't said");
+            }
             // The disc's folder moved is the same disc; one of the same names with other contents isn't.
             fs::rename(read, root / "read elsewhere");
             check(up_to_date(game, "kit", root / "read elsewhere"), "a disc's folder that was moved asks for a new build");
             write(root / "read elsewhere" / "default.xbe", "xbf");
             check(!up_to_date(game, "kit", root / "read elsewhere"), "another disc is taken for the one built");
+            check(disc_gone(read) && disc_gone(root / "no drive" / "game") && !disc_gone(root / "read elsewhere") && !disc_gone(root / "read elsewhere" / "default.xbe"),
+                  "Play takes a game folder that is there for one that is gone, or the other way round");
             fs::remove_all(game.work);
         }
 

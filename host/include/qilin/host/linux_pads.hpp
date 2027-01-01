@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace qilin::host {
@@ -15,6 +16,7 @@ namespace qilin::host {
 struct ListedPad {
     std::string name;
     std::string event;  // its device's name in /dev/input: "event7"
+    unsigned vendor = 0, product = 0;
 };
 
 // A block a device, its name before its handlers, and those before the keys
@@ -29,6 +31,11 @@ inline std::vector<ListedPad> listed_pads(std::string_view text) {
         at = end + 1;
         if (line.starts_with("I:")) {
             now = {};
+            const auto id = [&](std::string_view what) {
+                const size_t from = line.find(what);
+                return from == std::string_view::npos ? 0u : static_cast<unsigned>(std::strtoul(std::string(line.substr(from + what.size(), 4)).c_str(), nullptr, 16));
+            };
+            now.vendor = id("Vendor="), now.product = id("Product=");
         } else if (line.starts_with("N: Name=\"")) {
             now.name = line.substr(9, line.rfind('"') - 9);
         } else if (line.starts_with("H: Handlers=")) {
@@ -48,6 +55,14 @@ inline std::vector<ListedPad> listed_pads(std::string_view text) {
         }
     }
     return out;
+}
+
+// Whether a controller this account may not read there reaches the game all the same: SDL has it through another device of it,
+// or Steam gives the game one of its own in its place. `listed`: the vendor and product of each joystick SDL has.
+inline bool read_another_way(const ListedPad& pad, const std::vector<std::pair<unsigned, unsigned>>& listed) {
+    return std::any_of(listed.begin(), listed.end(), [&](const std::pair<unsigned, unsigned>& one) {
+        return one == std::pair{pad.vendor, pad.product} || one == std::pair{0x28deu, 0x11ffu};
+    });
 }
 
 }  // namespace qilin::host

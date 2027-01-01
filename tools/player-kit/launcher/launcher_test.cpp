@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "desktop_text.hpp"
+#include "disc_choice.hpp"
 #include "download_tries.hpp"
 #include "disc_sheet.hpp"
 #include "hash.hpp"
@@ -451,6 +452,32 @@ void test_kit() {
         atomic.image_based = false;
         CHECK(driver_advice(atomic, DriverFault::NoLoader).find("sudo dnf install vulkan-loader mesa-vulkan-drivers") != std::string::npos);
     }
+    {
+        // In a container: the computer's distribution first; a Flatpak's driver is its own, not a package of the computer's.
+        const std::string sdk = "NAME=x\nPRETTY_NAME=\"Freedesktop SDK 24.08\"\n", host = "PRETTY_NAME=\"Bazzite 41\"\n";
+        CHECK(distribution_name(sdk, host) == "Bazzite 41, in Freedesktop SDK 24.08" && distribution_name(sdk, "") == "Freedesktop SDK 24.08" &&
+              distribution_name("", host) == "Bazzite 41" && distribution_name(host, host) == "Bazzite 41" && distribution_name("", "").empty());
+        GraphicsFacts facts{"fedora", false, true, false, false, true, true};
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("flatpak update") != std::string::npos);
+        facts.flatpak = false;
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("flatpak") == std::string::npos);
+    }
+    CHECK(vulkan_result_name(-9) == "VK_ERROR_INCOMPATIBLE_DRIVER" && vulkan_result_name(-3) == "VK_ERROR_INITIALIZATION_FAILED" && vulkan_result_name(-1000) == "VkResult -1000");
+    CHECK(graphics_line("Card", (1u << 22) | (3u << 12) | 280u, "NVIDIA 566.36", false) == "Graphics: Card, Vulkan 1.3.280, driver NVIDIA 566.36\n" &&
+          graphics_line("llvmpipe", 1u << 22, "", true) == "Graphics: llvmpipe, Vulkan 1.0.0, driver unknown (drawn by the processor)\n");
+    CHECK(copied_message("Game QilinRecomp 1.2.3", "48", "Windows 10.0.26100 x64", "It stopped.", "error: x") ==
+              "Game QilinRecomp 1.2.3\nLauncher 48, Windows 10.0.26100 x64\nIt stopped.\nerror: x" &&
+          copied_message("G", "48", "S", "It stopped.", "") == "G\nLauncher 48, S\nIt stopped.");
+    // 1280x800 at 150 % (a handheld), 780x500 and 560x400 at that scale: inside what the taskbar leaves. An ordinary screen keeps its size.
+    CHECK((fit_window({1170, 750}, {1280, 728}) == WindowSize{1170, 655} && fit_window({840, 600}, {1280, 728}) == WindowSize{840, 600} &&
+           fit_window({1560, 1000}, {1280, 752}) == WindowSize{1216, 676} && fit_window({780, 500}, {1920, 1032}) == WindowSize{780, 500} &&
+           fit_window({780, 500}, {}) == WindowSize{780, 500}));
+    // After an update: what this launcher was started with (Steam's --play, a shortcut's game, the game's own options).
+    CHECK((restart_arguments("", false, {}).empty() &&
+           restart_arguments("one", true, {"--a", "b c"}) == std::vector<std::string>({"--game", "one", "--play", "--", "--a", "b c"})));
+    // Ctrl+V: a path with nothing at it is answered, one that is taken and ordinary text aren't.
+    CHECK(pasted_path_note("D:\\Games\\gone", false).starts_with("There is nothing at D:\\Games\\gone. ") && pasted_path_note("Games/gone", false).contains("whole path") &&
+          pasted_path_note("/games/here", true).empty() && pasted_path_note("a word", false).empty() && pasted_path_note("", false).empty());
     CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
           zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
@@ -861,7 +888,9 @@ void test_ios() {
     Install transfer_record;
     transfer_record.installed = 1;
     transfer_record.transfer_fingerprint = "saved fingerprint";
+    transfer_record.extra_fingerprint = "the fonts'";
     const auto restored_record = parse_install(format_install(transfer_record));
+    CHECK(restored_record && restored_record->extra_fingerprint == "the fonts'" && installed_over(Install{}, restored_record).extra_fingerprint == "the fonts'");
     CHECK(restored_record && matches_transfer(*restored_record, "saved fingerprint"));
     const auto legacy_record = parse_install("installed=1\ndisc=disc.cue\n");
     CHECK(legacy_record && !matches_transfer(*legacy_record, "saved fingerprint"));
@@ -1021,10 +1050,70 @@ void test_words() {
     // A PS3 game's downloadable content (content_check and content_unlock: Ridge Racer 7's recompiler), its words too.
     const std::string content = source(recompiler / "content.cpp") + source(recompiler / "title.cpp");
     const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
-    code += content;
+    code += content + source(recompiler / "disc_image.cpp");
+    const bool ps3_folder = identify.find("The PS3's fonts weren't found either.") != std::string::npos;
+
+    // A drive named in a message about room is in the message's language, and fits into it.
+    CHECK(translate(Language::German, "Building the game needs about 2 GB free on drive C:, and it has 1 GB free.").find("drive") == std::string::npos);
+    CHECK(translate(Language::Italian, "The update needs over 2 GB free on the disk holding /x, and it has 1 GB free.").find("su il") == std::string::npos);
+    for (const Language language : {Language::German, Language::French, Language::Spanish, Language::Italian})
+        for (const char* text : {"Building the game needs about 2 GB free on drive C:, and it has 1 GB free.", "The disk is full: drive C: has 1 GB free.",
+                                 "The update needs over 2 GB free on drive C:, and it has 1 GB free.", "The update needs over 2 GB free on the disk holding /x, and it has 1 GB free."}) {
+            const std::string said = translate(language, text);
+            if (said.find("drive") != std::string::npos || said.find("the disk") != std::string::npos || said.find(" free") != std::string::npos)
+                std::printf("English left in: %s\n", said.c_str()), ++failures;
+        }
+    // The troubleshooting page's table of a build that fails: its messages are looked for there, so they must be the launcher's.
+    {
+        std::string page = source(std::filesystem::path(QILIN_LAUNCHER_SOURCE) / "../../../docs/troubleshooting.md");
+        const std::size_t from = page.find("\n## The game doesn't build"), to = from == std::string::npos ? from : page.find("\n## ", from + 4);
+        page = from == std::string::npos ? std::string() : page.substr(from, to - from);
+        for (std::size_t at = 0; (at = page.find("\n| \"", at)) != std::string::npos; ++at) {
+            const std::string cell = page.substr(at + 3, page.find(" | ", at + 3) - at - 3);
+            for (std::size_t open = cell.find('"'); open != std::string::npos;) {
+                const std::size_t close = cell.find('"', open + 1);
+                if (close == std::string::npos) break;
+                const std::string said = cell.substr(open + 1, close - open - 1);
+                if (code.find(said) == std::string::npos) std::printf("the troubleshooting page has a message the launcher hasn't: %s\n", said.c_str()), ++failures;
+                open = cell.find('"', close + 1);
+            }
+        }
+    }
+
+    // Each button opens the chooser that can choose what it names, and only kits that name a folder are turned round.
+    {
+        const auto buttons = [](const Kit& kit, bool another = false) {
+            std::string out;
+            for (const DiscButton& b : disc_buttons(kit, another)) out += b.label + (b.folder ? " [folder]\n" : " [file]\n");
+            return out;
+        };
+        Kit kit;
+        kit.input = InputKind::Either;
+        kit.extract_disc_images = true;
+        kit.input_noun = "game folder";
+        CHECK(buttons(kit) == "Choose your game folder [folder]\nChoose your disc image [file]\n");
+        CHECK(buttons(kit, true) == "Choose another game folder [folder]\nChoose your disc image [file]\n");
+        kit.input_noun = "disc";
+        CHECK(buttons(kit) == "Choose your disc [file]\nChoose an extracted disc's folder [folder]\n" && buttons(kit, true) == "Choose another disc [file]\n");
+        kit.extract_disc_images = false;
+        CHECK(buttons(kit) == "Choose your disc [file]\nChoose a folder [folder]\n");
+        kit.input = InputKind::File;
+        CHECK(buttons(kit) == "Choose your disc [file]\n");
+        // A refused folder: looked at again, the chooser beside it; taken, it is forgotten.
+        kit.user = "data";
+        RefusedDisc refused;
+        const std::filesystem::path game = "games/RR7", used = "old/RR7";
+        CHECK(!refused.again({}) && refused.start(kit, used) == "old" && refused.start(kit, {}).empty() && refused.start(kit, kit.discs() / "x").empty());
+        refused.answered(game, false);
+        CHECK(refused.again({}) == game && refused.again(used) == game && !refused.again(game) && refused.start(kit, used) == "games");
+        refused.answered("else/where", false, true);  // (stopped: no answer)
+        CHECK(refused.again({}) == game);
+        refused.answered(game, true);
+        CHECK(!refused.again({}) && refused.start(kit, used) == "old");
+    }
 
     std::set<std::string> seen;
-    bool from_recompiler = false, from_content = false;
+    bool from_recompiler = false, from_content = false, from_folder = false;
     // From the recompiler (identify) and game.txt, or with a number inside.
     const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
                                                   "seconds", "1 second", "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
@@ -1035,7 +1124,13 @@ void test_words() {
                                                   "This is a 7z archive, not a disc image: unpack it, and choose what was in it",
                                                   "This is a rar archive, not a disc image: unpack it, and choose what was in it", "This is a compressed disc image",
                                                   "This is an empty file: the copy or download that made it failed",
-                                                  "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the"};
+                                                  "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the",
+                                                  // Put together from pieces by qilin identify, whose own tests see that no English is left of them.
+                                                  "or another release of", "That folder can't be opened: another program may hold it, or it isn't yours to read",
+                                                  "can't be read: it may be damaged. Copy the disc again",
+                                                  "Use a decrypted image, or the disc's files copied to a folder (the one holding PS3_GAME). See", "RPCS3 puts it in a folder named dev_flash beside rpcs3.exe",
+                                                  "RPCS3 puts it in a folder named dev_flash in your home folder's Library/Application Support/rpcs3, where it is found by itself: choose the game folder again once it is installed (or copy dev_flash into your game folder, beside PS3_GAME",
+                                                  "RPCS3 puts it in a folder named dev_flash in ~/.config/rpcs3 (the Flatpak's in ~/.var/app/net.rpcs3.RPCS3/config/rpcs3), where it is found by itself: choose the game folder again once it is installed (or copy dev_flash into your game folder, beside PS3_GAME"};
     for (const LauncherPhrase& phrase : kLauncherPhrases) {
         const std::string english = with_nouns(phrase.english);
         if (!seen.insert(english).second) std::printf("twice: %s\n", english.c_str()), ++failures;
@@ -1060,6 +1155,11 @@ void test_words() {
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
         if (from_recompiler && !xbox) continue;
+        // A PS3 game folder's check (Ridge Racer 7's identify and extract).
+        if (english.starts_with("This download is for {0} or another release of {1}")) from_folder = true;
+        const bool skip_folder = from_folder && !ps3_folder;
+        if (english.starts_with("qilin extract: {0}")) from_folder = false;
+        if (skip_folder) continue;
         if (english == "Unlock the music DLC with RPCS3") from_content = true;
         const bool content_end = english.starts_with("Decrypt the files in RPCS3's own window");
         const bool skip_content = from_content && !ps3_content;
@@ -1183,6 +1283,10 @@ void test_words() {
                   .starts_with("L\xC3\xA4uft auf Player's iPad bis Samstag, 5. Dezember 2026 um 14:03 Uhr (Apps"));
         CHECK(german("[to do] Your iPad (or iPhone)") == "[noch zu tun] Dein iPad (oder iPhone)");
     }
+    // Other projects' recompilers' answers, which have no phrases: English as they are, not half of each.
+    for (const char* text : {"This is Other Fixture (USA), disc R8QE01 revision 0.",
+                             "This is Wii Sports (RSPP01), another game.", "This is {} ({}), a Wii disc.", "This is a file, not a folder.", "This is a pipe or a device, not a disc image file."})
+        CHECK(german(text) == text);
     CHECK(german("Choose your cartridge") == "Choose your cartridge");  // (a word no project has: English, not half of each)
     // Every sentence that names what the player owns, with each word a project has for it, in all four languages.
     {

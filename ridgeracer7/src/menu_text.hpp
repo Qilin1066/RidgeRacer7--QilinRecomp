@@ -12,6 +12,7 @@
 // the menu's font doesn't have.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -141,29 +142,44 @@ inline std::string translate(Language language, std::string_view text, int depth
 
 inline std::atomic<Language> g_language{Language::English};
 
-// What the player's controller has printed on its Back and Start, and on the buttons where an Xbox pad has
-// A, B, X and Y (nullptr: the same letters); pad_words.hpp sets it. None: an Xbox 360 pad's names.
+// What the player's controller has printed on its Back and Start, on the buttons where an Xbox pad has
+// A, B, X and Y, on Back and on Start by themselves, and where an Xbox pad has LB, RB, LT and RT (nullptr: the
+// same); pad_words.hpp sets it. None: an Xbox 360 pad's names.
 struct ButtonWords {
     const char* back_start;
     std::array<const char*, 4> faces;
+    const char* back = nullptr;
+    const char* start = nullptr;
+    std::array<const char*, 4> shoulders{};
 };
 inline std::atomic<const ButtonWords*> g_buttons{nullptr};
 
-// `text`, already in `language`, with the controller's own names for "Back + Start" and "Pad A" (B, X, Y).
+// The controller's own name for the button an Xbox 360 pad calls `xbox`, in `language`; "" where it's the same.
+inline std::string own_button(Language language, const ButtonWords& words, std::string_view xbox) {
+    constexpr std::array<std::string_view, 4> kFaces{"A", "B", "X", "Y"}, kShoulders{"LB", "RB", "LT", "RT"};
+    for (std::size_t i = 0; i < kFaces.size(); ++i) {
+        if (xbox == kFaces[i]) return words.faces[i] ? translate(language, words.faces[i]) : std::string();
+        if (xbox == kShoulders[i]) return words.shoulders[i] ? words.shoulders[i] : "";
+    }
+    if (xbox == "Back") return words.back ? words.back : "";
+    if (xbox == "Start") return words.start ? words.start : "";
+    return {};
+}
+
+// `text`, already in `language`, with the controller's own names for "Back + Start" and "Pad A" (B, X, Y, LB, RB, LT,
+// RT, Back, Start).
 inline std::string with_buttons(Language language, std::string text) {
     const ButtonWords* const words = g_buttons.load(std::memory_order_relaxed);
     if (!words) return text;
-    constexpr std::string_view kBackStart = "Back + Start", kPad = "Pad ", kFaces = "ABXY";
+    constexpr std::string_view kBackStart = "Back + Start", kPad = "Pad ";
     const std::string_view own = words->back_start;
     for (std::size_t at = text.find(kBackStart); at != std::string::npos; at = text.find(kBackStart, at + own.size()))
         text.replace(at, kBackStart.size(), own);
     for (std::size_t at = text.find(kPad); at != std::string::npos; at = text.find(kPad, at + kPad.size())) {
-        const std::size_t letter = at + kPad.size(), face = letter < text.size() ? kFaces.find(text[letter]) : std::string_view::npos;
-        if (face == std::string_view::npos || !words->faces[face]) continue;
-        // (A letter by itself, not the first of a word.)
-        const unsigned char next = letter + 1 < text.size() ? static_cast<unsigned char>(text[letter + 1]) : ' ';
-        if (next >= 0x80 || std::string_view(" .,:;)/\n").find(static_cast<char>(next)) == std::string_view::npos) continue;
-        text.replace(letter, 1, translate(language, words->faces[face]));
+        // (A whole word, not the beginning of one.)
+        const std::size_t begin = at + kPad.size(), end = std::min(text.find_first_of(" .,:;)/\n", begin), text.size());
+        const std::string name = own_button(language, *words, std::string_view(text).substr(begin, end - begin));
+        if (!name.empty()) text.replace(begin, end - begin, name);
     }
     return text;
 }

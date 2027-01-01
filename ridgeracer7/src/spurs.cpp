@@ -714,6 +714,34 @@ constexpr NativeImport kImports[] = {
 
 std::span<const NativeImport> spurs_imports() { return kImports; }
 
+// For the watchdog, when the game stands still: a game's thread waiting for a taskset's end or for an event flag says
+// nothing of the task that should answer it.
+void spurs_report() {
+    const std::lock_guard lock(g_mutex);
+    const std::lock_guard atomic(spu_atomic_mutex());
+    for (const auto& [address, t] : g_tasksets) {
+        std::string tasks;
+        uint32_t waiting = 0, listed = 0;
+        for (uint32_t id = 0; id < kTaskCount; ++id) {
+            if (!task_bit(address, kEnabled, id)) continue;
+            const bool waits = task_bit(address, kWaiting, id);
+            waiting += waits;
+            if (++listed > 8) continue;
+            char text[64];
+            std::snprintf(text, sizeof text, "%s%u (program at %08x%s)", tasks.empty() ? ": " : ", ", id, load32(address + kTaskRecords + kTaskRecord * id + 20),
+                          waits ? ", waits for a signal" : "");
+            tasks += text;
+        }
+        if (listed > 8) tasks += ", ...";
+        qilin::rt::log("watch: SPURS taskset %08x: %u tasks begun and not ended, %u of them waiting for a signal%s%s", address, t.running, waiting,
+                       t.joining ? "; the game waits for them all to end" : "", tasks.c_str());
+    }
+    for (const auto& [address, f] : g_flags)
+        if (const uint16_t wanted = half(address + kFlagPpuMask))
+            qilin::rt::log("watch: the game waits on SPURS event flag %08x for %s of the bits %04x; it has %04x", address,
+                           guest_memory()[address + kFlagPpuMode] == 1 ? "all" : "any", wanted, half(address + kFlagEvents));
+}
+
 // ---- the kernel's part in a task (machine.hpp), on the task's host thread
 
 void spurs_set_full_wait(std::chrono::milliseconds wait) {

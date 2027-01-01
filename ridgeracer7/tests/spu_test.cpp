@@ -39,7 +39,9 @@
 #endif
 
 #include "events.hpp"
+#include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "pause.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/spu.hpp"
 #include "trace.hpp"
@@ -117,6 +119,7 @@ std::vector<uint8_t> make_program(std::string_view name) {
 }
 
 // Where things are in the stand-in guest memory.
+constexpr uint32_t kWaitProgram = 0xB0000;
 constexpr uint32_t kTaskProgram = 0x40000, kGroupProgram = 0x80000, kChainProgram = 0x90000, kSparseProgram = 0xA0000;
 constexpr uint32_t kSource = 0x8000, kTarget = 0x9000, kLine = 0xA000, kListTarget = 0xB000, kSpurs = 0xC000, kTaskset = 0xC100;
 
@@ -233,6 +236,26 @@ void chain_program(Spu& s, uint32_t, uint32_t) {
     s.hooks->native_call(s, 0x2e00, 0x3100);
 }
 
+// Tasks that wait for a signal of SPURS's, all sent at once by one of them ($3's first word not 0).
+std::mutex signal_mutex;
+std::condition_variable signal_changed;
+bool signalled = false;
+uint32_t waiting_for_signal = 0;
+std::atomic<const char*> waits_in{nullptr};  // (thread_waits_in's last)
+std::string waited_in;                       // (the signal's waits: with signal_mutex)
+void wait_program(Spu& s, uint32_t, uint32_t) {
+    if (s.r[3].w[0]) {
+        const std::lock_guard lock(signal_mutex);
+        signalled = true;
+        signal_changed.notify_all();
+    } else {
+        s.r[3] = {{2, 0, 0, 0}};
+        s.hooks->native_call(s, 0x2e00, 0x3100);
+    }
+    s.r[3] = {{0, 0, 0, 0}};
+    s.hooks->native_call(s, 0x2e00, 0x3100);
+}
+
 // The group's thread: takes a word from its mailbox and ends with it plus one, after dirtying its memory: the first time
 // as the thread's exit, the second as the group's.
 struct MailboxTest {
@@ -267,6 +290,7 @@ const qilin::rt::LiftedSpuProgram programs[] = {
     {kChainProgram, 0, kCodeAt, chain_program},
     {kGroupProgram, 0, kCodeAt, group_program},
     {kSparseProgram, 0, kCodeAt, sparse_program},
+    {kWaitProgram, 0, kCodeAt, wait_program},
 };
 
 // SPURS's side: tasks' ends counted.
@@ -316,9 +340,11 @@ void tasks() {
         const std::lock_guard lock(seen_mutex);
         check(hosts.size() <= 20, "host threads are kept for the next task");
     }
-    // Many at once.
+    // Many at once, with the system giving no more threads: those there are take them all.
+    rr7::refuse_guest_threads(1000);
     for (uint32_t i = 0; i < 24; ++i) rr7::start_spu_task(setup(i));
     wait_exits(64);
+    rr7::refuse_guest_threads(0);
     check(be32(memory.data() + kLine) == 64, "every task's atomic increment counted once");
     // Each started by the one before: on its host thread, if that one ends; on another, if it could be waiting for it.
     uint32_t ended = 64;
@@ -329,6 +355,24 @@ void tasks() {
         for (uint32_t i = 0; i < kLongestChain; ++i)
             check((chain_hosts[i].load() == chain_hosts[i + 1].load()) == (then == Then::end), "a task's successor has its host thread if it ends, another if it waits");
     }
+}
+
+// Every thread there is waits for what a task without one is to send, and the system refuses more: for a while (the keeper
+// asks again), or for good (the game stops, saying why). Nobody asked again, and it stood still without a word.
+void refused(bool for_good) {
+    const auto wait_task = [](uint32_t id, uint32_t sends) {
+        rr7::start_spu_task({.image = kWaitProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = id, .r3 = {sends, 0, 0, 0}});
+    };
+    for (uint32_t i = 0; i < 8; ++i) wait_task(i, 0);
+    {
+        std::unique_lock lock(signal_mutex);
+        check(signal_changed.wait_for(lock, 10s, [] { return waiting_for_signal == 8; }), "eight tasks wait, each on its thread");
+        check(waited_in == "its SPURS signal", "the list says what a task waits for");
+    }
+    rr7::refuse_guest_threads(for_good ? 1'000'000 : 5);
+    wait_task(8, 1);
+    if (for_good) std::this_thread::sleep_for(20s);  // (the stop ends the process)
+    wait_exits(9);
 }
 
 void syscall(uint32_t number, Cpu& c) {
@@ -397,6 +441,8 @@ void group() {
         c.r[3] = group_id, c.r[4] = UINT32_MAX - 1, c.r[5] = 0;
         syscall(178, c);
         check(c.r[3] == rr7::kEfault, "a group join rejects an incomplete output without blocking");
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !waits_in.load() && std::chrono::steady_clock::now() < until;) std::this_thread::sleep_for(1ms);
+        check(waits_in.load() && std::string_view(waits_in.load()) == "its mailbox, which the game writes", "the list says what a thread waits for");
         c.r[3] = thread_id, c.r[4] = 41 + run;
         syscall(190, c);
         check(c.r[3] == rr7::kOk, "a word to the thread's mailbox");
@@ -503,7 +549,9 @@ void store32(uint32_t address, uint32_t value) {
     for (int i = 0; i < 4; ++i) memory[address + static_cast<uint32_t>(i)] = static_cast<uint8_t>(value >> (24 - 8 * i));
 }
 void store64(uint32_t address, uint64_t value) { store32(address, static_cast<uint32_t>(value >> 32)), store32(address + 4, static_cast<uint32_t>(value)); }
-void set_current_thread(uint32_t) {}
+void set_current_thread(uint32_t, const char*) {}
+void thread_waits_in(const char* what) { waits_in = what; }
+bool pause_requested() { return false; }
 std::span<const qilin::rt::LiftedSpuProgram> spu_programs() { return programs; }
 uint64_t send_event(uint32_t, const Event&) { return kOk; }
 uint64_t receive_event(uint32_t, Event&) { return kEinval; }
@@ -519,7 +567,14 @@ void spurs_task_exited(const SpuTaskSetup&, uint32_t status) {
     ++exits;
     exits_changed.notify_all();
 }
-void spurs_task_wait_signal(const SpuTaskSetup&) {}
+void spurs_task_wait_signal(const SpuTaskSetup&) {
+    std::unique_lock lock(signal_mutex);
+    const char* const what = waits_in;
+    waited_in = what ? what : "";
+    ++waiting_for_signal;
+    signal_changed.notify_all();
+    signal_changed.wait(lock, [] { return signalled; });
+}
 // The scheduler (kernel_sched.cpp): the test's threads hold no core token.
 bool holds_core() {
     if (join_waiting) std::exchange(join_waiting, nullptr)->set_value();
@@ -586,11 +641,14 @@ int main(int argc, char** argv) {
     place(kGroupProgram, make_program("Group_r.elf"));
     place(kChainProgram, make_program("Chain_r.elf"));
     place(kSparseProgram, make_program("Sparse_r.elf"));
+    place(kWaitProgram, make_program("Wait_r.elf"));
     handle_faults();
     for (uint32_t i = 0; i < 0x100; ++i) memory[kSource + i] = static_cast<uint8_t>(i * 7 + 3);
     const std::string mode = argv[1];
     if (mode == "tasks") tasks();
     else if (mode == "group") group();
+    else if (mode == "refused") refused(false);
+    else if (mode == "no-threads") refused(true);
     else if (mode == "bench") bench();
     else check(false, "an unknown test");
     if (failures.load() == 0) std::puts("SPU threads and tasks: passed");

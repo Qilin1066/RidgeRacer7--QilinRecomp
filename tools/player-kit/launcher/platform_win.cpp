@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "bring_forward.hpp"
+#include "desktop_text.hpp"
 #include "download_tries.hpp"
 #include "kit.hpp"
 #include "process.hpp"
@@ -501,7 +502,7 @@ std::string network_error(DWORD code) {
         case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "can't find the server (is this PC online?)";
         case ERROR_WINHTTP_CANNOT_CONNECT: return "can't connect to the server (is this PC online?)";
         case ERROR_WINHTTP_CONNECTION_ERROR: return "the connection was broken";
-        case ERROR_WINHTTP_SECURE_FAILURE: return "the secure connection failed";
+        case ERROR_WINHTTP_SECURE_FAILURE: return kSecureFailure;
         default: break;
     }
     wchar_t* text = nullptr;

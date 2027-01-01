@@ -1,5 +1,6 @@
 #include "qilin/rt/report.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -7,19 +8,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <deque>
 #include <mutex>
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -63,17 +69,235 @@ void (*g_fatal_hook)(const char*) = nullptr;
 #endif
 std::atomic<void (*)()> g_before_fatal{nullptr}, g_after_fatal{nullptr};
 
-void write_lines(const char* prefix, const char* format, std::va_list arguments) {
-    for (std::FILE* out : {stderr, g_log}) {
-        if (!out) continue;
-        std::va_list copy;
-        va_copy(copy, arguments);
-        std::fputs(prefix, out);
-        std::vfprintf(out, format, copy);
-        std::fputc('\n', out);
-        std::fflush(out);
-        va_end(copy);
+// ---- The lines on stderr ----
+// Whoever reads them may have stopped: a console in which text is selected, a pipe to a program that waits. A write then lasts
+// until they go on, and with it stood the log file, and after 8192 more lines the game. So the file is written first, and
+// stderr by a thread of its own that holds nothing anybody else wants; written past the C library too, whose lock on the
+// stream the program's end would wait for.
+void write_stderr(const char* text, size_t size) {
+#if defined(_WIN32)
+    const HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+    char part[1024];  // (line ends as the C library writes them)
+    DWORD n = 0, written = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (n + 2 > sizeof part) {
+            if (!WriteFile(out, part, n, &written, nullptr)) return;
+            n = 0;
+        }
+        if (text[i] == '\n') part[n++] = '\r';
+        part[n++] = text[i];
     }
+    if (n) WriteFile(out, part, n, &written, nullptr);
+#else
+    while (size > 0) {
+        const auto n = ::write(STDERR_FILENO, text, size);
+        if (n > 0) {
+            text += n, size -= static_cast<size_t>(n);
+        } else if (n < 0 && errno == EAGAIN) {  // (a terminal another program has set so)
+            pollfd room{STDERR_FILENO, POLLOUT, 0};
+            if (::poll(&room, 1, -1) < 0 && errno != EINTR) return;
+        } else if (n == 0 || errno != EINTR) {
+            return;
+        }
+    }
+#endif
+}
+struct Echo {
+    std::mutex mutex;
+    std::condition_variable added;
+    // In this order: what log() said, what a stop found still waiting for the log's thread (swapped in whole), the stop's own
+    // text. (A stop may come from a thread that was in the middle of the heap: it allocates and frees nothing.)
+    std::deque<std::string> lines, late;
+    size_t lines_said = 0, late_said = 0;  // of the first ones, by write_here
+    char stop[32768];
+    size_t stop_from = 0, stop_to = 0;
+    size_t left_out = 0;              // lines, since the last one taken in
+    bool started = false;             // its thread was asked for
+    std::atomic<bool> thread{false};  // and given
+    std::atomic<bool> gone{false};    // and hasn't come for what there was to write
+    std::atomic<bool> writing{false};  // somebody has one in hand (the mutex held, to change it)
+    std::atomic<bool> in_write{false};  // and the system hasn't taken it yet
+    std::atomic<size_t> waiting{0};              // what isn't on stderr yet, what is being written among it
+    std::atomic<uint64_t> done{0};               // writes
+    std::atomic<uint64_t> given_up{UINT64_MAX};  // `done` when a wait ended in vain with a write under way: the next doesn't wait
+    void count() {  // (the mutex held, after each change)
+        waiting = lines.size() - lines_said + late.size() - late_said + (stop_to - stop_from) + (writing ? 1 : 0);
+    }
+};
+constexpr size_t kMostEchoed = 65536;  // past this many unread, lines are left out of stderr (they are in the log file)
+Echo& echo() {
+    static Echo* e = new Echo;  // (never destroyed, as the queue below)
+    return *e;
+}
+int left_out_line(char (&text)[1024], size_t n) {
+    return std::snprintf(text, sizeof text, "(the log: %llu lines left out here, where nobody read them in time; the log file has them)\n",
+                         static_cast<unsigned long long>(n));
+}
+// stderr's thread: the next one written. False if there is none, or a stop is at it.
+bool echo_one() {
+    Echo& e = echo();
+    std::string line;
+    char text[1024];
+    size_t size = 0;
+    {
+        const std::lock_guard lock(e.mutex);
+        for (; e.lines_said; --e.lines_said) e.lines.pop_front();
+        for (; e.late_said; --e.late_said) e.late.pop_front();
+        if (e.writing) return false;
+        if (!e.lines.empty()) {
+            line = std::move(e.lines.front()), e.lines.pop_front();
+        } else if (!e.late.empty()) {
+            line = std::move(e.late.front()), e.late.pop_front();
+        } else if (e.stop_from != e.stop_to) {
+            size = std::min(sizeof text, e.stop_to - e.stop_from);
+            std::memcpy(text, e.stop + e.stop_from, size);
+            e.stop_from += size;
+            if (e.stop_from == e.stop_to) e.stop_from = e.stop_to = 0;
+        } else if (e.left_out) {
+            size = static_cast<size_t>(left_out_line(text, std::exchange(e.left_out, 0)));
+        } else {
+            return false;
+        }
+        e.writing = e.in_write = true, e.gone = false;
+        e.count();
+    }
+    if (size) write_stderr(text, size);
+    else write_stderr(line.data(), line.size());
+    e.in_write = false;
+    const std::lock_guard lock(e.mutex);
+    e.writing = false;
+    ++e.done;
+    e.count();
+    return true;
+}
+void echo_thread() {
+    Echo& e = echo();
+    for (;;) {
+        {
+            std::unique_lock lock(e.mutex);
+            e.added.wait(lock, [&] { return !e.writing && e.waiting != 0; });
+        }
+        while (echo_one()) {}
+    }
+}
+// All of it written by this thread, the mutex held, nobody else at it: where stderr has no thread (any more).
+void write_here(Echo& e) {
+    for (; e.lines_said < e.lines.size(); ++e.lines_said) write_stderr(e.lines[e.lines_said].data(), e.lines[e.lines_said].size());
+    for (; e.late_said < e.late.size(); ++e.late_said) write_stderr(e.late[e.late_said].data(), e.late[e.late_said].size());
+    write_stderr(e.stop + e.stop_from, e.stop_to - e.stop_from);
+    e.stop_from = e.stop_to = 0;
+    ++e.done;
+    e.count();
+}
+// A line of log()'s for stderr.
+void say_on_stderr(std::string line) {
+    Echo& e = echo();
+    const std::lock_guard lock(e.mutex);
+    if (!e.started) {
+        e.started = true;
+        try {
+            std::thread(echo_thread).detach();
+            e.thread = true;
+        } catch (const std::exception&) {  // (none to be had: whoever says a line writes it, echo_without_thread)
+        }
+    }
+    try {
+        for (; e.lines_said; --e.lines_said) e.lines.pop_front();
+        if (e.lines.size() >= kMostEchoed) {
+            ++e.left_out;
+            return;
+        }
+        if (e.left_out) {
+            char text[1024];
+            (void)left_out_line(text, e.left_out);
+            e.lines.emplace_back(text);
+            e.left_out = 0;
+        }
+        e.lines.push_back(std::move(line));
+    } catch (const std::bad_alloc&) {
+        ++e.left_out;
+    }
+    e.count();
+    e.added.notify_one();
+}
+void echo_without_thread() {
+    Echo& e = echo();
+    if (e.thread) return;
+    const std::lock_guard lock(e.mutex);
+    if (!e.writing && e.waiting != 0) write_here(e);
+}
+
+// What a stop may spend in all on waiting for stderr and for the two queues' locks, whatever number of lines it says: another
+// thread that stops meanwhile ends the process after 20 s (begin_stop), and would cut the report off.
+std::atomic<int64_t> g_stop_waits_ns{3'000'000'000};
+
+// Until all said so far is on stderr: as long as it goes on, `left` in all (what it took is taken off), and no longer than a
+// second with nothing read. False if it isn't, and another thread is still at it.
+bool wait_for_stderr(std::atomic<int64_t>& left) {
+    using Clock = std::chrono::steady_clock;
+    Echo& e = echo();
+    const auto from = Clock::now();
+    const int64_t most = std::max<int64_t>(left, 10'000'000);  // (always a moment: most lines need no more)
+    auto moved = from;
+    const auto spent = [&] { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - from).count(); };
+    bool all = true;
+    for (uint64_t seen = e.done; e.waiting != 0;) {
+        if (e.writing && e.given_up == e.done) {
+            all = false;
+            break;
+        }
+        const auto now = Clock::now();
+        if (const uint64_t done = e.done; done != seen) seen = done, moved = now;
+        // (Nobody at it for a fifth of a second, with something to write: its thread has gone, as they do while the program ends.)
+        if (!e.writing && now - moved > std::chrono::milliseconds(200)) e.gone = true;
+        if (spent() >= most || !e.thread || (e.gone && !e.writing)) {
+            all = false;
+            break;
+        }
+        if (now - moved > std::chrono::seconds(1)) {
+            e.given_up = seen;
+            all = false;
+            break;
+        }
+        if (now - from < std::chrono::milliseconds(2)) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    left -= spent();
+    return all;
+}
+// A stop's hold of one of the two queues: never for longer than 200 ms, nor than the stop has left. The very thread that stops may
+// have it (a fault on a damaged heap, in the middle of a push), and would wait for itself for ever.
+std::unique_lock<std::mutex> stop_lock(std::mutex& mutex) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    for (int i = 0; i < 20 && !lock.owns_lock() && g_stop_waits_ns > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        g_stop_waits_ns -= 10'000'000;
+        (void)lock.try_lock();
+    }
+    return lock;
+}
+// A stop's text on stderr, after what is on its way there. Nobody reading holds it up for no more than the stop has left.
+void stop_on_stderr(const char* text, size_t size) {
+    Echo& e = echo();
+    {
+        auto lock = stop_lock(e.mutex);
+        if (!lock.owns_lock()) {
+            if (!e.in_write) write_stderr(text, size);  // (`writing` can't be taken back while this thread has the lock)
+            return;
+        }
+        if (sizeof e.stop - e.stop_to < size) {
+            if (e.writing || (e.thread && !e.gone)) return;  // (the log file has it)
+            write_here(e);
+        }
+        std::memcpy(e.stop + e.stop_to, text, size);
+        e.stop_to += size;
+        e.count();
+    }
+    e.added.notify_one();
+    if (e.thread && !e.gone && wait_for_stderr(g_stop_waits_ns)) return;
+    if (e.thread && !e.gone) return;  // (still at it, for a reader slower than the stop can wait for)
+    const auto lock = stop_lock(e.mutex);
+    if (lock.owns_lock() && !e.writing) write_here(e);
 }
 
 // The build's line (set_build), if there is one, to `out`.
@@ -85,8 +309,8 @@ void put_build(std::FILE* out) {
 }
 
 // ---- log() lines written by a thread of their own ----
-// A line's write (and its flush, to the console and the log file) can take seconds when the disk is busy: Windows holds a
-// writer back when too much is waiting to be written, and the console's own pipe can fill. Written by the thread that
+// A line's write (and its flush, to the log file) can take seconds when the disk is busy: Windows holds a
+// writer back when too much is waiting to be written. Written by the thread that
 // said it, the RSX's thread stalled about 3 s at each 600th flip's "flip <n>" line, and the sound's thread woke 3 s late
 // after one of its "sound:" lines, with another program writing to the same disk. So log() hands the line over and goes
 // on; a thread of the log's own writes them, in order. Whatever ends the process waits for them first: flush_log (the
@@ -96,6 +320,7 @@ struct Queue {
     std::condition_variable added, emptied;
     std::deque<std::string> lines;
     bool writing = false;  // (a batch taken off `lines`, being written)
+    size_t filed = 0;      // of the first lines: a stop has written them to the file, and couldn't hand them on
     // What the writes cost (log_write_report): the slowest, and how many took over 100 ms.
     std::atomic<uint64_t> written{0}, slow{0}, worst_ns{0};
 };
@@ -104,19 +329,50 @@ Queue& queue() {
     static Queue* q = new Queue;  // (never destroyed: the writer runs until the process ends)
     return *q;
 }
-// The waiting lines written, the log's mutex held (fatal's and crash_line's, before their own).
+// To the file, and then on to stderr, the log's mutex held (so both have the same order). The first `filed` are in the file.
+void write_batch_locked(std::deque<std::string>& lines, size_t filed) {
+    if (g_log) {
+        for (size_t i = filed; i < lines.size(); ++i) std::fputs(lines[i].c_str(), g_log);
+        std::fflush(g_log);
+    }
+    for (std::string& line : lines) say_on_stderr(std::move(line));
+}
+// A stop's: the waiting lines written before its own, the log's mutex held. Nothing is allocated, freed or waited for long.
 void write_waiting_locked() {
     Queue& q = queue();
-    std::deque<std::string> lines;
-    {
-        const std::lock_guard lock(q.mutex);
-        lines.swap(q.lines);
+    Echo& e = echo();
+    const auto lock = stop_lock(q.mutex);
+    if (!lock.owns_lock() || q.lines.empty()) return;
+    if (g_log) {
+        for (; q.filed < q.lines.size(); ++q.filed) std::fputs(q.lines[q.filed].c_str(), g_log);
+        std::fflush(g_log);
     }
-    for (std::FILE* out : {stderr, g_log}) {
-        if (!out) continue;
-        for (const std::string& line : lines) std::fputs(line.c_str(), out);
-        std::fflush(out);
+    const auto handing = stop_lock(e.mutex);
+    if (!handing.owns_lock() || !e.late.empty()) return;  // (the log's own thread hands them on, if it still gets to it)
+    e.late.swap(q.lines);
+    q.filed = 0;
+    e.count();
+}
+// A stop's line: the file's (its lock held: `filed`), then stderr's, cut to what the stack holds.
+void write_stop_line(bool filed, const char* prefix, const char* format, std::va_list arguments) {
+    if (filed && g_log) {
+        std::va_list copy;
+        va_copy(copy, arguments);
+        std::fputs(prefix, g_log);
+        std::vfprintf(g_log, format, copy);
+        std::fputc('\n', g_log);
+        std::fflush(g_log);
+        va_end(copy);
     }
+    char message[2048];
+    const size_t prefix_size = std::strlen(prefix);
+    std::memcpy(message, prefix, prefix_size);
+    const size_t room = sizeof message - prefix_size - 1;
+    const int formatted = std::vsnprintf(message + prefix_size, room, format, arguments);
+    if (formatted < 0) return;
+    const size_t size = prefix_size + std::min(static_cast<size_t>(formatted), room - 1);
+    message[size] = '\n';
+    stop_on_stderr(message, size + 1);
 }
 void writer() {
     Queue& q = queue();
@@ -129,6 +385,7 @@ void writer() {
             q.added.wait(lock, [&] { return !q.lines.empty(); });
         }
         const auto started = std::chrono::steady_clock::now();
+        size_t filed = 0;
         {
             // (The lines are taken only with the log's mutex held: taken before it, a fatal that got it in between found the
             // queue empty and ended the process, and the lines said just before the stop were in no log.)
@@ -136,30 +393,47 @@ void writer() {
             {
                 const std::lock_guard taking(q.mutex);
                 batch.swap(q.lines);
+                filed = std::exchange(q.filed, 0);
                 q.writing = true;
                 q.emptied.notify_all();  // (room again, for a caller waiting on a full queue)
             }
-            for (std::FILE* out : {stderr, g_log}) {
-                if (!out) continue;
-                for (const std::string& line : batch) std::fputs(line.c_str(), out);
-                std::fflush(out);
-            }
+            write_batch_locked(batch, filed);
         }
         const auto took = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        echo_without_thread();
         q.written += batch.size();
         if (took > 100'000'000) ++q.slow;
         if (took > q.worst_ns.load()) q.worst_ns = took;
         batch.clear();
     }
 }
+// Every line said so far is in the log file, and on its way to stderr.
+void flush_queue() {
+    Queue& q = queue();
+    std::unique_lock lock(q.mutex);
+    q.emptied.wait_for(lock, std::chrono::seconds(10), [&] { return q.lines.empty() && !q.writing; });
+}
 void flush_at_exit() { flush_log(); }
+const std::chrono::steady_clock::time_point g_started = std::chrono::steady_clock::now();
+// The time since the start, before a line of the log's: what a player tells by the clock ("it stuttered after ten minutes")
+// can be found in it. Not before the lines that are looked for as they are (the build's, a stop's, the end's), nor before
+// those that go with the one above them (they begin with a space).
+std::string time_before(const char* text) {
+    for (const char* plain : {" ", "stopped: ", "the process ended with code "})
+        if (std::strncmp(text, plain, std::strlen(plain)) == 0) return {};
+    if (!*text || (g_build[0] && std::strcmp(text, g_build) == 0)) return {};
+    char time[32];
+    std::snprintf(time, sizeof time, "[%8.3f] ", std::chrono::duration<double>(std::chrono::steady_clock::now() - g_started).count());
+    return time;
+}
 void write_line(const char* prefix, const char* format, std::va_list arguments) {
     char text[1024];
     std::va_list copy;
     va_copy(copy, arguments);
     const int length = std::vsnprintf(text, sizeof text, format, copy);
     va_end(copy);
-    std::string line = prefix;
+    if (length < 0) text[0] = '\0';
+    std::string line = time_before(text) + prefix;
     if (length >= 0 && static_cast<size_t>(length) < sizeof text) {
         line += text;
     } else if (length >= 0) {
@@ -180,9 +454,12 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
         std::atexit(flush_at_exit);
     });
     if (direct) {
-        const std::lock_guard lock(log_mutex());
-        for (std::FILE* out : {stderr, g_log})
-            if (out) std::fputs(line.c_str(), out), std::fflush(out);
+        {
+            const std::lock_guard lock(log_mutex());
+            if (g_log) std::fputs(line.c_str(), g_log), std::fflush(g_log);
+            say_on_stderr(std::move(line));
+        }
+        echo_without_thread();
         return;
     }
     Queue& q = queue();
@@ -193,30 +470,13 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
 }
 
 std::unique_lock<std::recursive_mutex> try_log_lock(int tries) {
-    // A logger blocked in stdio can hold both this lock and a stream's own lock.
+    // A logger blocked in stdio (a disk that doesn't answer) can hold both this lock and a stream's own lock.
     std::unique_lock lock(log_mutex(), std::try_to_lock);
     for (int i = 0; i < tries && !lock.owns_lock(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         (void)lock.try_lock();
     }
     return lock;
-}
-
-void write_crash_stderr(const char* prefix, const char* format, std::va_list arguments) {
-    char message[2048];
-    const size_t prefix_size = std::strlen(prefix);
-    std::memcpy(message, prefix, prefix_size);
-    const size_t available = sizeof message - prefix_size - 1;
-    const int formatted = std::vsnprintf(message + prefix_size, available + 1, format, arguments);
-    if (formatted < 0) return;
-    const size_t count = prefix_size + (static_cast<size_t>(formatted) < available ? static_cast<size_t>(formatted) : available);
-    message[count] = '\n';
-#if defined(_WIN32)
-    DWORD written = 0;
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), message, static_cast<DWORD>(count + 1), &written, nullptr);
-#else
-    [[maybe_unused]] const auto written = ::write(STDERR_FILENO, message, count + 1);
-#endif
 }
 
 }  // namespace
@@ -236,7 +496,7 @@ void set_build(const char* title, const char* version) {
 const char* build_line() { return g_build; }
 
 void set_log_file(std::FILE* file, const char* name) {
-    flush_log();  // (the lines said before it go to the console alone, as before)
+    flush_queue();  // (the lines said before it go to the console alone, as before)
     const std::lock_guard lock(log_mutex());
     g_log = file;
     std::snprintf(g_log_name, sizeof g_log_name, "%s", file && name ? name : "");
@@ -251,9 +511,10 @@ void log(const char* format, ...) {
 }
 
 void flush_log() {
-    Queue& q = queue();
-    std::unique_lock lock(q.mutex);
-    q.emptied.wait_for(lock, std::chrono::seconds(10), [&] { return q.lines.empty() && !q.writing; });
+    flush_queue();
+    std::atomic<int64_t> most{10'000'000'000};
+    (void)wait_for_stderr(most);
+    echo_without_thread();
 }
 
 void log_write_report() {
@@ -270,12 +531,8 @@ void crash_line(const char* format, ...) {
     const auto lock = wait ? try_log_lock(20) : std::unique_lock(log_mutex(), std::try_to_lock);
     std::va_list arguments;
     va_start(arguments, format);
-    if (lock.owns_lock()) {
-        write_waiting_locked();  // (what was said before the crash, first)
-        write_lines("", format, arguments);
-    } else {
-        write_crash_stderr("", format, arguments);
-    }
+    if (lock.owns_lock()) write_waiting_locked();  // (what was said before the crash, first)
+    write_stop_line(lock.owns_lock(), "", format, arguments);
     va_end(arguments);
 }
 
@@ -351,8 +608,13 @@ bool begin_stop() {
     tl_stopping = true;
     if (g_stopping.exchange(true, std::memory_order_acq_rel)) {
         // (Longer than fatal's waits for the files and the log together.)
-        for (int i = 0; i < 150 || g_box_up.load(std::memory_order_relaxed); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        std::_Exit(70);  // (the first never finished)
+        for (int i = 0; i < 200 || g_box_up.load(std::memory_order_relaxed); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // (The first never finished. Not by the C library's way, where the system calls each library first, under a lock that the
+        // stuck one may hold.)
+#if defined(_WIN32)
+        TerminateProcess(GetCurrentProcess(), 70);
+#endif
+        std::_Exit(70);
     }
     return false;
 }
@@ -407,16 +669,17 @@ void fatal(const char* format, ...) {
             std::snprintf(text + length, sizeof text - static_cast<std::size_t>(length), "\n\n%s", g_build);
 #endif
         write_waiting_locked();  // (what was said before, first)
-        put_build(stderr);
         put_build(g_log);
-        write_lines("stopped: ", format, arguments);
-    } else {
-        write_crash_stderr("stopped: ", format, arguments);
+        if (char line[sizeof g_build + 1]; g_build[0]) stop_on_stderr(line, static_cast<size_t>(std::snprintf(line, sizeof line, "%s\n", g_build)));
     }
+    write_stop_line(lock.owns_lock(), "stopped: ", format, arguments);
     va_end(arguments);
     if (void (*const tell)() = g_after_fatal.exchange(nullptr, std::memory_order_acq_rel)) tell();
 #if defined(QILIN_IOS)
-    if (g_fatal_hook) g_fatal_hook(text);
+    if (g_fatal_hook) {
+        crash_line("  (said on the screen)");  // (a fault's report can't be, there: the next start tells of one without this line)
+        g_fatal_hook(text);
+    }
 #else
     show_stop(text);
 #endif

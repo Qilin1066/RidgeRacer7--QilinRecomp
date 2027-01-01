@@ -33,6 +33,8 @@
 //                                            what the folder is, for the players' launcher (identify.hpp): one JSON object
 //                                            on standard output with --json; exit 0 the supported build with everything the
 //                                            game needs, 3 readable but not that, 2 unreadable
+//   qilin fonts   <game folder>             the folder of the PS3's fonts the game would use (title.hpp's find_flash): "Play
+//                                            on iPad" copies it with the game's; exit 1 when there is none
 //   qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]
 //                                            the downloadable content installed in RPCS3, decrypted by RPCS3 into this
 //                                            port's hard disk (content.hpp)
@@ -136,6 +138,7 @@ int usage(std::FILE* to = stderr) {
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
                "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers] [--coverage]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
+               "  qilin fonts   <game folder>\n"
                "  qilin extract <disc image> --out <folder>\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
                "  qilin dlc     --check|--unlock <game folder> --to <dev_hdd0>\n"
@@ -1633,6 +1636,24 @@ int cmd_identify(std::span<char*> argv) {
     return id.code;
 }
 
+int cmd_fonts(std::span<char*> argv) {
+    if (argv.size() != 3) return usage();
+    std::error_code ec;
+    const auto files = find_game(native_path(argv[2]));
+    if (!files) {
+        std::println(stderr, "qilin fonts: {}", files.error());
+        return 1;
+    }
+    const std::filesystem::path flash = find_flash(*files);
+    if (flash.empty()) {
+        std::println(stderr, "qilin fonts: {}", how_to_get_fonts());
+        return 1;
+    }
+    const std::filesystem::path fonts = std::filesystem::absolute(flash / "data" / "font", ec);
+    std::println("{}", utf8_path(ec ? flash / "data" / "font" : fonts));
+    return 0;
+}
+
 int cmd_extract(std::span<char*> argv) {
     std::optional<std::filesystem::path> out;
     for (size_t i = 3; i < argv.size(); ++i) {
@@ -1754,6 +1775,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) return usage(stdout);
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
+    if (std::string_view(argv[1]) == "fonts") return cmd_fonts(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "extract") return cmd_extract(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "decrypt") return cmd_decrypt(std::span(argv, static_cast<size_t>(argc)));

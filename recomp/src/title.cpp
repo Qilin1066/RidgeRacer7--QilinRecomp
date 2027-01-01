@@ -40,6 +40,37 @@ fs::path entry_in(const fs::path& folder, std::string_view name, bool directory)
 
 fs::path file_in(const fs::path& folder, std::string_view name) { return entry_in(folder, name, false); }
 
+// The same for many names of one folder, read once. (On a share each reading of it took a moment, and each name was one.)
+class Listing {
+public:
+    explicit Listing(const fs::path& folder) {
+        std::error_code ec;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) entries_.emplace_back(utf8_path(it->path().filename()), *it);
+    }
+    fs::path file(std::string_view name) const {
+        fs::path alternate;
+        for (const auto& [actual, entry] : entries_) {
+            std::error_code ec;
+            if (!same_nocase(actual, name) || !entry.is_regular_file(ec) || ec) continue;
+            if (actual == name) return entry.path();
+            if (alternate.empty() || entry.path() < alternate) alternate = entry.path();
+        }
+        return alternate;
+    }
+    std::vector<fs::path> parts(std::string_view name) const {
+        std::vector<fs::path> found;
+        for (int n = 66600; n < 66700; ++n) {
+            fs::path part = file(std::string(name) + "." + std::to_string(n));
+            if (part.empty()) break;
+            found.push_back(std::move(part));
+        }
+        return found;
+    }
+
+private:
+    std::vector<std::pair<std::string, fs::directory_entry>> entries_;
+};
+
 fs::path folder_in(const fs::path& folder, std::string_view name) {
     return entry_in(folder, name, true);
 }
@@ -211,6 +242,8 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
     std::vector<fs::path> out;
     if (const fs::path disc = disc_folder(files); !disc.empty()) {
         out.push_back(disc / "dev_flash");
+        // (PS3_GAME itself was the folder chosen: "Play on iPad" put the fonts in it.)
+        if (const fs::path ps3_game = files.usrdir.parent_path(); same_nocase(utf8_path(ps3_game.filename()), "PS3_GAME")) out.push_back(ps3_game / "dev_flash");
         const fs::path beside = disc.parent_path();
         out.push_back(beside / "RPCS3" / "dev_flash");
         out.push_back(beside / "rpcs3" / "dev_flash");  // (the same folder where names ignore case)
@@ -276,33 +309,60 @@ std::string how_to_get_fonts() {
 #endif
 }
 
-std::string check_disc_files(const fs::path& usrdir, uint64_t archive_size) {
+std::vector<fs::path> split_parts(const fs::path& usrdir, std::string_view name) { return Listing(usrdir).parts(name); }
+
+uint64_t known_disc_file_size(std::string_view sha256, std::string_view name) {
+    if (sha256 != "689f9704ee9dbd982c48de646f07d69c193a46513d75b6f95f20a206c7754831" &&
+        sha256 != "18b39bb570d95373856cc29837ed3269ab3cf7b30916e6457e148694de522603")
+        return 0;
+    struct Size {
+        std::string_view name;
+        uint64_t bytes;
+    };
+    for (const Size& s : {Size{"RR7.DAT", 5231794176}, Size{"BGM.nub", 615863504}, Size{"Game_DJ.nub", 152147600}, Size{"title.pam", 73951232},
+                          Size{"title2.pam", 76324864}, Size{"intro.pam", 164446208}, Size{"ending.pam", 614176768}, Size{"auroravision.pam", 59576320},
+                          Size{"e3.pam", 151226368}, Size{"menu.pam", 49606656}})
+        if (s.name == name) return s.bytes;
+    return 0;
+}
+
+std::string short_disc_files(const fs::path& usrdir, std::string_view sha256) {
+    std::string names;
+    if (!known_disc_file_size(sha256, "RR7.DAT")) return names;
+    const Listing listing(usrdir);
+    for (const std::string_view name : kDiscFiles) {
+        std::error_code ec;
+        const uint64_t whole = known_disc_file_size(sha256, name);
+        const fs::path file = name == "RR7.DAT" ? fs::path() : listing.file(name);
+        if (!whole || file.empty()) continue;
+        if (const uint64_t size = fs::file_size(file, ec); !ec && size < whole) names += (names.empty() ? "" : ", ") + std::string(name);
+    }
+    return names;
+}
+
+std::string check_disc_files(const fs::path& usrdir, uint64_t archive_size, std::string* longer) {
+    const Listing listing(usrdir);
     std::string problems, missing;
     const auto add = [&](const std::string& text) { problems += (problems.empty() ? "" : "\n") + text; };
     std::error_code ec;
     for (const std::string_view name : kDiscFiles) {
-        const fs::path file = file_in(usrdir, name);
-        if (file.empty()) {
-            // Parts of a split file: <name>.66600, .66601, ... in order.
-            std::vector<std::string> parts;
-            for (int n = 66600; n < 66700; ++n) {
-                const fs::path part = file_in(usrdir, std::string(name) + "." + std::to_string(n));
-                if (part.empty()) break;
-                parts.push_back(utf8_path(part.filename()));
-            }
-            if (!parts.empty()) {
-                std::string join;
-                for (size_t i = 0; i < parts.size(); ++i) join += (i ? " + " : "") + parts[i];
-                add(std::string(name) + " is split in " + std::to_string(parts.size()) +
-                    " parts (" + parts.front() + " on), as a file over 4 GB is on a FAT32 drive. Join them into one file, on a drive that "
-                    "isn't FAT32 (NTFS or exFAT), in " + utf8_path(usrdir) + ":\n  Windows:  copy /b " + join + " " + std::string(name) +
-                    "\n  Linux or macOS:  cat " + std::string(name) + ".666?? > " + std::string(name) + "\nthen delete the parts.");
-            } else {
-                missing += (missing.empty() ? "" : ", ") + std::string(name);
-            }
+        const fs::path file = listing.file(name);
+        const auto parts = file.empty() ? listing.parts(name) : std::vector<fs::path>();
+        if (file.empty() && parts.empty()) {
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
             continue;
         }
-        const uint64_t size = fs::file_size(file, ec);
+        uint64_t size = 0;
+        if (parts.empty()) size = fs::file_size(file, ec);
+        for (const fs::path& part : parts) {
+            const uint64_t here = fs::file_size(part, ec);
+            if (ec) break;
+            if (!here) {
+                size = 0;
+                break;
+            }
+            size += here;
+        }
         if (ec) {
             add(std::string(name) + " can't be read (" + ec.message() + "): another program may hold it, or the folder's permissions "
                 "keep it out. Close that program, or copy PS3_GAME again to a folder of your own.");
@@ -313,9 +373,17 @@ std::string check_disc_files(const fs::path& usrdir, uint64_t archive_size) {
             continue;
         }
         if (archive_size && same_nocase(name, "RR7.DAT") && size < archive_size)
-            add("RR7.DAT is " + std::to_string(size) + " bytes, and the game's own directory of it says " + std::to_string(archive_size) +
+            add("RR7.DAT" + (parts.empty() ? std::string() : ", in " + std::to_string(parts.size()) + " parts,") + " is " + std::to_string(size) +
+                " bytes, and the game's own directory of it says " + std::to_string(archive_size) +
                 ": the copy is incomplete (a copy to a FAT32 drive stops at 4 GB). Copy PS3_GAME from your disc again, whole, to an NTFS or "
                 "exFAT drive.");
+        // (Passed before, and then the game asked for it for ever behind a black window.)
+        else if (archive_size && same_nocase(name, "RR7.DAT") && size > archive_size) {
+            const std::string text = "RR7.DAT is " + std::to_string(size) + " bytes, longer than the " + std::to_string(archive_size) +
+                                     " the game's own directory of it says: it is another release's, or changed. Copy PS3_GAME from your disc again, whole.";
+            if (longer) *longer = text;
+            else add(text);
+        }
     }
     if (!missing.empty())
         add("Missing from " + utf8_path(usrdir) + ": " + missing + ". Copy PS3_GAME from your disc again, whole.");
@@ -387,6 +455,13 @@ std::vector<ListedName> content_listing(std::span<const std::string> names) {
 
 namespace {
 
+// Whether a decrypted copy is there with nothing in it: RPCS3 stopped as it made it.
+bool empty_file(const fs::path& path) {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(path, ec);
+    return !ec && size == 0;
+}
+
 // Whether the file starts as an encrypted EDAT; false too if it can't be read (the open says why).
 bool encrypted_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -421,10 +496,12 @@ ContentKind content_kind(std::string_view name) {
     return ContentKind::other;
 }
 
+bool is_system_litter(std::string_view name) { return name.starts_with('.') || same_nocase(name, "desktop.ini") || same_nocase(name, "Thumbs.db"); }
+
 bool content_readable(const fs::path& edat) {
     std::error_code ec;
     const fs::path plain = with_decrypted_suffix(edat);
-    if (fs::is_regular_file(plain, ec)) return !encrypted_file(plain);
+    if (fs::is_regular_file(plain, ec)) return !empty_file(plain) && !encrypted_file(plain);
     return !encrypted_file(edat);
 }
 
@@ -446,6 +523,7 @@ ContentReport check_content(const fs::path& hdd) {
         } catch (const std::system_error&) {
             continue;  // (a name with no UTF-8 spelling is none of the game's)
         }
+        if (name.starts_with("._")) continue;  // (a Mac's twin of the file beside it)
         if (name.size() > 4 && same_nocase(std::string_view(name).substr(name.size() - 4), ".rap")) {
             if (++raps == 1) rap_in = it->path().parent_path();
             continue;

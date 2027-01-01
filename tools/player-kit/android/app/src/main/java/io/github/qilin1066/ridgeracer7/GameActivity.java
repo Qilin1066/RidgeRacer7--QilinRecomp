@@ -141,12 +141,9 @@ public final class GameActivity extends SDLActivity {
         if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
         return super.dispatchKeyEvent(event);
     }
-    // (A stick or cross pad pushed well over: a resting stick's drift isn't play.)
-    private static final int[] CONTROLLER_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
-            for (int axis : CONTROLLER_AXES)
-                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); break; }
+        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            && PhoneRules.played(event::getAxisValue)) playedHere();
         return super.dispatchGenericMotionEvent(event);
     }
     @Override protected void onPause() {
@@ -176,6 +173,9 @@ public final class GameActivity extends SDLActivity {
         getSystemService(DisplayManager.class).unregisterDisplayListener(screens);
         if (!stale) unregisterReceiver(saverChanged);
         super.onDestroy();
-        if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
+        if (isFinishing()) {
+            GameExit.leaving(getFilesDir(), android.os.Process.myPid());
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
     }
 }

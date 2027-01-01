@@ -89,6 +89,13 @@ int main() {
     check(call(get_int, {0x111, 4}) == 0 && rr7::load32(4) == 2, "language");
     check(last_write == std::pair<uint32_t, uint64_t>{4, 4}, "system integer query guards its output");
     check(call(get_int, {0x116, 4}) == 0 && rr7::load32(4) == uint32_t(-60), "time zone");
+    {
+        const int32_t was = std::exchange(console.time_zone, rr7::kComputerTimeZone);
+        const rr7::ComputerTimeZone here = rr7::computer_time_zone();
+        check(call(get_int, {0x116, 4}) == 0 && rr7::load32(4) == uint32_t(here.standard) && rr7::console_time_zone_minutes() == here.standard, "the computer's time zone");
+        check(call(get_int, {0x117, 4}) == 0 && rr7::load32(4) == (here.summer ? 1u : 0u) && rr7::console_summer_time_minutes() == here.summer, "and its summer time");
+        console.time_zone = was;
+    }
     check(call(get_int, {0x123, 4}) == 0 && rr7::load32(4) == 0, "parental restrictions");
     check(call(get_int, {0x141, 4}) == 0 && rr7::load32(4) == 0, "offline account flag");
     check(call(get_int, {0x000, 4}) == 0x8002b102 && call(get_int, {0x111, 0}) == 0x8002b102 &&
@@ -144,6 +151,31 @@ int main() {
     rr7::answer_dialog(second, 2);
     rr7::answer_dialog(second, 1);
     check(call(poll) == 0 && callbacks.size() == 4 && callbacks.back()[2] == 2, "reply dispatched once");
+
+    {
+        // Drawn over the picture, where a controller answers it: then no message box is asked for.
+        rr7::SystemDialog drawn;
+        const size_t so_far = callbacks.size();
+        check(!rr7::system_dialog(drawn), "no dialog to draw");
+        rr7::system_dialog_drawn(true);
+        check(call(open, {0x10, 300, 200, 12}) == 0 && !rr7::take_dialog(text, buttons), "drawn: the message box gets none");
+        check(rr7::system_dialog(drawn) && drawn.id && drawn.text == "OK?" && drawn.yes_no && rr7::system_dialog(drawn), "there until it is answered");
+        rr7::answer_dialog(drawn.id, 3);
+        check(!rr7::system_dialog(drawn) && call(poll) == 0 && callbacks.size() == so_far + 1 && callbacks.back()[2] == 3, "backed out of: the game is told once");
+        check(call(open, {0x20, 300, 200, 12}) == 0 && rr7::system_dialog(drawn) && !drawn.yes_no, "the next, with OK alone");
+        check(call(close) == 0 && !rr7::system_dialog(drawn) && call(poll) == 0 && callbacks.size() == so_far + 2, "taken away by the game: gone from the picture");
+        check(call(open, {0x20, 300, 200, 12}) == 0 && rr7::system_dialog(drawn), "a third");
+        rr7::system_dialog_drawn(false);
+        const uint64_t left = rr7::take_dialog(text, buttons);
+        check(!rr7::system_dialog(drawn) && left == drawn.id, "the menu gone: the message box has it");
+        rr7::system_dialog_drawn(true);
+        check(!rr7::system_dialog(drawn) || drawn.id != left, "one the message box shows isn't drawn too");
+        rr7::system_dialog_drawn(false);
+        check(!rr7::take_dialog(text, buttons), "nor asked for twice");
+        rr7::answer_dialog(left, 1);
+        check(call(poll) == 0 && callbacks.size() == so_far + 3 && callbacks.back()[2] == 1, "and its answer counts");
+        callbacks.resize(so_far);
+    }
 
     constexpr auto net_init = "cellNetCtlInit", net_term = "cellNetCtlTerm", net_state = "cellNetCtlGetState",
                    net_info = "cellNetCtlGetInfo", net_nat = "cellNetCtlGetNatInfo",

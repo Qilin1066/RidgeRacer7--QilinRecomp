@@ -49,6 +49,11 @@ final class Room {
         return false;
     }
 
+    // The same of something small, the saves: nothing is compiled there.
+    static String explainSaves(Exception e) {
+        return full(e) ? "The device ran out of space. Free some, then try again." : explain(e);
+    }
+
     // What to say of a copy or build that failed.
     static String explain(Exception e) {
         if (full(e)) return "The device ran out of space. Free some, then try again: what is already compiled is kept.";

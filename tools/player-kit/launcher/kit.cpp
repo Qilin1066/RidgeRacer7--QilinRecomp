@@ -243,6 +243,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.content_label = get("content_label");
     if (k.content_check.empty() != k.content_unlock.empty() || k.content_check.empty() != k.content_label.empty())
         return bad("has some of content_check, content_unlock and content_label (all three or none)");
+    k.ios_extra = get("ios_extra");
+    k.ios_extra_folder = portable_relative_path(get("ios_extra_folder"));
+    if (k.ios_extra.empty() != k.ios_extra_folder.empty() || (!k.ios_extra_folder.empty() && !inside_relative(k.ios_extra_folder)))
+        return bad("has one of ios_extra and ios_extra_folder, or a folder outside the game's (both or neither)");
     k.texture_packs = portable_relative_path(get("texture_packs"));
     if (!k.texture_packs.empty() && !inside_relative(k.texture_packs))
         return bad("says texture_packs = " + k.texture_packs + " (a folder inside the game's data folder)");
@@ -378,6 +382,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         commands.emplace_back("content_check", k.content_check);
         commands.emplace_back("content_unlock", k.content_unlock);
     }
+    if (!k.ios_extra.empty()) commands.emplace_back("ios_extra", k.ios_extra);
     for (const auto& [key, text] : commands)
         if (const auto words = expand_command(k, text, "input"); !words) return bad("has a " + key + " that can't be used (" + words.error() + ")");
     // "Play on iPad"'s own build settings (NAME=value, placeholders and all).
@@ -536,6 +541,18 @@ std::ifstream open_to_read(const fs::path& native, [[maybe_unused]] const std::a
 #endif
     return f;
 }
+
+// The size of an open file, before it is read: a read the drive refuses ends a stream as the file's end does, so
+// fewer bytes than this are a file cut short. Asked of the stream itself: its name may be another file's by the end.
+// 0 where the system gives none (/proc).
+std::uint64_t size_of(std::ifstream& f) {
+    f.seekg(0, std::ios::end);
+    const auto end = f ? static_cast<std::streamoff>(f.tellg()) : std::streamoff{0};
+    f.clear();
+    f.seekg(0);
+    f.clear();
+    return end > 0 ? static_cast<std::uint64_t>(end) : 0;
+}
 }  // namespace
 
 std::expected<std::string, std::string> read_file(const fs::path& path) {
@@ -548,6 +565,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f = open_to_read(native);
     if (!f) return std::unexpected("can't open " + show(path));
+    const std::uint64_t size = size_of(f);
     std::string text;
     char buffer[8192];
     do {
@@ -556,7 +574,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
         if (count > limit - text.size()) return std::unexpected(show(path) + " exceeds the size limit");
         text.append(buffer, count);
     } while (f);
-    if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
+    if (f.bad() || !f.eof() || text.size() < size) return std::unexpected("can't read " + show(path));
     return text;
 }
 
@@ -720,7 +738,9 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f = open_to_read(native, cancel);
     if (!f) return std::unexpected("can't open " + show(path));
+    const std::uint64_t size = size_of(f);
     Sha256 h;
+    std::uint64_t total = 0;
     std::vector<char> buffer(1 << 20);
     while (f) {
         if (cancel && cancel->load(std::memory_order_relaxed)) return std::unexpected(std::string("The build was stopped."));
@@ -728,8 +748,9 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));
         if (read && got > 0) *read += static_cast<std::uint64_t>(got);
+        total += static_cast<std::uint64_t>(std::max<std::streamsize>(got, 0));
     }
-    if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
+    if (f.bad() || !f.eof() || total < size) return std::unexpected("can't read " + show(path));
     return h.hex();
 }
 

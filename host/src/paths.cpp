@@ -98,7 +98,8 @@ std::filesystem::path user_folder() {
         std::filesystem::create_directories(p, ec);
 #endif
         if (ec) die("can't create %s: %s", utf8_path(p).c_str(), ec.message().c_str());
-        return p;
+        // (Deep in other folders, the start's check could write here and no save could: its temporaries' names are longer.)
+        return deep_folder(p);
     }();
     return folder;
 }

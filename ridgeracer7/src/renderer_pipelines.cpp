@@ -23,6 +23,7 @@
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as the runs made while making this build left it (tools/make_pipeline_seed.py)
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread_name.hpp"
 #include "qilin/rt/thread.hpp"
 
 namespace rr7 {
@@ -132,7 +133,7 @@ std::array<float, 4> blend_constant_colour(uint32_t color, uint32_t color2, uint
 
 VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     const float bias_limit = gpu_->properties.limits.maxSamplerLodBias;
-    const float bias = std::clamp(s.bias, -bias_limit, bias_limit);
+    const float bias = gpu_->sampler_lod_bias ? std::clamp(s.bias, -bias_limit, bias_limit) : 0.0f;  // (a Mac's driver may have none)
     const float min_lod = s.mip ? s.min_lod : 0.0f;
     const float max_lod = s.mip ? std::max(s.min_lod, s.max_lod) : 0.25f;
     const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
@@ -821,6 +822,7 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
 }
 
 void PipelineCache::worker() {
+    qilin::rt::name_this_thread("pipelines");
     try {
         make_pipelines();
     } catch (const host::DeviceLost&) {

@@ -364,11 +364,18 @@ std::optional<std::int64_t> last_build_time(const Kit& kit) {
     return static_cast<std::int64_t>(*seconds);
 }
 
+bool disc_gone(const fs::path& disc) {
+    std::error_code ec;
+    return fs::status(long_path(disc), ec).type() == fs::file_type::not_found;
+}
+
 Storage measure_storage(const std::vector<Kit>& kits) {
     Storage out;
     for (const Kit& kit : kits) {
         out.cache += folder_size(kit.cache()) + folder_size(kit.ios_cache());
-        out.builds += folder_size(kit.work);
+        const std::uintmax_t reports = folder_size(kit.work / "crash-reports");
+        out.reports += reports;
+        out.builds += folder_size(kit.work) - reports;
     }
     if (!kits.empty()) {
         // (By the release's list: the player's own files beside the kit aren't the download's.)
@@ -382,6 +389,12 @@ Storage measure_storage(const std::vector<Kit>& kits) {
     for (const fs::path& disc : unused_discs(kits)) out.unused_discs += folder_size(disc);
     for (const fs::path& disc : unpacked_discs(kits, true)) out.used_discs += folder_size(disc);
     return out;
+}
+
+std::string remove_reports(const std::vector<Kit>& kits) {
+    std::string problem;
+    for (const Kit& kit : kits) remove_all_of(kit.work / "crash-reports", problem);
+    return problem;
 }
 
 std::string clear_cache(const std::vector<Kit>& kits) {
@@ -587,6 +600,17 @@ std::expected<Command, std::string> content_command(const Kit& kit, std::string_
 }
 
 }  // namespace
+
+fs::path ios_extra(const Kit& kit, const fs::path& input) {
+    if (kit.ios_extra.empty()) return {};
+    const auto command = content_command(kit, kit.ios_extra, input, "ios-extra.txt");
+    if (!command) return {};
+    const auto code = run(*command);
+    if (!code || *code != 0) return {};
+    const fs::path folder = from_utf8(trim(tail(command->out, 1)));
+    std::error_code ec;
+    return folder.is_absolute() && fs::is_directory(long_path(folder), ec) ? folder : fs::path();
+}
 
 std::string content_note(const Kit& kit, const fs::path& input) {
     if (kit.content_check.empty()) return {};

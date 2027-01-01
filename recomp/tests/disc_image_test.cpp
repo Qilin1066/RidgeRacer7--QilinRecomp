@@ -2,6 +2,7 @@
 // Joliet's, a file in several extents, files split in parts on the disc, and the images it must refuse. No game files are
 // needed and RPCS3 is never started.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -14,12 +15,23 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "deep_folder.hpp"
 #include "disc_image.hpp"
 #include "elf_builder.hpp"
 #include "identify.hpp"
+#include "launcher_words.hpp"
 #include "title.hpp"
 
 using namespace qilin;
@@ -189,6 +201,8 @@ void test_images(const fs::path& root) {
             return {};
         } catch (const std::exception& e) {
             CHECK(!fs::exists(out, ec));  // (nothing is left behind)
+            // (As the launcher puts it: disc_image.cpp's extraction.)
+            failures += english_left("Couldn't extract game.iso (exit code 1). qilin extract: " + std::string(e.what()) + " See D:/discs/extract.log.");
             return e.what();
         }
     };
@@ -284,6 +298,41 @@ void test_images(const fs::path& root) {
     CHECK(has(extract(root / "bad.iso", options), "incomplete"));
     write(root / "bad.iso", make_image(disc({file("../../../escaped.txt", {1})})));
     CHECK(has(extract(root / "bad.iso", options), "name that can't be used"));
+    // Trimmed of its system update, which nobody here needs, or damaged only there: every file of the game is whole.
+    {
+        std::vector<Node> update_last = disc();
+        std::ranges::rotate(update_last, update_last.begin() + 2);  // (PS3_GAME, PS3_DISC.SFB, then PS3_UPDATE)
+        const Bytes whole = make_image(update_last);
+        write(root / "trimmed.iso", Bytes(whole.begin(), whole.end() - 2 * static_cast<std::ptrdiff_t>(kSector)));
+        good(root / "trimmed.iso");
+        write(root / "trimmed.iso", Bytes(whole.begin(), whole.end() - 3 * static_cast<std::ptrdiff_t>(kSector)));
+        good(root / "trimmed.iso");
+        std::vector<Node> odd = disc();
+        odd[1].children.push_back(file("bad|name", {1}));
+        write(root / "trimmed.iso", make_image(odd));
+        good(root / "trimmed.iso");
+    }
+#if defined(_WIN32)
+    // A read that fails for a moment (a part of the image locked here; a USB drive away for an instant) is made again.
+    {
+        const HANDLE locked = CreateFileW(iso.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(locked != INVALID_HANDLE_VALUE && LockFile(locked, 0, 0, 0x7fffffff, 0));
+        std::thread let_go([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); CloseHandle(locked); });
+        good(iso);
+        let_go.join();
+    }
+    // A file just unpacked, open in a scanner that shares it with nobody: waited for.
+    {
+        write(root / "held.elf", Bytes{1, 2, 3});
+        const HANDLE held = CreateFileW((root / "held.elf").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        std::thread let_go([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); CloseHandle(held); });
+        const auto bytes = read_file(root / "held.elf");
+        let_go.join();
+        CHECK(bytes && *bytes == Bytes({1, 2, 3}));
+        CHECK(!read_file(root / "none.elf"));
+    }
+#endif
     // Encrypted: the program's sectors, or the folders', are noise.
     {
         Bytes noise = image;

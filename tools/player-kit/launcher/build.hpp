@@ -37,6 +37,7 @@ struct BuildProgress {
     std::atomic<int> done{0};   // files compiled (or taken from the cache); while Recompiling, steps done
     std::atomic<int> total{0};  // files to compile; while Recompiling, steps
     std::atomic<int> cached{0};
+    std::atomic<int> uncached{0};  // compiled, but the cache couldn't take them: the next build compiles them again
     std::atomic<std::uint64_t> check_bytes{0}, check_total{0};  // while Checking: a disc's folder read, of its size
     // The files that have to be compiled (none from the cache), by their
     // size, for a bar and a time left that mean something: the largest go
@@ -121,8 +122,13 @@ std::string_view launcher_version();
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
-// `cancel` stops the reading (false then): the first time, that is the whole disc.
-bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {}, const std::atomic<bool>* cancel = nullptr);
+// `cancel` stops the reading (false then): the first time, that is the whole disc, and every time
+// where its drive gives files no stamp (some network drives): `reading` says how far it is.
+struct ReadingProgress {
+    std::atomic<std::uint64_t> done{0}, total{0};  // total: a folder's size (0: not known)
+};
+bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {}, const std::atomic<bool>* cancel = nullptr,
+                ReadingProgress* reading = nullptr);
 // Whether the game in work/ is the one built-with.txt records and was built from `input`,
 // whatever kit built it: the previous build, which can still be played from that input after a
 // rebuild failed (not from another disc chosen since, another region's or revision's).
@@ -139,6 +145,10 @@ std::expected<Command, std::string> game_command(const Kit& kit, const std::file
 
 // "1.4 GB", "35 MB", "12 KB"
 std::string show_bytes(std::uintmax_t bytes);
+// "drive C:" (Windows) or "the disk holding <folder>", for messages about room.
+std::string disk_of(const std::filesystem::path& work);
+// What a finished build says where its cache couldn't take what was compiled ("" where it did).
+std::string cache_note(const Kit& kit, const BuildProgress& progress);
 // The size of a folder's files (0 if there is none).
 std::uintmax_t folder_size(const std::filesystem::path& root);
 

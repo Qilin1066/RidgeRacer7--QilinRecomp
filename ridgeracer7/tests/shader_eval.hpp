@@ -259,6 +259,7 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, u
             case OpFOrdEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) == fa(4, c)}; }); break;
             case OpFUnordNotEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) != fa(4, c)}; }); break;
             case OpFOrdLessThan: each([&](uint32_t c) { return uint32_t{fa(3, c) < fa(4, c)}; }); break;
+            case OpFUnordGreaterThan: each([&](uint32_t c) { return uint32_t{!(fa(3, c) <= fa(4, c))}; }); break;
             case OpFOrdGreaterThan: each([&](uint32_t c) { return uint32_t{fa(3, c) > fa(4, c)}; }); break;
             case OpFOrdLessThanEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) <= fa(4, c)}; }); break;
             case OpFOrdGreaterThanEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) >= fa(4, c)}; }); break;
@@ -423,7 +424,7 @@ inline std::array<Vec4, 17> run_vertex(const std::vector<qilin::rsx::VpInsn>& pr
 
 // The colour of a fragment program: R0, or H0 (`from_half`). `cubes`: the units that are cube maps. `tested`: the alpha the alpha test sees.
 // The RSX rounds every result it keeps in fp16. Here, as in the translation, a number that it would have rounded is noted (`late`) and
-// rounded where that shows: read by FLR, FRC, a comparison, RCP, RSQ, LG2 or a division as its divisor, a texture's place, and the alpha
+// rounded where that shows: read by FLR, FRC, a comparison, a condition, RCP, RSQ, LG2 or a division as its divisor, a texture's place, and the alpha
 // test. RCP, RSQ, EX2 and the divisions are infinite from 65520 on at once.
 inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const Inputs& in, bool from_half, uint32_t cubes, float* tested = nullptr) {
     using namespace qilin::rsx;
@@ -433,6 +434,7 @@ inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const I
     std::array<Late, 64> full_late{}, half_late{};
     for (size_t k = 0; k < 64; ++k) full_late[k].fill(true), half_late[k].fill(true);  // (0 is an fp16 number)
     Vec4 cc{};
+    Late cc_late{};
     size_t constant = 0;
     for (const FpInsn& i : program) {
         const size_t slot = constant;
@@ -511,12 +513,14 @@ inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const I
             for (unsigned k = 0; k < 4; ++k) r_late[k] = late(0)[k] && late(1)[k];
         Vec4& to = (i.out_half ? half : full)[i.out];
         Late& to_late = (i.out_half ? half_late : full_late)[i.out];
-        const Vec4 codes = cc;
+        Vec4 codes = cc;
+        for (unsigned k = 0; k < 4; ++k)
+            if (cc_late[k]) codes[k] = to_half_and_back(codes[k]);
         for (unsigned k = 0; k < 4; ++k) {
             if (!(i.mask & (8u >> k))) continue;
             if (!i.no_dest && holds(i.cond, codes[i.cond_swizzle[k]])) to[k] = r[k];
             if (!i.no_dest && i.cond != 0) to_late[k] = r_late[k] && (i.cond == 7 || to_late[k]);
-            if (i.cond_write) cc[k] = r[k];
+            if (i.cond_write) cc[k] = r[k], cc_late[k] = r_late[k];
         }
     }
     const Vec4& colour = (from_half ? half : full)[0];

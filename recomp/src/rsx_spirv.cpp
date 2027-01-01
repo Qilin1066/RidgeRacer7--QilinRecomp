@@ -321,8 +321,21 @@ struct Common {
         if (cond == 0 || cond == 7) return c;
         c.always = false;
         const Lanes& from = read(cc);
-        for (size_t p = 0; p < 4; ++p)
-            if (mask & (8u >> p)) c.holds[p] = m.op(kCompare[cond], b, {scalar(from[swizzle[p]]), zero.id});
+        for (size_t p = 0; p < 4; ++p) {
+            if (!(mask & (8u >> p))) continue;
+            const Lane& code = from[swizzle[p]];
+            const uint32_t v = scalar(code);
+            if (!code.loose) {
+                c.holds[p] = m.op(kCompare[cond], b, {v, zero.id});
+                continue;
+            }
+            // (The code of an fp16 result still to be rounded (Lane::loose): what is 2^-25 or nearer to 0 is 0 there. One comparison
+            // all the same, with that number.)
+            static constexpr uint16_t kNear[] = {0, OpFOrdLessThan, OpFOrdLessThanEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFUnordGreaterThan, OpFOrdGreaterThanEqual, 0};
+            const bool either = cond == 2 || cond == 5, below_0 = cond == 1 || cond == 6;
+            const uint32_t size = either ? glsl(GlslFAbs, 1, {v}) : v;
+            c.holds[p] = m.op(kNear[cond], b, {size, numbers(below_0 ? -0x1p-25f : 0x1p-25f, 1)});
+        }
         return c;
     }
 

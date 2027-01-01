@@ -43,22 +43,37 @@ public:
     }
 
     // The flips a picture made for the window is left alone for: shown up to one flip's time after it was handed over, and then
-    // until the next is due, with the better part of a flip to spare. (The game's own that lies between two samples isn't shown: free again at the next flip.)
-    static constexpr std::uint64_t kFlipsKept = 3;
-    static std::uint64_t kept_from(std::uint64_t flip, bool shown) { return shown ? flip : flip >= kFlipsKept ? flip - (kFlipsKept - 1) : 0; }
-    // The most pictures that takes at a display's rate: those three flips show, and one that isn't shown.
+    // until the next is due, with the better part of a flip to spare. One flip more at a rate that is no multiple of 60 Hz: the
+    // game back at 60 after a while at 20 a second, its pictures wait longer there (picture_schedule.hpp's FlipPeriod), and
+    // one of them was drawn over. (The game's own that lies between two samples isn't shown: free again at the next flip.)
+    static constexpr std::uint64_t kFlipsKept = 3, kFlipsKeptUneven = 4;
+    static std::uint64_t flips_kept(double hz) { return hz > 60.5 && std::fmod(paced_hz(hz), 60.0) > 1e-9 ? kFlipsKeptUneven : kFlipsKept; }
+    // The same at a flip, for a display whose rate may just have changed: an uneven one's pictures still wait for those four.
+    class Kept {
+    public:
+        std::uint64_t at(double hz, std::uint64_t flip) {
+            if (flips_kept(hz) == kFlipsKeptUneven) until_ = flip + kFlipsKeptUneven;
+            return flip < until_ ? kFlipsKeptUneven : kFlipsKept;
+        }
+
+    private:
+        std::uint64_t until_ = 0;
+    };
+    static std::uint64_t kept_from(std::uint64_t flip, bool shown, std::uint64_t flips) { return shown ? flip : flip >= flips ? flip - (flips - 1) : 0; }
+    // The most pictures that takes at a display's rate: those so many flips show, and one that isn't shown.
+    static constexpr std::size_t kMostPictures = kFlipsKeptUneven * (kMaxExtraFrames + 1);
     static unsigned pictures(double hz) {
-        if (!(hz > 60.5)) return unsigned{kFlipsKept};
-        const double shown = paced_hz(hz) * double{kFlipsKept} / 60.0;
-        const unsigned most = static_cast<unsigned>(std::ceil(shown - 1e-9)) + (std::fmod(paced_hz(hz), 60.0) > 1e-9 ? 1u : 0u);
-        return std::min(most, static_cast<unsigned>(kFlipsKept * (kMaxExtraFrames + 1)));
+        const std::uint64_t flips = flips_kept(hz);
+        if (!(hz > 60.5)) return static_cast<unsigned>(flips);
+        const unsigned shown = static_cast<unsigned>(std::ceil(paced_hz(hz) * static_cast<double>(flips) / 60.0 - 1e-9));
+        return std::min(shown + (flips == kFlipsKeptUneven ? 1u : 0u), static_cast<unsigned>(kMostPictures));
     }
-    // The picture to make next, by the flip each was last made at (0: none yet): the first left alone for long enough. However the
+    // The picture to make next, by the flip each was last made at (0: none yet): the first left alone for `flips`. However the
     // rate changes, none still to be shown is taken; taken in turn round a ring, some were as the ring became smaller.
-    static std::size_t next_picture(std::span<const std::uint64_t> made, std::uint64_t flip) {
+    static std::size_t next_picture(std::span<const std::uint64_t> made, std::uint64_t flip, std::uint64_t flips) {
         std::size_t oldest = 0;
         for (std::size_t i = 0; i < made.size(); ++i) {
-            if (!made[i] || flip - made[i] >= kFlipsKept) return i;
+            if (!made[i] || flip - made[i] >= flips) return i;
             if (made[i] < made[oldest]) oldest = i;
         }
         return oldest;

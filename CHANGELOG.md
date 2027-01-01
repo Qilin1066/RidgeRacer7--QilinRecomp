@@ -39,7 +39,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Screenshots are much smaller files. So is an F9 report at a high render resolution, and the game no longer stands still as its pictures are taken.
 - With a texture pack on, the textures it doesn't replace take as little graphics memory as without one.
 - A texture pack's pictures come in over a few frames instead of all in one, and the newest asked for come first.
-- On a 144 or 165 Hz display the pictures in between take less graphics memory: at 144 Hz about 500 MB less at 4x.
+- After a slow moment, a display at a rate such as 75, 100 or 165 Hz no longer shows a picture in between out of its turn.
 - Turning off the pictures in between gives their graphics memory back after a few seconds.
 - After the graphics driver has stopped twice, the game also leaves out the pictures in between, to keep going, and the menu names everything it leaves out.
 - B (Circle) goes back everywhere in the settings menu: out of a question or list first, then to the game. Start, Escape and Android's Back do the same.

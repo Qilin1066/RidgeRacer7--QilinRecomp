@@ -1555,7 +1555,6 @@ int main(int argc, char** argv) {
                 }
             rr7::PadState pressed_second;
             if (driver) driver->step(now, pressed, pressed_second);
-            rr7::heap_marks_look(now);
             // The menu's input does not reach the game.
             static rr7::LetGo let_go, let_go_second;  // (the press that closes the menu isn't the game's)
             if (menu.is_open()) let_go.ask(), let_go_second.ask();

@@ -39,6 +39,11 @@ std::expected<void, std::string> copy_file_checked(const fs::path& from, const f
     if (!in) return std::unexpected("can't read " + show(from));
     std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
+    // (A read that fails part-way, a bad sector or a drive taken out, ends the stream like the file's end.)
+    std::error_code size_ec;
+    const std::uintmax_t size = fs::file_size(long_path(from), size_ec);
+    if (size_ec) return std::unexpected("can't read " + show(from) + ": " + size_ec.message());
+    std::uintmax_t copied = 0;
     Sha256 hash;
     std::vector<char> buffer(std::size_t{1} << 20);
     while (in) {
@@ -48,9 +53,11 @@ std::expected<void, std::string> copy_file_checked(const fs::path& from, const f
         if (got <= 0) break;
         hash.add(std::string_view(buffer.data(), static_cast<std::size_t>(got)));
         if (!out.write(buffer.data(), got)) return std::unexpected("can't write " + show(to));
+        copied += static_cast<std::uintmax_t>(got);
         if (progress) progress->done += static_cast<std::uint64_t>(got);
     }
     if (in.bad() || !in.eof()) return std::unexpected("can't read " + show(from));
+    if (copied != size) return std::unexpected("can't read " + show(from) + " to its end");
     out.close();
     if (!out) return std::unexpected("can't write " + show(to));
     const Settling settled = settle_on_disk(to, 0, cancel);

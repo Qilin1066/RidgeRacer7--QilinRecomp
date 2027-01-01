@@ -380,6 +380,9 @@ bool write_cached_object(const fs::path& object, const fs::path& staged, std::st
     Sha256 checksum;
     checksum.add(key);
     if (!stream_object(input, output, checksum, cancel)) return false;
+    // (A read that failed part-way ends like the file's end: half an object isn't cached with a good digest.)
+    std::error_code ec;
+    if (const auto size = fs::file_size(long_path(object), ec); ec || output.tellp() != static_cast<std::streamoff>(size) + 64) return false;
     output.seekp(0);
     output << checksum.hex();
     output.close();

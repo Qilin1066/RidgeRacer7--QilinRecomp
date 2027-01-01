@@ -430,6 +430,18 @@ int main(int argc, char** argv) {
             fs::permissions(base, fs::perms::owner_all);
         }
 #endif
+#if defined(_WIN32)
+        {   // A read that fails part-way (a bad sector, a drive taken out; here a range another program holds): a short copy isn't the file.
+            const fs::path large = game.cache() / "large.o";
+            put(large, std::string(std::size_t{3} << 20, 'x'));
+            const HANDLE held = CreateFileW(large.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE && LockFile(held, DWORD{3} << 19, 0, 1, 0), "a range of the file can't be held");
+            check(refused(base, "to its end") && fs::file_size(large) == std::size_t{3} << 20 && !fs::exists(files), "a file that can't be read to its end was moved cut short");
+            check(!sha256_file(large).has_value() && !read_file(large).has_value(), "half a file counts as read");
+            CloseHandle(held);
+            fs::remove(large);
+        }
+#endif
         FilesProgress progress;
         const auto moved = choose_files_folder(kits, base, &progress);
         if (!moved) std::cerr << moved.error() << '\n';

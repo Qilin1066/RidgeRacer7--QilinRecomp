@@ -356,7 +356,7 @@ void Menu::leave_pick() {
 
 void Menu::not_drawn() {
     ok_ = false;
-    leave_pick();  // (before pick_screen_drawn(false), which takes the save at the cursor: it was written over unasked)
+    leave_pick();  // (before pick_screen_drawn(false), which loads the save at the cursor of a list that loads: the player goes back)
     asking_ = false;
     if (std::exchange(deleting_, false)) answer_delete_screen(deletion_answered_ = deletion_.id, "");
     if (open_ || opening_) open_ = opening_ = false, request_pause(false);

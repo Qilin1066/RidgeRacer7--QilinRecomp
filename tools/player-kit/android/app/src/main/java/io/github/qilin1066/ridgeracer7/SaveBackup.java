@@ -1,6 +1,7 @@
 package io.github.qilin1066.ridgeracer7;
 
 import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
@@ -9,6 +10,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -106,7 +108,8 @@ final class SaveBackup {
     // by its time (save_files.cpp, settle_save_history), and Save recovery shows it. In savedata.before-restore no file manager
     // reached them, and the next restore deleted them: the wrong zip chosen cost the progress. Each moved whole; one that can't be
     // stays where it is, for the next time.
-    private static void keepReplaced(File home) throws IOException {
+    // Without `justNow` they are an earlier version's, set aside at any time since: under a name that is put by its files' time alone.
+    private static void keepReplaced(File home, boolean justNow) throws IOException {
         Path kept = new File(home, KEPT).toPath();
         for (Path save : folders(kept)) {
             boolean empty;
@@ -117,7 +120,7 @@ final class SaveBackup {
             Path stage;
             for (int n = 0; Files.exists(stage = history.resolve(".history-" + System.currentTimeMillis() + "-" + n)); ) ++n;
             Files.createDirectories(stage);
-            Files.move(save, stage.resolve("whole"), StandardCopyOption.ATOMIC_MOVE);
+            Files.move(save, stage.resolve(justNow ? "whole" : "earlier"), StandardCopyOption.ATOMIC_MOVE);
             step.done("kept " + save.getFileName());
         }
         DiscImport.remove(kept);
@@ -128,12 +131,28 @@ final class SaveBackup {
         try (Stream<Path> files = Files.list(folder)) { return files.filter(Files::isRegularFile).sorted().collect(Collectors.toList()); }
     }
 
+    // (Files.mismatch isn't Android's.)
+    private static boolean sameBytes(Path a, Path b) throws IOException {
+        if (Files.size(a) != Files.size(b)) return false;
+        byte[] ours = new byte[1 << 16], theirs = new byte[1 << 16];
+        try (DataInputStream one = new DataInputStream(Files.newInputStream(a)); DataInputStream other = new DataInputStream(Files.newInputStream(b))) {
+            for (long left = Files.size(a); left > 0;) {
+                int size = (int) Math.min(left, ours.length);
+                one.readFully(ours, 0, size);
+                other.readFully(theirs, 0, size);
+                if (!Arrays.equals(ours, theirs)) return false;  // (what is past `size` is the same in both, from the piece before)
+                left -= size;
+            }
+        }
+        return true;
+    }
+
     private static boolean same(Path a, Path b) throws IOException {
         List<Path> ours = files(a), theirs = files(b);
         if (ours.size() != theirs.size()) return false;
         for (Path file : ours) {
             Path other = b.resolve(file.getFileName());
-            if (!Files.isRegularFile(other) || Files.mismatch(file, other) != -1) return false;
+            if (!Files.isRegularFile(other) || !sameBytes(file, other)) return false;
         }
         return true;
     }
@@ -142,7 +161,7 @@ final class SaveBackup {
     private static boolean keptAlready(Path save, Path history) throws IOException {
         if (same(save, history.resolve("1"))) return true;
         for (Path stage : folders(history))
-            if (stage.getFileName().toString().startsWith(".history-") && same(save, stage.resolve("whole"))) return true;
+            if (stage.getFileName().toString().startsWith(".history-") && (same(save, stage.resolve("whole")) || same(save, stage.resolve("earlier")))) return true;
         return false;
     }
 
@@ -195,7 +214,6 @@ final class SaveBackup {
             // A phone that went off soon after had the saves' names with nothing behind them.
             Durable.force(staged);
             step.done("unpacked");
-            keepReplaced(home);
             Files.write(new File(home, BEGUN).toPath(), new byte[0]);
             step.done("begun");
             if (Files.exists(saves)) Files.move(saves, kept, StandardCopyOption.ATOMIC_MOVE);
@@ -229,7 +247,7 @@ final class SaveBackup {
         if (Files.exists(kept) && !Files.exists(saves)) Files.move(kept, saves, StandardCopyOption.ATOMIC_MOVE);
         else {
             if (Files.exists(begun) && !Files.exists(staged) && Files.exists(saves)) forgetRequests(home);
-            if (Files.exists(kept)) keepReplaced(home);
+            if (Files.exists(kept)) keepReplaced(home, Files.exists(begun));
         }
         Files.deleteIfExists(begun);  // (before the unpacked files: without them it says that they are in place)
         DiscImport.remove(staged);

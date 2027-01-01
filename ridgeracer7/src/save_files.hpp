@@ -64,7 +64,7 @@ std::optional<std::string> read_whole_file(const std::filesystem::path& path);
 bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies, std::string* why = nullptr, bool may_wait = false);
 // Puts the copies in `history` in order: those waiting beside them, or left there as the program ended in the middle of a
 // save, go before the others, the last made first (by their files' times among themselves, never against the others': the clock may
-// have been put back), the gaps are filled, and what is over `copies` or only half made goes. Only renames until every copy has its place; false if another program holds one (tried again the next time).
+// have been put back; but what an earlier version left goes by its time), the gaps are filled, and what is over `copies` or only half made goes. Only renames until every copy has its place; false if another program holds one (tried again the next time).
 bool settle_save_history(const std::filesystem::path& history, int copies);
 // The copies in `history` that wait to be put among the others, the newest first: all of them are newer than `history`/1.
 std::vector<std::filesystem::path> waiting_copies(const std::filesystem::path& history);

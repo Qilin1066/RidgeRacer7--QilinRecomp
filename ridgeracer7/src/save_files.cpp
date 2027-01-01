@@ -175,6 +175,8 @@ const char* const kMaking = "making";
 const char* const kWhole = "whole";
 const char* const kOldest = "oldest";
 const char* const kIncoming = "incoming";
+// (Saves that Android's version 0.19 had set aside at a restore, whenever that was: SaveBackup.java.)
+const char* const kEarlier = "earlier";
 // The last copy of an earlier day, and of an earlier week.
 const char* const kDated[] = {"day", "week"};
 const char* const kFound = "found";
@@ -281,15 +283,20 @@ bool settle_save_history(const stdfs::path& history, int copies) {
     const auto sweep = [&] { for (const auto& dropped : folders_named(history, kDropped)) stdfs::remove_all(dropped, error); };
     const auto stages = folders_named(history, kStage);
     if (stages.empty() && !gaps) return sweep(), true;
-    std::vector<std::pair<stdfs::file_time_type, stdfs::path>> waiting, pushed_out;
+    std::vector<std::pair<stdfs::file_time_type, stdfs::path>> waiting, left, pushed_out;
     for (const auto& stage : stages) {
         const stdfs::path whole = stage / kWhole, oldest = stage / kOldest, incoming = stage / kIncoming;
         if (holds_files(whole)) waiting.emplace_back(copy_time(whole), whole);
         // (An earlier version's: whole if the copies had begun to move, and else of a save that wasn't written over.)
-        if (holds_files(incoming) && (stdfs::exists(oldest, error) || !stdfs::exists(slot(0), error))) waiting.emplace_back(copy_time(incoming), incoming);
+        if (holds_files(incoming) && (stdfs::exists(oldest, error) || !stdfs::exists(slot(0), error))) left.emplace_back(copy_time(incoming), incoming);
+        if (holds_files(stage / kEarlier)) left.emplace_back(copy_time(stage / kEarlier), stage / kEarlier);
         if (holds_files(oldest)) pushed_out.emplace_back(copy_time(oldest), oldest);
     }
-    // (Each was made with the others in their places already: it is newer than all of them, whatever its time says. By the times
+    // (What another version left, at any time since, goes among the others by its time.)
+    std::ranges::stable_sort(left, [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [time, copy] : left)
+        order.insert(std::ranges::find_if(order, [&](const stdfs::path& other) { return copy_time(other) <= time; }), copy);
+    // (Each of this version's was made with the others in their places already: it is newer than all of them, whatever its time says. By the times
     // alone, the newest went after them, and was dropped, where the clock had been put back.)
     std::ranges::stable_sort(waiting, [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [time, copy] : waiting) order.insert(order.begin(), copy);

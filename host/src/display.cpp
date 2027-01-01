@@ -1254,7 +1254,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         std::vector<WindowArea> areas;
         std::vector<double> scales;
         const char* const system = SDL_GetCurrentVideoDriver();
-        size_t wanted = ids.size();
+        [[maybe_unused]] size_t wanted = ids.size();  // (not on an iPhone or iPad, whose window is the screen)
         for (size_t i = 0; i < ids.size(); ++i) {
             areas.push_back(usable_area(ids[i]));
             scales.push_back(window_units(system ? system : "", double{SDL_GetDisplayContentScale(ids[i])}));

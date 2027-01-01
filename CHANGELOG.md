@@ -93,6 +93,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- On a Mac with Apple silicon a crash report also names the function that called the one at fault, where that one calls no other.
 - The films and the menus' backdrops reach the left and bottom edges of the picture: a thin black line stood there.
 - A backup or cloud program holding an old copy of a save no longer stops the game from saving.
 - A save the disk refused is written as soon as it can be, at the latest when you quit. A replay is not: save it again.

@@ -371,7 +371,7 @@ void refused(bool for_good) {
     }
     rr7::refuse_guest_threads(for_good ? 1'000'000 : 5);
     wait_task(8, 1);
-    if (for_good) std::this_thread::sleep_for(20s);  // (the stop ends the process)
+    if (for_good) std::this_thread::sleep_for(50s);  // (the stop ends the process, after 18 s, or 30 where a Mac sleeps longer than asked)
     wait_exits(9);
 }
 

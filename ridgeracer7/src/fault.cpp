@@ -537,6 +537,7 @@ const char* signal_text(int signal, int code) {
 // Where the signal came, by the thread's registers: the instruction's address, the frame pointer, and the registers.
 struct Interrupted {
     uintptr_t pc = 0, frame = 0;
+    uintptr_t link = 0;  // ARM64: where the function last called returns to
     HostRegister registers[33];
     size_t count = 0;
 };
@@ -560,7 +561,7 @@ void interrupted(const void* raw, Interrupted& out) {
     const uint64_t fp = s.regs[29], lr = s.regs[30], sp = s.sp, pc = s.pc;
 #endif
     add("fp", fp), add("lr", lr), add("sp", sp), add("pc", pc);
-    out.pc = static_cast<uintptr_t>(pc), out.frame = static_cast<uintptr_t>(fp);
+    out.pc = static_cast<uintptr_t>(pc), out.frame = static_cast<uintptr_t>(fp), out.link = static_cast<uintptr_t>(lr);
 #elif defined(__x86_64__)
 #if defined(__APPLE__)
     const auto& s = context.uc_mcontext->__ss;
@@ -589,6 +590,16 @@ size_t frames_from(const Interrupted& at, uintptr_t* frames, size_t room) {
     const auto top = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
     const uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
     uintptr_t from = bottom;
+#if defined(__aarch64__)
+    // (A function that calls none has no frame of its own: the one that called it is in the link register alone, and was left
+    // out. After a call of its own the register holds a place in the function itself.)
+    const uintptr_t link = at.link & 0x0000007FFFFFFFFFull;
+    const bool framed = at.frame >= bottom && at.frame % 16 == 0 && at.frame + 16 <= top;
+    Dl_info here{}, caller{};
+    if (link && count < room && !(framed && (reinterpret_cast<const uintptr_t*>(at.frame)[1] & 0x0000007FFFFFFFFFull) == link) &&
+        dladdr(reinterpret_cast<const void*>(at.pc), &here) && dladdr(reinterpret_cast<const void*>(link), &caller) && here.dli_saddr != caller.dli_saddr)
+        frames[count++] = link;
+#endif
     for (uintptr_t frame = at.frame; count < room && frame >= from && frame % 16 == 0 && frame + 16 <= top;) {
         const auto* const words = reinterpret_cast<const uintptr_t*>(frame);
 #if defined(__aarch64__)

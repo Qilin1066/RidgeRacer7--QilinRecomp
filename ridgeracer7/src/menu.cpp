@@ -36,6 +36,7 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/path.hpp"
 #include "renderer.hpp"
+#include "two_players.hpp"
 #include "qilin/rt/report.hpp"
 
 #ifndef RIDGERACER7_VERSION
@@ -1379,6 +1380,12 @@ void Menu::second_player_settings() {
         ImGui::TextDisabled("Player two: the first controller to have a button pressed.");
     }
     if (s_.second_player != SecondPlayer::none) {
+        // (On a disc whose program doesn't say when two play, the player does.)
+        if (!game_mode_known()) {
+            bool two = said_two_play();
+            if (ImGui::Checkbox("Two play now", &two)) say_two_play(two);
+            ImGui::TextDisabled("This version of the game isn't known well enough to tell by itself: switch it on for two players, and off afterwards.");
+        }
         ImGui::TextDisabled("A steering wheel and the controls on the screen are always player one's.");
         if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
         ImGui::SameLine();

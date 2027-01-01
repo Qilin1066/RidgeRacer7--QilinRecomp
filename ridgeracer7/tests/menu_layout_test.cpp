@@ -75,6 +75,9 @@ bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
 bool draw_distance_live() { return true; }
 int game_controller_config() { return 0; }
+bool game_mode_known() { return false; }
+void say_two_play(bool) {}
+bool said_two_play() { return false; }
 uint64_t renderer_gpu_wait_ns() { return 0; }
 
 struct Screen {

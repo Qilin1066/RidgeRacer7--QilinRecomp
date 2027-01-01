@@ -94,6 +94,8 @@ public:
         }
         return waiting + (wheel ? 1 : 0) >= (first ? 1u : 2u);
     }
+    // Whether player one's controller is unplugged, its place kept (they may have the keyboard).
+    bool first_away() const { return who_ == SecondPlayer::second_controller && !joined_.empty() && !joined_[0].id; }
     void reset() { joined_.clear(); }
 
 private:

@@ -53,12 +53,14 @@ int main() {
     {
         PlayerPlaces p = two();
         p.used(a), p.used(b);
+        check(!p.first_away(), "both there: nobody is away");
         p.disconnected(a);
         check(p.second_there() && p.player(b) == 2, "player one's unplugged: player two stays player two");
+        check(p.first_away(), "... and player one's is known to be away");
         p.used(b);
         check(p.player(b) == 2, "... pressing buttons too");
         p.connected(7, "xbox", "port 5", false);
-        check(p.player(7) == 1, "connected again, on another port: player one's as before");
+        check(p.player(7) == 1 && !p.first_away(), "connected again, on another port: player one's as before");
         p.disconnected(b);
         check(!p.second_there(), "player two's unplugged: no second player");
         p.used(7);
@@ -92,7 +94,7 @@ int main() {
         p.connected(a, "xbox", "port 1", false);
         check(p.second_there(), "one controller: the second player's");
         p.used(a);
-        check(p.player(a) == 2, "by its first button");
+        check(p.player(a) == 2 && !p.first_away(), "by its first button");
         p.connected(b, "xbox", "port 2", false), p.used(b);
         check(p.player(b) == 0 && p.player(a) == 2, "another plays for neither");
         p.connected(wheel, "g25", "port 6", true), p.used(wheel);

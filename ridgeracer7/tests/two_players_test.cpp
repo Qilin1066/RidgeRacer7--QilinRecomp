@@ -20,12 +20,57 @@ int main() {
         memory[8 + 3] = value;
         return rr7::two_players_now();
     };
-    check(!rr7::two_players_now(), "the word not known: said so");
+    check(!rr7::game_mode_known() && !rr7::two_players_now(), "the word not known: one plays, whatever is connected");
+    rr7::say_two_play(true);
+    check(rr7::two_players_now(), "until the player says that two do");
     rr7::game_mode_at(8);
+    check(rr7::game_mode_known() && !rr7::two_players_now(), "where the game's word is known, it alone counts");
+    rr7::say_two_play(false);
     check(mode(0xE) == true && mode(0xC) == true, "Multi Battle and Pair Time Attack are for two");
     check(mode(0x14) == false && mode(0xD) == false && mode(0xB) == false && mode(0) == false, "the menus, a race alone and a time attack alone aren't");
     rr7::game_mode_at(0);
     check(!rr7::two_players_now(), "a disc whose word isn't found");
+
+    {
+        using qilin::host::SecondPlayer;
+        constexpr auto second = SecondPlayer::second_controller;
+        rr7::TwoPlay play;
+        rr7::TwoPlay::Now now = play.look(false, second, true, false);
+        check(!now.split && now.second_port && !now.changed, "one plays with two controllers connected: both theirs, the game is shown two");
+        now = play.look(false, second, false, false);
+        check(!now.split && !now.second_port && !now.second_lost && !now.changed, "one of them unplugged: nothing is said, and nothing held is let go");
+        now = play.look(true, second, false, false);
+        check(!now.split && !now.second_port, "a mode for two with one controller: it is player one's");
+        now = play.look(true, second, true, false);
+        check(now.split && now.second_port && now.changed, "two play");
+        now = play.look(true, second, false, false);
+        check(now.split && !now.changed && now.second_lost, "player two's unplugged: told, and player one's goes on as it is held");
+        check(now.second_port, "... and the game still has a second controller, for the other's Start");
+        now = play.look(true, second, false, false);
+        check(now.split && !now.second_lost, "told once");
+        now = play.look(true, second, true, false);
+        check(now.split && !now.changed && !now.second_lost, "connected again");
+        now = play.look(true, second, true, true);
+        check(now.first_lost && !now.second_lost && !now.changed, "player one's unplugged: told too");
+        now = play.look(true, SecondPlayer::first_controller, false, false);
+        check(now.changed && !now.second_lost, "another choice of who is who isn't a controller unplugged");
+        now = play.look(true, SecondPlayer::none, false, false);
+        check(!now.split && !now.second_port && now.changed && !now.second_lost, "nor is no second player, in the middle of a race");
+        play.look(true, second, true, false);
+        now = play.look(false, second, false, false);
+        check(!now.split && !now.second_port && now.changed && !now.second_lost, "back in the menus every controller is player one's");
+    }
+    {
+        rr7::PadState first, other;
+        first.digital1 = rr7::kStart | 0x10, first.digital2 = 0x40;
+        rr7::stand_in(first, other, false, false);
+        check(other == rr7::PadState{}, "with both there each has their own Start");
+        rr7::stand_in(first, other, false, true);
+        check(other.digital1 == rr7::kStart && other.digital2 == 0, "player two's away: player one's Start, and no more, is theirs too");
+        first = {}, other = {}, other.digital1 = rr7::kStart;
+        rr7::stand_in(first, other, true, false);
+        check(first.digital1 == rr7::kStart, "and the other way round");
+    }
 
     rr7::PadState one, two;
     one.digital2 = 0x40, one.pressure[6] = 255, one.left_x = 140;

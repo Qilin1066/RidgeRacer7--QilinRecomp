@@ -84,10 +84,11 @@ public:
         float left_trigger = 0, right_trigger = 0, gas = 0, brake = 0;
     };
     PadsHeld player_pads(int player) const;
-    // Who the second player is; whether a controller of theirs is connected; whose the controller `id` (SDL's) is (1, 2, or
+    // Who the second player is; whether a controller of theirs is connected; whether player one's own is unplugged; whose the controller `id` (SDL's) is (1, 2, or
     // 0: neither's while two play); and the players' order forgotten, to be made anew by the next buttons pressed.
     void set_second_player(SecondPlayer who);
     bool second_player_there() const;
+    bool first_player_away() const;
     int player_of(uint32_t id) const;
     void reset_player_order();
     // Physical mouse input also remains available to the settings controls.

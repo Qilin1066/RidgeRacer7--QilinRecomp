@@ -1563,18 +1563,24 @@ int main(int argc, char** argv) {
             display.set_second_player(settings.second_player);
             const bool second_pad = !quiet && display.second_player_there();
             const bool second_there = second_pad || (driver && driver->second_there());
-            const bool split = second_there && rr7::two_players_now().value_or(true);
+            const bool first_away = !quiet && display.first_player_away();
+            static rr7::TwoPlay two_play;
+            const rr7::TwoPlay::Now players = two_play.look(rr7::two_players_now(), settings.second_player, second_there, first_away);
+            const bool split = players.split;
             static bool was_split = false;
+            if (players.changed) let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
             if (split != was_split) {
                 was_split = split;
-                let_go.ask(), let_go_second.ask();  // (a button held as a controller changes hands isn't pressed by the other player)
                 qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
             }
-            // (The game says nothing of it in a race: player two's car only rolls to a stop.)
-            static bool had_second = false;
-            if (had_second && !second_there && rr7::two_players_now().value_or(false))
+            // (The game says nothing of it in a race: that player's car only rolls to a stop.)
+            if (players.second_lost) {
+                qilin::rt::log("(controllers) player two's was disconnected");
                 menu.notify("Player two's controller was disconnected. Connect it again to go on.", 8000);
-            had_second = second_there;
+            } else if (players.first_lost) {
+                qilin::rt::log("(controllers) player one's was disconnected");
+                menu.notify("Player one's controller was disconnected. Connect it again to go on.", 8000);
+            }
             const rr7::PlayersPads asked_for = rr7::players_pads(pressed, pressed_second, split);
             pressed = asked_for.first, pressed_second = asked_for.second;
             // A steering wheel that can be given forces is the game's own to read and to push; while the menu is open, or
@@ -1583,11 +1589,12 @@ int main(int argc, char** argv) {
             rr7::set_wheel(forces);
             const bool as_wheel = rr7::wheel_read();
             rr7::WheelState wheel = rr7::compose_wheel(pressed, {});
-            const rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state(), as_wheel ? &wheel : nullptr, split), SDL_GetTicks());
+            rr7::PadState current = quiet || menu.is_open() ? pressed : let_go.look(read_pad(display, controls, pressed, menu.touch_state(), as_wheel ? &wheel : nullptr, split), SDL_GetTicks());
             rr7::PadState second = pressed_second;
             if (second_pad && split && !menu.is_open())
                 second = let_go_second.look(rr7::players_pads(rr7::compose(controls, pads_input(display.player_pads(2))), pressed_second, false).first, SDL_GetTicks());
-            rr7::set_second_pad(second_there ? &second : nullptr);
+            if (split) rr7::stand_in(current, second, first_away, !second_there);
+            rr7::set_second_pad(players.second_port ? &second : nullptr);
             if (as_wheel) {
                 wheel.digital1 = current.digital1, wheel.digital2 = current.digital2;  // (let_go's and RR7_PRESS's)
                 rr7::set_wheel_state(wheel);

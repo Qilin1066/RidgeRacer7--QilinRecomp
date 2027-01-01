@@ -327,14 +327,19 @@ struct Display::Impl {
         uint32_t tapped = 0;  // pressed in this poll's events, for the game (a press and release within one poll was lost)
         uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
         PadsHeld now;            // what it does as of the last poll (player_pads)
+        int shown_player = 0;    // the player whose light it was given (show_players)
     };
     std::vector<Pad> pads;  // every controller, as opened
     PlayerPlaces places;    // and whose it is, where two play
     // The light a controller has for its player, where two can play; left as it is for one that is nobody's yet.
     void show_players() {
-        for (const Pad& pad : pads)
-            if (const int player = places.player(pad.id); places.second_there() && player && SDL_GetGamepadPlayerIndex(pad.pad) != player - 1)
-                SDL_SetGamepadPlayerIndex(pad.pad, player - 1);
+        if (!places.second_there()) return;
+        // (Once: SDL takes a number from the one that had it, so two that are player one's would be told at every poll.)
+        for (Pad& pad : pads)
+            if (const int player = places.player(pad.id); player && player != pad.shown_player) {
+                pad.shown_player = player;
+                if (SDL_GetGamepadPlayerIndex(pad.pad) != player - 1) SDL_SetGamepadPlayerIndex(pad.pad, player - 1);
+            }
     }
     WheelForceTest wheel_force_test;
     WheelForcePlayer wheel_player;
@@ -1307,6 +1312,7 @@ Display::PadsHeld Display::player_pads(int player) const {
 }
 void Display::set_second_player(SecondPlayer who) { impl_->places.set(who); }
 bool Display::second_player_there() const { return impl_->places.second_there(); }
+bool Display::first_player_away() const { return impl_->places.first_away(); }
 int Display::player_of(uint32_t id) const { return impl_->places.player(id); }
 void Display::reset_player_order() { impl_->places.reset(); }
 

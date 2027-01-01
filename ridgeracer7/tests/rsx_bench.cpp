@@ -2860,6 +2860,25 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (std::equal(there, there + kRow / 2, there + kRows * kRow - kRow / 2, [](uint8_t, uint8_t b) { return b == 0x5a; })) return std::fprintf(stderr, "the copy's last bytes aren't in guest memory\n"), false;
     std::memset(there, 0x33, kRows * kRow);
     if (seen_now() == whole) return std::fprintf(stderr, "a picture loaded over a half of the screen isn't drawn\n"), false;
+    // (Its last page is anyone's to write: what was written there while the copy was on the GPU stays, and is the texture.)
+    if (const uint32_t page = rr7::guest_page_size(); page * 2 <= kRows * kRow) {
+        constexpr uint32_t kOver = 128;
+        uint8_t* const last = there + kRows * kRow - kOver;
+        const auto looked_at = [&](bool over) {
+            clear(kScreens[0], 0xff112233u), draw(kScreens[0], 0, {});
+            if (!half(kScreens[0], 0)) qilin::rt::fatal("a half of the screen isn't copied on the GPU");
+            rr7::renderer_flush("a flip");
+            if (over) std::memset(last, 0x77, kOver);
+            rr7::renderer_guest_access(rr7::kRsxLocal + kHalf, 4);
+            return seen_now();
+        };
+        std::memset(there, 0x33, kRows * kRow);
+        const uint64_t as_copied = looked_at(false);
+        if (std::all_of(last, last + kOver, [](uint8_t b) { return b == 0x33; })) return std::fprintf(stderr, "the copy's last page isn't in guest memory\n"), false;
+        const uint64_t over = looked_at(true);
+        if (!std::all_of(last, last + kOver, [](uint8_t b) { return b == 0x77; })) return std::fprintf(stderr, "what was written on the copy's last page is lost\n"), false;
+        if (over == as_copied) return std::fprintf(stderr, "what was written on the copy's last page isn't drawn\n"), false;
+    }
     // The glow, small pictures one under another on the screen itself: each sampled from where it is, in the same batch.
     const auto glow = [&](uint32_t down) {
         rr7::renderer_flush("a label");
@@ -2874,6 +2893,23 @@ bool verify_surfaces(rr7::RsxState& state) {
     const uint64_t second = glow(8), third = glow(16);
     if (!second || !third) return std::fprintf(stderr, "a part of the screen sampled on a split screen ends the batch\n"), false;
     if (second == third) return std::fprintf(stderr, "a part of the screen is sampled from the wrong place\n"), false;
+    // (And where nothing was drawn on it, a texture of the game's under its far side is the game's.)
+    const auto beside = [&](uint8_t texel) {
+        uint8_t* const under = rr7::guest_memory() + rr7::kRsxLocal + kScreens[0] + 32 * kRow;
+        rr7::renderer_flush("a label");
+        rr7::renderer_guest_access(rr7::kRsxLocal + kScreens[0], kBytes);
+        std::memset(rr7::guest_memory() + rr7::kRsxLocal + kScreens[0], 0x21, kBytes);
+        rr7::Clear c;
+        c.color = true, c.color_surface = surface(kScreens[0], kSide), c.color_value = 0xff445566u, c.x1 = kSide, c.y1 = 16;
+        rr7::renderer_clear(c);
+        std::memset(under, texel, 8 * kRow);
+        model::seen = 1;
+        draw(kScreens[1], 0, {kScreens[0] + 32 * kRow, kSide / 2, false, 8});
+        rr7::renderer_flush("a label");
+        return model::seen;
+    };
+    static_cast<void>(beside(0x40));
+    if (beside(0x41) == beside(0x42)) return std::fprintf(stderr, "a texture under the undrawn part of a surface isn't read from guest memory\n"), false;
     // (Neither all of the screen, nor a few of its rows, nor half of it from elsewhere than its top or its middle.)
     const uint32_t from = rr7::kRsxLocal + kScreens[1], to = rr7::kRsxLocal + kHalf;
     if (rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, kSide) || rr7::renderer_copy_screen(from, kRow, to, kRow, kRow, 8) || rr7::renderer_copy_screen(from + 8 * kRow, kRow, to, kRow, kRow, kRows) ||

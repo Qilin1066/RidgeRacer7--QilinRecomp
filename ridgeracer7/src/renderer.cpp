@@ -95,6 +95,9 @@ struct SurfaceEntry {
     // copied at, by which it is let go of once no split screen is played.
     bool screen_copy = false;
     uint64_t copied_at = 0;
+    // And its bytes on its last page, which stays readable and writable (protected_end), as guest memory had them when the copy came
+    // to be newer: written since by anything else, they are that's, and no write-back goes over them.
+    uint64_t tail_hash = 0;
     // A larger or wider depth surface where the GPU can't blit its format (AMD's drivers write none): no `native`, its staging
     // buffer the size of its image instead, and the pixels between the two sizes chosen on the CPU, the nearest as a blit does.
     bool by_buffer = false;
@@ -2925,7 +2928,8 @@ uint64_t depth_from_guest(const SurfaceEntry& s) {
 }
 // The staging buffer's pixels drawn since the last write-back (the dirty rectangle) to guest memory, which is then
 // clean; returns the surface's surface_hash, each row hashed as it is written (while it is in the cache).
-uint64_t surface_to_guest(SurfaceEntry& s) {
+// (Nothing from guest address `limit` on is written.)
+uint64_t surface_to_guest(SurfaceEntry& s, uint64_t limit = UINT64_MAX) {
     if (!s.dirty()) return surface_hash(s.desc);
     const uint32_t x0 = s.dirty_x0, x1 = s.dirty_x1, y0 = s.dirty_y0, y1 = s.dirty_y1;
     s.clean();
@@ -2942,7 +2946,9 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
         uint8_t* row = guest_memory() + s.desc.address + size_t{y} * s.desc.pitch;
         if (y >= y0 && y < y1) {
             if (!s.depth) {
-                pixels_to_guest(s.desc.format, staging + (size_t{y} * s.desc.width + x0) * 4, row + size_t{x0} * 4, x1 - x0);
+                const uint64_t at = s.desc.address + uint64_t{y} * s.desc.pitch + uint64_t{x0} * 4;
+                const uint64_t n = at < limit ? std::min<uint64_t>(x1 - x0, (limit - at) / 4) : 0;
+                pixels_to_guest(s.desc.format, staging + (size_t{y} * s.desc.width + x0) * 4, row + size_t{x0} * 4, static_cast<uint32_t>(n));
             } else if (s.by_buffer) {
                 const size_t from = (size_t{y} * rows + rows / 2) * width;
                 resample_row(depth + from, width, words.data(), s.desc.width, x0, x1), resample_row(stencil + from, width, bytes.data(), s.desc.width, x0, x1);
@@ -2960,13 +2966,19 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
 void copy_back(const std::vector<SurfaceEntry*>& due);
 // The end of the pages made unreadable for what was drawn up to `end`. A split screen's copy's last page isn't where only a few
 // of its bytes are on it: what the game has behind them, a texture drawn every frame, had the whole copy written back every
-// frame. (Those bytes, the lower right corner's, are given guest memory with the rest, when any other of it is touched.)
+// frame. (Those bytes, the lower right corner's, are given guest memory with the rest, when any other of it is touched, unless
+// something else was written there meanwhile: tail_hash.)
+uint64_t last_page(const SurfaceEntry& s, uint64_t page) { return (s.desc.address + surface_bytes(s.desc)) / page * page; }
 uint64_t protected_end(const SurfaceEntry& s, uint64_t end, uint64_t page) {
-    const uint64_t whole = end / page * page;
+    const uint64_t whole = last_page(s, page);
     return s.screen_copy && whole > s.page_from ? whole : (end + page - 1) / page * page;
 }
 // And the end of those a write-back writes to.
 uint64_t written_end(const SurfaceEntry& s) { return s.screen_copy ? s.page_to + guest_page_size() : s.page_to; }
+uint64_t tail_now(const SurfaceEntry& s) {
+    const uint64_t from = std::max<uint64_t>(last_page(s, guest_page_size()), s.desc.address), end = s.desc.address + surface_bytes(s.desc);
+    return hash_bytes(guest_memory() + from, static_cast<size_t>(end - from));
+}
 
 // Writes back the pending surfaces on guest pages [from, to), and every pending surface sharing a page with one of those
 // (making a page readable makes it readable for all of them). g_pending_mutex held.
@@ -3041,7 +3053,13 @@ void copy_back(const std::vector<SurfaceEntry*>& due) {
     // while they are being written.)
     for (const SurfaceEntry* s : due)
         if (s->screen_copy) unwatch_bytes(s->page_to, written_end(*s));
-    for (SurfaceEntry* s : due) s->written_hash = surface_to_guest(*s), s->one_colour = false, s->pending.store(false, std::memory_order_release);
+    for (SurfaceEntry* s : due) {
+        const bool written_over = s->screen_copy && tail_now(*s) != s->tail_hash;
+        s->written_hash = surface_to_guest(*s, written_over ? s->page_to : UINT64_MAX), s->one_colour = false;
+        if (written_over) s->written_hash = 0;  // (guest memory holds something else than the image: read from there next)
+        else if (s->screen_copy) s->tail_hash = tail_now(*s);
+        s->pending.store(false, std::memory_order_release);
+    }
     const uint64_t took = since(start);
     g_stats.on_demand += due.size();
     g_stats.on_demand_ns += took;
@@ -4433,6 +4451,7 @@ static bool copy_screen_now(const ScreenCopies::Picture& strip_to, uint32_t from
     Barriers around(r.cmd);
     if (!e.touched) {
         surface_from_guest(r.cmd, e, false, around);
+        if (!e.pending.load(std::memory_order_acquire)) e.tail_hash = tail_now(e);
         mark_surface_touched(r, e);
         around.give();
     }
@@ -4924,19 +4943,30 @@ SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) 
 // Likewise the surface whose pixels from (x, y) on the texture is, where it begins at none: a split screen's glow, which the game
 // lays down in small pictures one under another on the screen itself. (Each ended the batch and had the whole screen written back,
 // twice a frame.)
+// (Only within what was drawn on it since guest memory last had it, as a write-back writes only that: the rest of a surface
+// declared larger than its picture can be a texture of the game's, newer in guest memory. And only where no other surface still
+// to be written back is over the same bytes.)
 SurfaceEntry* held_around(Renderer& r, const TextureUnit& t, uint32_t& x, uint32_t& y) {
     const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
+    if (!pitch || !width || !height) return nullptr;
+    const uint64_t bytes = uint64_t{pitch} * (height - 1) + uint64_t{width} * 4;
+    SurfaceEntry* found = nullptr;
     for (auto& [key, s] : r.surfaces) {
         const Surface& d = s.desc;
-        if (d.format != 8 || !pitch || d.pitch != pitch || s.shadow || t.address <= d.address || (t.address - d.address) % 4) continue;
-        const uint32_t across = (t.address - d.address) % pitch / 4, down = (t.address - d.address) / pitch;
-        if (uint64_t{across} + width > d.width || uint64_t{down} + height > d.height || !s.image.image || !(s.touched || s.pending.load(std::memory_order_acquire))) continue;
-        // (None other drawn in the batch over the same bytes.)
-        if (touched_overlap(r, t.address, uint64_t{pitch} * (height - 1) + uint64_t{width} * 4, &s)) return nullptr;
-        x = across, y = down;
-        return &s;
+        if (!s.image.image || !(s.touched || s.pending.load(std::memory_order_acquire)) || !overlaps(t.address, bytes, d.address, surface_bytes(d))) continue;
+        if (found || d.format != 8 || s.depth || d.pitch != pitch || t.address <= d.address || (t.address - d.address) % 4) return nullptr;
+        x = (t.address - d.address) % pitch / 4, y = (t.address - d.address) / pitch;
+        if (uint64_t{x} + width > d.width || uint64_t{y} + height > d.height) return nullptr;
+        found = &s;
     }
-    return nullptr;
+    if (!found) return nullptr;
+    const auto within = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) { return x0 <= x && y0 <= y && x + width <= x1 && y + height <= y1; };
+    if (within(found->drawn_x0, found->drawn_y0, found->drawn_x1, found->drawn_y1)) return found;
+    const std::lock_guard lock(g_pending_mutex);  // (a write-back on another thread cleans the dirty rectangle)
+    return found->pending && within(std::min(found->dirty_x0, found->drawn_x0), std::min(found->dirty_y0, found->drawn_y0), std::max(found->dirty_x1, found->drawn_x1),
+                                    std::max(found->dirty_y1, found->drawn_y1))
+               ? found
+               : nullptr;
 }
 
 // ---- AMD FSR 3 (renderer_set_fsr3; fsr3/; docs/runtime.md, "FSR 3")

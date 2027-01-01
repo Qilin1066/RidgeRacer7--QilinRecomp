@@ -89,6 +89,10 @@ void renderer_reload_texture_packs() {}
 void renderer_set_interpolation(bool) {}
 uint32_t renderer_render_scale() { return 1; }
 uint32_t renderer_scale_for(uint32_t) { return 1; }
+std::string system_name() { return "Windows 10.0.26100"; }
+std::string processor_name() { return "Some Processor"; }
+std::string processor_kinds() { return ""; }
+bool two_players_now() { return false; }
 int scale_tries = 0;
 void renderer_try_scale_again() { ++scale_tries; }
 GameInfo console;  // (no fonts of a console's, but where the test is told of some)
@@ -564,6 +568,48 @@ struct MenuLayoutTest {
         ++drawn;
     }
 
+    // What is said of the players, and to a report; the menu's size on a television.
+    void words() {
+        const auto expect = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL the menu's words: %s\n", what), ++failures;
+        };
+        const std::vector<std::string> alike = numbered({"Pad", "Wheel", "Pad"});
+        expect(alike == std::vector<std::string>{"Pad (1)", "Wheel", "Pad (2)"}, "two alike are numbered");
+        TwoSeats seats = two_seats(alike, {1, 1, 2}, false, false);
+        expect(seats.first == "Pad (1)" && seats.second == "Pad (2)", "each player's own controller");
+        seats = two_seats({"Pad"}, {2}, false, false);
+        expect(seats.first == "the keyboard" && seats.second == "Pad", "player one on the keyboard");
+        expect(two_seats({"Pad"}, {2}, true, false).first == "the steering wheel" && two_seats({"Pad"}, {2}, false, true).first == "the touch controls", "a wheel, the screen");
+
+        expect(menu_zoom(100, 1, 2160, true) == 200 && menu_zoom(100, 1, 2160, false) == 150, "a 4K picture where no scale is reported");
+        expect(menu_zoom(100, 1, 1440, false) == 100 && menu_zoom(100, 1, 1080, true) == 100 && menu_zoom(100, 1, 720, true) == 100, "no other display changes");
+        expect(menu_zoom(100, 1.5f, 2160, false) == 100 && menu_zoom(120, 1, 2160, true) == 120, "nor one with a scale, nor the player's own size");
+
+        // The report, from the menu.
+        Settings s = default_settings();
+        s.muted = true;
+        std::mutex queue;
+        qilin::host::Display display({});
+        Menu menu(display, s, std::filesystem::path("menu-layout-test"), queue);
+        const char* const home = std::getenv(
+#if defined(_WIN32)
+            "USERPROFILE"
+#else
+            "HOME"
+#endif
+        );
+        const std::string file = std::string(home ? home : "") + "/shot.png";
+        menu.banner_.say("Screenshot saved: " + file, 0, 5000);
+        console.title_id = "BLUS30001";
+        const std::string text = menu.details();
+        for (const char* each : {"Disc: BLUS30001", "System: Windows 10.0.26100", "Processor: Some Processor", "Memory: ", "Render resolution: ", "Aspect ratio: ", "Controllers: ", "Two play: no",
+                                 "Frame times: ", "Screenshot saved: "})
+            expect(text.contains(each), each);
+        expect(!home || !*home || !text.contains(home), "no folder of the player's");
+        console = {};
+        ++drawn;
+    }
+
     // The controllers on ImGui's own queue of events: what a stick, a wheel or another window's presses do to the menu.
     void pads() {
         IMGUI_CHECKVERSION();
@@ -691,6 +737,18 @@ struct MenuLayoutTest {
         expect(dialog_answers.size() == 3 && dialog_answers.back() == 2, "B is No");
         question = {4, "Saved.", false}, come_up(), tap(ImGuiKey_GamepadFaceRight), menu.close();
         expect(dialog_answers.size() == 4 && dialog_answers.back() == 1, "and OK where that is the one answer");
+        // Under the game's word on its network, that there is nothing to repair; not under another.
+        const auto said = [&](const char* what) {
+            io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), ::ImGui::LogToBuffer(99), menu.draw_dialog();
+            const bool there = std::string_view(::ImGui::GetCurrentContext()->LogBuffer.c_str()).contains(what);
+            ::ImGui::LogFinish(), ::ImGui::Render();
+            return there;
+        };
+        question = {11, "A PLAYSTATION\xC2\xAENetwork connection is required in order to continue.", false}, come_up();
+        expect(said("Nothing is wrong with your connection"), "the network's message has the port's line");
+        menu.close(), question = {12, "There is not enough space on the hard disk.", false}, come_up();
+        expect(!said("Nothing is wrong with your connection"), "another message hasn't");
+        menu.close();
         // Behind another window nothing is answered.
         question = {5, "Go on?", true}, come_up();
         qilin::host::in_front = false, tap(ImGuiKey_GamepadFaceRight);
@@ -865,6 +923,7 @@ int main() {
     test.ways_back();
     test.screens();
     test.pads();
+    test.words();
     (void)qilin::host::wait_for_files();  // (the settings the Display page saved, as the game's own end waits for them)
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;

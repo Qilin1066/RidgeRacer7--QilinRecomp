@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "qilin/host/pad_rules.hpp"
 
@@ -32,6 +33,32 @@ inline PadWords pad_words(const qilin::host::PadNews& news, bool pause, bool spl
             return {name + " is connected, but its buttons aren't known here: a gamecontrollerdb.txt with a line for it, in the game's data folder, makes it work.", false};
     }
     return {};
+}
+
+// Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.
+inline std::vector<std::string> numbered(const std::vector<std::string>& names) {
+    std::vector<std::string> out = names;
+    for (size_t i = 0; i < names.size(); ++i) {
+        size_t same = 0, place = 0;
+        for (size_t j = 0; j < names.size(); ++j)
+            if (names[j] == names[i] && (++same, j <= i)) place = same;
+        if (same > 1) out[i] += " (" + std::to_string(place) + ")";
+    }
+    return out;
+}
+
+// Whose controller is whose, as two begin to play: each player's own name for it, for "Player one: {0}. Player two: {1}."
+// (numbered() first). `players`: 1, 2 or 0 (nobody's yet), a place for each name. Empty second: nothing to say.
+struct TwoSeats {
+    std::string first, second;
+};
+inline TwoSeats two_seats(const std::vector<std::string>& names, const std::vector<int>& players, bool wheel, bool touch) {
+    TwoSeats seats{wheel ? "the steering wheel" : touch ? "the touch controls" : "the keyboard", ""};
+    for (size_t i = names.size(); i-- > 0;) {
+        if (players[i] == 1) seats.first = names[i];
+        if (players[i] == 2) seats.second = names[i];
+    }
+    return seats;
 }
 
 }  // namespace rr7

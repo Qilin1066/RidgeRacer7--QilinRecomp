@@ -53,6 +53,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Your eyes and ears** — brightness, contrast, gamma, saturation and an aid for colour blindness; mute on a key of your choice, mono, balance and a night mode
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
 - **Two players on a split screen** — Multi Battle (in Arcade) and Pair Time Attack (in Global Time Attack), with two controllers, or the keyboard, a steering wheel or a phone's touch controls and one
+- **No online play** — the game's servers closed long ago. Where it says that a PlayStation Network connection is required, nothing is wrong with yours
 - **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has; with force feedback, the game's own, where its driver offers it
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 

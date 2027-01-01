@@ -216,10 +216,9 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         "SELECT", "START", "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
         "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms", "UTC%c%d:%02d", "\\\\?\\UNC\\",
         "off", "native", "quality", "balanced", "performance", "auto", "edges", "middle", "stretched", "original", "custom", "cross", "circle",
-        "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ", " Hz\nSettings not at their defaults:\n", "graphics device: ", "render resolution: ", "x active, ", "x configured\n", "aspect ratio: %.3f:1 active, %s configured\n",
-        "x (as set; it takes effect at a start)\n", "frames captured: ", " (the settings menu was open: the paused picture)\n",
+        "ridgeracer7.crash.log", "PLAYSTATION", "Network", "frames captured: ", " (the settings menu was open: the paused picture)\n",
         " (the game stopped drawing before capture completed)\n", "frames shown so far: ",
-        "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames\n",
+        "%.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames",
         };
     std::string all = texts_of(folder);
     for (const std::filesystem::path& other : others) all += texts_of(other);

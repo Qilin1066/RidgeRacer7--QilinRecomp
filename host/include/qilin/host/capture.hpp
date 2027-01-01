@@ -57,6 +57,8 @@ bool write_new_capture(const std::filesystem::path& file, const std::function<bo
 // Write and close a sibling temporary before replacing the destination file.
 bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
 
+// A text for others to read, without the name of the player's folder (ProfileRedaction).
+std::string without_profile(std::string text);
 
 // Publish the archive on successful close without replacing an existing file.
 class TarWriter {

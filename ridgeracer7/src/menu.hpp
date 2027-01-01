@@ -86,6 +86,7 @@ public:
     void look_for_screens();
     void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
+    void two_play_begin();  // the split screen's two: whose controller is whose
     void notify(const std::string& text, uint64_t ms = 20000);
     // Why the game stands still, beside that until the next call; "": it goes on.
     void pause_note(const std::string& why);
@@ -122,6 +123,7 @@ private:
     void draw_banner();
     void save_recovery();
     void screenshot();
+    std::string details();
     void copy_details();
     bool key_bound(const char* name) const;
     // Escape, Android's Back and a controller's Start with a list, a question, a field or a slider in use, or the controls
@@ -160,6 +162,7 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
     unsigned scaled_for_ = 0;
+    unsigned zoom() const;  // the menu's size, percent
     VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)

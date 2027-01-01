@@ -1680,6 +1680,7 @@ int main(int argc, char** argv) {
             if (split != was_split) {
                 was_split = split;
                 qilin::rt::log(split ? "(controllers) two play: the second player's controller is their own" : "(controllers) one plays: every controller is player one's");
+                if (split) menu.two_play_begin();
             }
             // (The game says nothing of it in a race: that player's car only rolls to a stop.)
             if (players.second_lost) {

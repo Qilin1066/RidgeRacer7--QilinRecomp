@@ -85,6 +85,10 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 "DISC 2: Net DISC" is there only when the game finds decrypted music. **Unlock the music DLC with RPCS3** in the launcher does that with your own RPCS3 and its licence files; restart the game afterwards.
 
+## "A PlayStation Network connection is required"
+
+This port has no online play, as the game's servers closed long ago: nothing is wrong with your connection, and there is nothing to set up. Everything else in the game works without it.
+
 ## Reporting a problem
 
-**Copy details for a report** in the settings puts the version, the graphics card and the changed settings on the clipboard; F9 packs the next pictures, the log and the settings into one file in the data folder's `captures`. If the game stopped, **Save crash report** in the launcher packs the logs into one file. Say on which course it happened, and whether it happens again there.
+**Copy details for a report** in the settings puts the version, the disc, the computer, the controllers, the changed settings and the notices on the clipboard; F9 packs the same with the next pictures and the logs into one file in the data folder's `captures`. If the game stopped, **Save crash report** in the launcher packs the logs into one file. Say on which course it happened, and whether it happens again there.

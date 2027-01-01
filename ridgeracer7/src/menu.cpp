@@ -27,8 +27,11 @@
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
 #include "interpolation_cadence.hpp"
+#include "computer.hpp"
 #include "font_file.hpp"
+#include "report_words.hpp"
 #include "pad_words.hpp"
+#include "pad_words_said.hpp"
 #include "sound_calls.hpp"
 #include "pause.hpp"
 #include "phone.hpp"
@@ -204,6 +207,34 @@ float window_scale(SDL_Window* window) {
     return std::isfinite(dpi) && dpi > 0.0f ? dpi : 1.0f;
 }
 
+// The menu's size, percent of its usual. Where the system reports no scale for a display (1: Steam's game mode, X11,
+// Windows at 100%), a 4K television had letters of 16 lines in 2160: there the menu goes by the picture's height, from
+// 1080 lines on in the game mode (seen from a sofa), from 1440 on at a desk. Only while the player has set no size.
+unsigned menu_zoom(unsigned set, float display_scale, int height, bool sofa) {
+    set = std::clamp(set, kMenuScaleMin, kMenuScaleMax);
+    if (set != default_settings().menu_scale || display_scale > 1.01f) return set;
+    return std::clamp(unsigned(std::max(height, 0)) * 100 / (sofa ? 1080 : 1440), set, kMenuScaleMax);
+}
+
+// The names of the controllers there are, as shown, and whose each is.
+struct ShownPads {
+    std::vector<std::string> names;
+    std::vector<int> players;
+};
+ShownPads shown_pads(const host::Display& display) {
+    ShownPads pads;
+    int n = 0;
+    SDL_JoystickID* const ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; ++i) {
+        const char* const name = SDL_GetGamepadNameForID(ids[i]);
+        pads.names.emplace_back(name ? name : "A controller");
+        pads.players.push_back(display.player_of(ids[i]));
+    }
+    SDL_free(ids);
+    pads.names = numbered(pads.names);
+    return pads;
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, std::mutex& queue)
@@ -350,9 +381,16 @@ Menu::~Menu() {
 
 // 1.25x, as the other recomps have it, times the display's own scale and the player's menu size. Made again when either
 // changes: the window moved to a display of another scale kept the first one's, too small to read or too large to fit.
+unsigned Menu::zoom() const {
+    auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    return menu_zoom(s_.menu_scale, window_scale(window), h, qilin::host::steam_game_mode());
+}
+
 void Menu::follow_scale() {
     const float dpi = window_scale(static_cast<SDL_Window*>(display_.sdl_window()));
-    const unsigned zoom = std::clamp(s_.menu_scale, kMenuScaleMin, kMenuScaleMax);
+    const unsigned zoom = this->zoom();
     const bool fingers = open_ && finger_menu_;
     if (dpi == scaled_dpi_ && zoom == scaled_for_ && fingers == finger_sized_) return;
     scaled_dpi_ = dpi, scaled_for_ = zoom, finger_sized_ = fingers;
@@ -369,6 +407,13 @@ void Menu::notify(const std::string& text, uint64_t ms) {
     if (!ok_) return;
     banner_.say(text, SDL_GetTicks(), ms);
     banner_changed_ = true;
+}
+
+void Menu::two_play_begin() {
+    const ShownPads pads = shown_pads(display_);
+    const TwoSeats seats = two_seats(pads.names, pads.players, display_.has_wheel(), touch_device_ && !SDL_HasKeyboard());
+    if (seats.second.empty()) return;
+    notify(qilin::text::filled(qilin::text::say("Player one: {0}. Player two: {1}."), {qilin::text::say(seats.first.c_str()), qilin::text::say(seats.second.c_str())}), 8000);
 }
 
 void Menu::pause_note(const std::string& why) {
@@ -1110,6 +1155,9 @@ void Menu::draw_dialog() {
     ImGui::BeginDisabled(dialog_answered_ == dialog_.id);
     ImGui::PushTextWrapPos(0.0f);
     ::ImGui::TextUnformatted(dialog_.text.c_str());  // (the game's words, in its language)
+    // (Taken for something to set up or to repair. The console's own name for its network, the same in each language.)
+    if (dialog_.text.contains("PLAYSTATION") && dialog_.text.contains("Network"))
+        ImGui::TextDisabled("This port has no online play. Nothing is wrong with your connection.");
     ImGui::PopTextWrapPos();
     if (ImGui::Button(dialog_.yes_no ? "Yes" : "OK")) answer(1);
     if (first) ImGui::SetKeyboardFocusHere(-1);
@@ -1492,15 +1540,30 @@ void Menu::screenshot() {
 
 // The program, the computer and the settings that aren't at their defaults, for a report. No folders, and no names of the
 // player's own or of their devices.
+// What a report needs of the game and the computer, without the player's folders.
+std::string Menu::details() {
+    ReportFacts f;
+    f.version = RIDGERACER7_VERSION, f.disc = game().title_id;
+    f.system = system_name(), f.processor = processor_name() + processor_kinds();
+    f.memory_mib = unsigned(std::max(SDL_GetSystemRAM(), 0));
+    f.graphics = display_.device_name(), f.driver = display_.gpu().driver;
+    SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(display_.sdl_window()), &f.window_w, &f.window_h);
+    f.full_screen = display_.fullscreen(), f.hertz = display_.refresh_hz();
+    f.scale = renderer_render_scale(), f.scale_set = s_.render_resolution;
+    f.aspect = 16.0 / 9.0 * double(renderer_widescreen()), f.aspect_set = s_.aspect_ratio;
+    const qilin::host::FrameTimes::Summary ft = display_.frame_times().summary();
+    char line[192];
+    std::snprintf(line, sizeof line, "%.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames", ft.fps, ft.average_ms, ft.low1_fps,
+                  ft.low01_fps, ft.worst_ms, ft.frames);
+    f.frame_times = line;
+    f.two_play = two_players_now(), f.wheel = display_.has_wheel();
+    f.controllers = shown_pads(display_).names;
+    f.settings = settings_changed(s_), f.notices = banner_.said();
+    return qilin::host::without_profile(report_text(f));
+}
+
 void Menu::copy_details() {
-    std::string text = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\nSystem: " + SDL_GetPlatform() + "\nGraphics: " +
-                       display_.device_name() + " (" + display_.gpu().driver + ")\n";
-    int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(display_.sdl_window()), &w, &h);
-    text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (display_.fullscreen() ? ", full screen, " : ", ") +
-            std::to_string(static_cast<int>(display_.refresh_hz() + 0.5)) + " Hz\nSettings not at their defaults:\n";
-    for (const std::string& line : settings_changed(s_)) text += "  " + line + "\n";
-    data_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
+    data_note_ = SDL_SetClipboardText(details().c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
 }
 
 void Menu::save_recovery() {
@@ -1569,18 +1632,7 @@ void Menu::finish_capture() {
     frames_wanted_ = 0;
     // What the capture holds is gathered here; the archive is written on the file worker's thread: the frames' PNGs
     // (megabytes), the log read back and the sync stopped the main loop's polling and presenting while they were written.
-    std::string info = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\n";
-    info += "graphics device: " + display_.device_name() + "\n";
-    info += "render resolution: " + std::to_string(renderer_render_scale()) + "x active, " +
-            std::to_string(s_.render_resolution) + "x configured\n";
-    char line[192];
-    std::snprintf(line, sizeof line, "aspect ratio: %.3f:1 active, %s configured\n",
-                  (16.0 / 9.0) * renderer_widescreen(), s_.aspect_ratio.c_str());
-    info += line;
-    const qilin::host::FrameTimes::Summary ft = display_.frame_times().summary();
-    std::snprintf(line, sizeof line, "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames\n", ft.fps, ft.average_ms,
-                  ft.low1_fps, ft.low01_fps, ft.worst_ms, ft.frames);
-    info += line;
+    std::string info = details();
     info += "frames captured: " + std::to_string(frames_.size()) +
             (open_ ? " (the settings menu was open: the paused picture)\n"
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
@@ -1605,6 +1657,8 @@ void Menu::finish_capture() {
         for (size_t i = 0; i < pngs.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/ridgeracer7.ini", ini);
         tar.add_text_file(name + "/ridgeracer7.log", folder / "ridgeracer7.log");
+        // (After a crash and a start the log is the new run's: the one that stopped is this. Left out where there is none.)
+        (void)tar.add_text_file(name + "/ridgeracer7.crash.log", folder / "ridgeracer7.crash.log");
         tar.add_text(name + "/info.txt", text);
         const bool ok = tar.close();
         std::string said = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
@@ -1869,26 +1923,17 @@ void Menu::controls_page() {
     if (n == 0 && !display_.has_wheel())
         ImGui::TextWrapped("%s", touch_device_ ? "None connected: touch the screen in the game to play with the controls drawn on it."
                                                : "None connected: the keyboard plays the DualShock 3.");
-    // (Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.)
-    for (int i = 0; i < n; ++i) {
-        const char* name = SDL_GetGamepadNameForID(ids[i]);
-        const std::string shown = name ? name : "A controller";
-        int same = 0, place = 0;
-        for (int j = 0; j < n; ++j) {
-            const char* other = SDL_GetGamepadNameForID(ids[j]);
-            if ((other ? std::string(other) : std::string("A controller")) != shown) continue;
-            ++same;
-            if (j <= i) place = same;
-        }
-        if (same > 1) ImGui::BulletText("%s (%d)", shown.c_str(), place);
-        else ImGui::BulletText("%s", shown.c_str());
-        if (const int player = display_.player_of(ids[i]); display_.second_player_there() && player) {
+    const ShownPads pads = shown_pads(display_);
+    for (size_t i = 0; i < pads.names.size(); ++i) {
+        ImGui::BulletText("%s", pads.names[i].c_str());
+        if (const int player = pads.players[i]; display_.second_player_there() && player) {
             ImGui::SameLine();
             ImGui::TextDisabled(player == 1 ? "(player one)" : "(player two)");
         }
     }
     // (Every one plays, together: it said only the first did.)
-    if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
+    const bool two = two_players_now() && s_.second_player != qilin::host::SecondPlayer::none && display_.second_player_there();
+    if (n > 0 && !two) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
     second_player_settings();
     ImGui::PushTextWrapPos(0.0f);
@@ -2246,11 +2291,12 @@ void Menu::display_page() {
     {
         // (Taken when the slider is let go: the menu growing under the mouse moved the slider away from it.)
         static int size = 0;
-        static bool sliding = false;
-        if (!sliding) size = int(s_.menu_scale);
-        ImGui::SliderInt("Menu size", &size, int(kMenuScaleMin), int(kMenuScaleMax), "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        static bool sliding = false, chosen = false;
+        if (!sliding) size = int(zoom());  // (larger by itself on a 4K television)
+        if (ImGui::SliderInt("Menu size", &size, int(kMenuScaleMin), int(kMenuScaleMax), "%d%%", ImGuiSliderFlags_AlwaysClamp)) chosen = true;
         sliding = ImGui::IsItemActive();
-        if (!sliding) s_.menu_scale = unsigned(size);
+        // (The usual size is "by itself" in the settings: the player's own is beside it there.)
+        if (!sliding && std::exchange(chosen, false)) s_.menu_scale = unsigned(size) == default_settings().menu_scale && zoom() != s_.menu_scale ? unsigned(size) + 1 : unsigned(size);
     }
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();

@@ -282,6 +282,7 @@ struct ListGiven {
     bool narrow = false;
 };
 std::vector<ListGiven>* g_lists = nullptr;
+std::vector<ListGiven>* g_replayed_lists = nullptr;  // (those of the pictures in between's draws, in turn)
 struct Calls {
     uint64_t barrier_calls = 0, image_barriers = 0, vertex_binds = 0, vertex_buffers = 0, constant_binds = 0, set_updates = 0, buffer_copies = 0;
 } g_calls;
@@ -831,6 +832,10 @@ void stub_vulkan() {
     };
     vkCmdDrawIndexed = [](VkCommandBuffer, uint32_t indices, uint32_t, uint32_t first_index, int32_t, uint32_t) {
         ++g_vk_draws;
+        if (g_replayed_lists) {
+            const bool narrow = g_bound.index_type == VK_INDEX_TYPE_UINT16;
+            g_replayed_lists->push_back({{}, g_bound.indices + size_t{first_index} * (narrow ? 2 : 4), indices, narrow});
+        }
         if (g_lists) {
             const bool narrow = g_bound.index_type == VK_INDEX_TYPE_UINT16;
             g_lists->back().given = g_bound.indices + size_t{first_index} * (narrow ? 2 : 4), g_lists->back().count = indices, g_lists->back().narrow = narrow;
@@ -1203,16 +1208,19 @@ void stub_images() {
     static const auto drawn = [](VkCommandBuffer cmd, uint32_t vertices) {
         rr7::renderer_vertices_converted();
         ++g_vk_draws;
-        const uint64_t kept = std::exchange(g_digest, 0xcbf29ce484222325ull);
-        digest_draw(vertices);
-        const uint64_t given = std::exchange(g_digest, kept);
         if (model::constants) {
             for (const std::pair<uint32_t, uint32_t>& read : g_module_constants.at(g_bound.pipeline->modules[0]))
                 if (std::memcmp(g_bound.arena + g_bound.constant_offsets[0] + size_t{read.first} * 16, model::constants + size_t{read.first} * 4, size_t{read.second - read.first} * 16) != 0)
                     qilin::rt::fatal("a draw is given other vertex constants than the game set");
         }
-        model::keep(cmd, [given, textures = g_bound.textures ? g_sets.at(g_bound.textures) : std::vector<SetTexture>{}] {
-            uint64_t h = given;
+        // (What it is given is read as it is submitted, each time it is: replay_again.)
+        model::keep(cmd, [vertices, bound = g_bound, unstored = g_unstored, textures = g_bound.textures ? g_sets.at(g_bound.textures) : std::vector<SetTexture>{}] {
+            const Bound now = std::exchange(g_bound, bound);
+            const uint32_t stored = std::exchange(g_unstored, unstored);
+            const uint64_t kept = std::exchange(g_digest, 0xcbf29ce484222325ull);
+            digest_draw(vertices);
+            uint64_t h = std::exchange(g_digest, kept);
+            g_bound = now, g_unstored = stored;
             for (const SetTexture& t : textures) {
                 const model::View view = model::view_of(t.view, "a draw's texture");
                 model::Image& i = model::image_of(view.image, "a draw's texture");
@@ -2648,9 +2656,11 @@ void cold_time(rr7::RsxState& s) {
 
 // Index lists kept between draws (renderer_kept_indices): frames whose index arrays the game leaves alone, changes once, at
 // every frame or at every other, or the RSX writes between two draws of a batch. Every draw must be given what a plain
-// reading of guest memory gives, and most of the lists come from an earlier draw.
-bool check_index_lists(rr7::RsxState& s, uint32_t bytes) {
-    std::vector<ListGiven> lists;
+// reading of guest memory gives, and most of the lists come from an earlier draw. `between`: and with pictures in between, whose
+// draws are given the lists as they were when the game drew, by then written over.
+bool check_index_lists(rr7::RsxState& s, uint32_t bytes, bool between = false) {
+    std::vector<ListGiven> lists, replayed;
+    size_t again = 0;
     Acts acts;
     acts.s = &s;
     uint32_t frame = 0;
@@ -2677,6 +2687,16 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes) {
         g_lists = &lists;
         run_frame(s, acts, bytes);
         g_lists = nullptr;
+        if (between) {
+            rr7::renderer_set_interpolation(true, 240), rr7::set_present_sink([](const rr7::Frame&) {});
+            replayed.clear(), g_replayed_lists = &replayed;
+            static_cast<void>(rr7::renderer_flip(rr7::kRsxLocal + kColour, kPitch, kWidth, kHeight));
+            g_replayed_lists = nullptr;
+            if (!replayed.empty() && replayed.size() != lists.size()) return std::fprintf(stderr, "frame %u: %zu indexed draws in the pictures in between, %zu in the frame\n", frame, replayed.size(), lists.size()), false;
+            for (size_t i = 0; i < replayed.size(); ++i) replayed[i].wanted = lists[i].wanted;
+            again += replayed.size();
+            lists.insert(lists.end(), replayed.begin(), replayed.end());
+        }
         for (const ListGiven& list : lists) {
             bool same = list.count == list.wanted.size();
             for (uint32_t i = 0; i < list.count && same; ++i) {
@@ -2693,7 +2713,11 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes) {
     }
     g_digesting = digesting, g_vk_draws = vk_draws;
     const uint64_t from_before = rr7::renderer_counters().kept_lists - kept;
-    std::printf("index lists: %zu checked, %llu of them kept from an earlier draw\n", checked, static_cast<unsigned long long>(from_before));
+    std::printf("index lists: %zu checked, %zu of them pictures' in between, %llu kept from an earlier draw\n", checked, again, static_cast<unsigned long long>(from_before));
+    if (between) {
+        rr7::renderer_set_interpolation(false), rr7::set_present_sink({});
+        if (again == 0) return std::fprintf(stderr, "no picture in between was drawn\n"), false;
+    }
     const char* const keep = std::getenv("RR7_KEEP_VERTICES");
     if (keep && std::strcmp(keep, "0") == 0) return from_before == 0;
     // (Of a dozen frames each list the game leaves alone misses two at most: one kept as it was first seen, unhashed, is read
@@ -2902,18 +2926,21 @@ bool verify_surfaces(rr7::RsxState& state) {
         if (!rr7::renderer_flip(rr7::kRsxLocal + at, kRow, kSide, kSide)) qilin::rt::fatal("the flip found its surface in guest memory");
     };
     unsigned shown = 0, between = 0;
-    rr7::set_present_sink([&](const rr7::Frame& frame) {
+    const auto as_seen = [&](const rr7::Frame& frame) {
         std::vector<uint8_t> pixels;
         uint32_t width = 0, height = 0;
         rr7::renderer_frame_pixels(frame.gpu_frame, pixels, width, height);
         model::seen = model::mix_bytes(model::mix(model::seen, frame.between), pixels.data(), pixels.size());
         ++shown, between += frame.between;
-    });
+    };
+    rr7::set_present_sink(as_seen);
     struct Result {
         uint64_t seen, memory, copies, barriers, sampled, cubes;
         unsigned shown, between;
         uint64_t barrier_calls, passes, two_calls;
     };
+    double hz = 120;       // the display's
+    bool moving = false;   // the vertex constants change every frame
     const auto run = [&](uint32_t number, bool copy) {
         rr7::renderer_set_copy_surfaces(copy);
         model::seen = 1, model::copies = model::barriers = model::sampled = model::cubes_drawn = 0, shown = between = 0;
@@ -2922,7 +2949,8 @@ bool verify_surfaces(rr7::RsxState& state) {
         const uint32_t grown = kGrown + number * 0x8000;
         for (uint32_t frame = 0; frame < 6; ++frame) {
             const uint32_t screen = kShown + frame % 2 * 0x10000;
-            rr7::renderer_set_interpolation(frame >= 2 && frame < 5);
+            rr7::renderer_set_interpolation(frame >= 2 && frame < 5, hz);
+            if (moving) set(0x1efc, {1}), set(0x1f00, {f(static_cast<float>(frame) * 1.25f)});
             clear(kA, 0xff102030u + frame), clear(kB, 0xff405060u);
             if (frame == 0) clear(kC, 0xff0a0b0cu);
             draw(kC, 0, {kC, kSide});     // the last frame's picture, drawn on from itself
@@ -2933,6 +2961,7 @@ bool verify_surfaces(rr7::RsxState& state) {
             draw(kA, 2, {});
             draw(screen, 0, a, {}, true);
             draw(kA, 0, a);               // a surface drawn from itself, then from another that samples it in turn
+            if (moving) set(0x1efc, {1}), set(0x1f00, {f(static_cast<float>(frame) * -3.5f)});
             draw(kB, 0, a), draw(kA, 1, b), draw(screen, 0, b, {}, true);
             draw(screen, 0, corner, {}, true);  // a part of a surface
             draw(screen, 3, a, b, true);        // two at once
@@ -3164,6 +3193,34 @@ bool verify_surfaces(rr7::RsxState& state) {
     draw(kScreens[1], 0, kept), flip(kScreens[1]);
     rr7::set_present_sink({});
     std::printf("a split screen's halves copied on the GPU, and no picture made between two players' views\n");
+    // Three pictures between two of the game's: the second and third by the first's commands done again (replay_again), or each
+    // recorded: the same pictures, all that is drawn and sampled for them the same, and far fewer draws recorded the first way.
+    // The layouts and barriers of what is submitted again are the model's to check.
+    const auto record_each = [](bool on) {
+#if defined(_WIN32)
+        _putenv_s("RR7_REPLAY_AGAIN", on ? "0" : "");
+#else
+        on ? setenv("RR7_REPLAY_AGAIN", "0", 1) : unsetenv("RR7_REPLAY_AGAIN");
+#endif
+    };
+    rr7::set_present_sink(as_seen);
+    hz = 240, moving = true;
+    std::array<Result, 2> pictures;
+    std::array<uint64_t, 2> recorded{};
+    record_each(true), run(4, false);
+    for (uint32_t each = 0; each < 2; ++each) {
+        record_each(each != 0);
+        const uint64_t before = g_vk_draws;
+        pictures[each] = run(5 + each, false), recorded[each] = g_vk_draws - before;
+    }
+    record_each(false);
+    hz = 120, moving = false;
+    std::printf("pictures in between drawn again: %llu draws recorded, %llu with each recorded; digest %016llx, %016llx; %u pictures shown, %u of them between\n", static_cast<unsigned long long>(recorded[0]),
+                static_cast<unsigned long long>(recorded[1]), static_cast<unsigned long long>(pictures[0].seen), static_cast<unsigned long long>(pictures[1].seen), pictures[0].shown, pictures[0].between);
+    if (pictures[0].seen != pictures[1].seen || pictures[0].memory != pictures[1].memory || pictures[0].shown != pictures[1].shown || pictures[0].between != pictures[1].between)
+        return std::fprintf(stderr, "pictures in between drawn by the first one's commands again aren't what they are recorded one by one\n"), false;
+    if (!pictures[0].between || recorded[0] * 4 > recorded[1] * 3) return std::fprintf(stderr, "the pictures in between are recorded one by one\n"), false;
+    rr7::set_present_sink({});
     return true;
 }
 
@@ -3915,6 +3972,6 @@ int main(int argc, char** argv) {
         return std::fprintf(stderr, "expected no pipeline made ahead without memory for it, and each made for its draw\n"), 1;
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
-    if (!check_index_lists(s, bytes)) return std::fprintf(stderr, "index lists kept between draws are wrong, or none are kept\n"), 1;
+    if (!check_index_lists(s, bytes) || !check_index_lists(s, bytes, true)) return std::fprintf(stderr, "index lists kept between draws are wrong, or none are kept\n"), 1;
     return 0;
 }

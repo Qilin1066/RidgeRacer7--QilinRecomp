@@ -226,6 +226,8 @@ struct CachedTexture : Watch {
     std::array<const SurfaceEntry*, 6> copied{};
     std::array<uint64_t, 6> copied_version{};
     uint64_t copied_batch = UINT64_MAX;  // the batch it was last copied in (counted with RR7_FRAME_TIMES only)
+    uint64_t sampled_batch = UINT64_MAX;  // the last batch that sampled its own image (not its surface's)
+    uint64_t written_batch = UINT64_MAX;  // the last batch whose own commands wrote its image (not those ahead of them)
     // Texture packs: the last generation checked, whether a replacement is pending and whether the image holds one.
     uint64_t pack_generation = 0;
     bool pack_waiting = false, pack_replaced = false;
@@ -556,7 +558,8 @@ bool g_arenas_shared = false;  // (the arenas are in memory the GPU and the CPU 
 // (`or_not`: none, its `buffer` null, where there is no memory for it: for what can be done without.)
 host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size, bool or_not = false) {
     constexpr VkBufferUsageFlags usage =
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT;  // (Renderer::Replay)
     constexpr VkMemoryPropertyFlags shared = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     // (A discrete GPU's window of 256 MB open to the CPU without resizable BAR is too small to give three arenas.)
     const bool integrated = gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || gpu.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
@@ -1082,8 +1085,49 @@ struct Renderer {
         // An arena grown past kArenaBytes for a large draw: the batches since that used no more than kArenaBytes of it (at
         // kSmallBatchesToShrink it is made that size again: it had kept the memory of the largest draw ever all session).
         uint32_t small_batches = 0;
+        // Its commands submitted again for a flip's further pictures in between (replay_again), each time after a few that put
+        // other constants in the arena, and with a fence of its own.
+        struct Again {
+            VkCommandBuffer before = VK_NULL_HANDLE;
+            VkFence fence = VK_NULL_HANDLE;
+            bool submitted = false;
+        };
+        std::array<Again, InterpolationCadence::kMaxExtraFrames - 1> again;
     };
     std::array<Batch, kBatchesInFlight> batches;
+    // A flip's first picture in between, as it was recorded, where more are to follow: they differ from it in the vertex
+    // constants alone. Those lie apart in the arena, a few pieces of it, and the others are that batch's commands once more with
+    // their own constants copied there (replay_again).
+    struct Replay {
+        bool noting = false;  // being recorded, and noted
+        bool whole = false;   // recorded: one batch, all of which can be done again
+        uint64_t batch = 0, images_gone = 0;
+        // The constants, each pair (a draw's in this frame, its counterpart's in the last) blended once, for the draws that have it.
+        struct Pair {
+            uint32_t ours;
+            int64_t theirs;
+            const Draw* draw;
+            int8_t within = -1;  // origin_within(*draw): not looked yet
+        };
+        std::vector<Pair> pairs;
+        struct Block {
+            uint32_t pair, piece;
+            VkDeviceSize at;  // constant 0's place in the arena (before its piece, where the first read lie far on)
+            ConstantsRead read;
+        };
+        std::vector<Block> blocks;
+        struct Piece {
+            VkDeviceSize at, used;
+        };
+        std::vector<Piece> pieces;
+        // The surfaces it uses, and the layouts it finds and leaves them in.
+        struct Surface {
+            SurfaceEntry* entry;
+            VkImageLayout begun, ended;
+        };
+        std::vector<Surface> surfaces;
+    } replay;
+    uint64_t images_gone = 0;  // surfaces' images destroyed
     // The batch being recorded (renderer.hpp), and the current batch's own (copied from batches[] by begin_batch).
     bool recording = false;
     uint64_t flip_batch = UINT64_MAX;  // the last one submitted by the end of the last flip (flip_now)
@@ -1283,6 +1327,7 @@ struct Renderer {
         int32_t block;
         VkDeviceSize at, size;
         uint64_t batch;
+        uint64_t flip;  // the frame's pictures in between may draw from a list let go in it
     };
     std::vector<Freed> kept_freed;
     uint64_t most_texture_bytes = UINT64_MAX;     // what their images may take, past which those long unused go (most_texture_bytes)
@@ -1378,6 +1423,7 @@ struct Renderer {
     uint64_t replay_pairs = 0;
     uint64_t replays = 0;
     uint64_t not_replayed = 0;  // flips too unlike the last for one
+    uint64_t replayed_again = 0;  // pictures in between drawn by the commands of the one before (replay_again)
     uint64_t turned = 0;       // matrices rotated in them (turns.hpp), and the least size any of those models would
     double turned_least = 1;   // smallest scale if a turn had been blended linearly at its midpoint
     uint64_t flushes = 0;
@@ -2594,6 +2640,10 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         host::check(vkAllocateCommandBuffers(gpu.device, &alloc, &b.cmd), "vkAllocateCommandBuffers");
         host::check(vkAllocateCommandBuffers(gpu.device, &alloc, &b.uploads), "vkAllocateCommandBuffers");
         host::check(vkCreateFence(gpu.device, &fence, nullptr, &b.fence), "vkCreateFence");
+        for (Renderer::Batch::Again& a : b.again) {
+            host::check(vkAllocateCommandBuffers(gpu.device, &alloc, &a.before), "vkAllocateCommandBuffers");
+            host::check(vkCreateFence(gpu.device, &fence, nullptr, &a.fence), "vkCreateFence");
+        }
     }
     host::check(vkCreateCommandPool(gpu.device, &pool, nullptr, &r->demand_pool), "vkCreateCommandPool");
     alloc.commandPool = r->demand_pool;
@@ -2824,6 +2874,22 @@ VkDeviceSize arena_take_block(Renderer& r, VkDeviceSize range, VkDeviceSize from
     r.arena_used = block + to;
     add_draw_stat(g_stats.arena_bytes, written);
     arena_wrote(kArenaConstants, written);
+    return block;
+}
+// The like for the vertex constants of a picture in between that others follow: in one of its pieces (Renderer::Replay).
+constexpr VkDeviceSize kReplayPiece = 64u << 10;
+VkDeviceSize arena_take_replay_block(Renderer& r, const ConstantsRead& read) {
+    Renderer::Replay& p = r.replay;
+    const VkDeviceSize mask = r.align - 1, from = VkDeviceSize{read.first()} * 16, to = VkDeviceSize{read.end()} * 16;
+    const auto place = [&](const Renderer::Replay::Piece& piece) { return (piece.at + piece.used + mask) & ~mask; };
+    if (p.pieces.empty() || place(p.pieces.back()) + to - std::min(place(p.pieces.back()), from & ~mask) > p.pieces.back().at + kReplayPiece)
+        p.pieces.push_back({arena_take(r, kReplayPiece, 0), 0});
+    Renderer::Replay::Piece& piece = p.pieces.back();
+    const VkDeviceSize at = place(piece), block = at - std::min(at, from & ~mask), written = VkDeviceSize{read.constants()} * 16;
+    if (block + kVertexConstants * 16 > r.arena.size) fatal("the renderer's arena is full mid-draw (a draw's needs are checked before it starts)");
+    piece.used = block + to - piece.at;
+    p.blocks.push_back({static_cast<uint32_t>(p.pairs.size() - 1), static_cast<uint32_t>(p.pieces.size() - 1), block, read});
+    add_draw_stat(g_stats.arena_bytes, written), arena_wrote(kArenaConstants, written);
     return block;
 }
 VkDeviceSize arena_take_block(Renderer& r, VkDeviceSize range, VkDeviceSize from, VkDeviceSize to) { return arena_take_block(r, range, from, to, to - from); }
@@ -3430,6 +3496,7 @@ void drop_sets_with(Renderer& r, VkImageView view) {
 
 // And let go (no batch in flight using it): its place in the pool given back.
 void destroy_surface_image(Renderer& r, host::Image& im) {
+    ++r.images_gone;
     drop_sets_with(r, im.view);
     if (const auto it = r.surface_slots.find(im.image); it != r.surface_slots.end()) {
         const TexturePool::Slot slot = it->second;
@@ -3956,7 +4023,7 @@ bool record_uploads(Renderer& r) {
 // A kept run's place let go: freed once the batch being recorded (which may have drawn from it) is no longer in flight.
 void drop_kept(Renderer& r, KeptRun& k) {
     if (k.block < 0) return;
-    r.kept_freed.push_back({k.block, k.at, k.size, r.flushes});
+    r.kept_freed.push_back({k.block, k.at, k.size, r.flushes, r.flips});
     k.block = -1;
 }
 // The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that). `waiting`: it is to
@@ -4213,18 +4280,28 @@ void forget_runs(Renderer& r, Map& kept, size_t& hand, bool full) {
 
 // Waits for a batch in flight: its fence, and its GPU times (renderer_report).
 void finish_batch(Renderer& r, Renderer::Batch& b) {
-    if (!b.submitted) return;
+    if (!b.submitted && std::ranges::none_of(b.again, &Renderer::Batch::Again::submitted)) return;
     const host::Gpu& gpu = *r.gpu;
     const Clock::time_point wait_start = Clock::now();
-    host::wait_fence(gpu.device, b.fence, "a batch of the game's drawing");
-    host::check(vkResetFences(gpu.device, 1, &b.fence), "vkResetFences");
+    double times = 0;
+    if (b.submitted) {
+        host::wait_fence(gpu.device, b.fence, "a batch of the game's drawing");
+        host::check(vkResetFences(gpu.device, 1, &b.fence), "vkResetFences");
+        ++times;
+    }
+    for (Renderer::Batch::Again& a : b.again) {
+        if (!a.submitted) continue;
+        host::wait_fence(gpu.device, a.fence, "a batch of the game's drawing");
+        host::check(vkResetFences(gpu.device, 1, &a.fence), "vkResetFences");
+        a.submitted = false, ++times;
+    }
     g_stats.wait_ns += since(wait_start);
     b.submitted = false;
     if (!b.timestamps) return;
     uint64_t t[3];
     host::check(vkGetQueryPoolResults(gpu.device, b.timestamps, 0, 3, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
     const double period = gpu.properties.limits.timestampPeriod;
-    g_stats.gpu_draw_ns += static_cast<uint64_t>(static_cast<double>(t[1] - t[0]) * period);
+    g_stats.gpu_draw_ns += static_cast<uint64_t>(static_cast<double>(t[1] - t[0]) * period * times);
     g_stats.gpu_copy_ns += static_cast<uint64_t>(static_cast<double>(t[2] - t[1]) * period);
 }
 
@@ -4241,6 +4318,7 @@ void finish_batch_numbered(Renderer& r, uint64_t number) {
 // packs, and a draw that began its batch after taking one copied freed memory.)
 void begin_batch(Renderer& r, bool update_packs = true) {
     if (r.recording) return;
+    if (r.flushes != r.replay.batch) r.replay.noting = false;  // (a picture in between of two batches)
     if (update_packs) r.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     Renderer::Batch& b = r.batches[r.flushes % kBatchesInFlight];
     finish_batch(r, b);
@@ -4259,7 +4337,7 @@ void begin_batch(Renderer& r, bool update_packs = true) {
     r.bound = {};
     host::check(vkResetCommandPool(r.gpu->device, b.pool, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    begin.flags = r.replay.noting ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     host::check(vkBeginCommandBuffer(r.cmd, &begin), "vkBeginCommandBuffer");
     if (r.timestamps) {
         vkCmdResetQueryPool(r.cmd, r.timestamps, 0, 3);
@@ -4296,7 +4374,7 @@ static bool kept_indices_now(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
-    if (r.replaying || between_hz(r) > 60.5) return false;  // (a recorded draw is given its indices)
+    if (r.replaying) return false;  // (a recorded draw has its own: FrameRecord::Item)
     // (As the last batch had it, in turn, nothing watched written since: its record isn't looked at.)
     const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     if (r.lists_cursor < r.lists_before.size())
@@ -4527,7 +4605,10 @@ static void flush_now(const char* why) {
     // Kept runs' places let go, freed once the batches that may read them are no longer in flight (begin_batch waits for
     // the batch kBatchesInFlight before the one it begins). And when a run found no room, or the runs known grow many, those
     // long unused (in none of the last 300 batches) go, a few at a flush.
-    std::erase_if(r.kept_freed, [&](const Renderer::Freed& f) {
+    // (A list let go while its frame's draws are kept for the pictures in between: those are drawn at the flip.)
+    const bool kept_for_flip = between_hz(r) > 60.5;
+    std::erase_if(r.kept_freed, [&](Renderer::Freed& f) {
+        if (kept_for_flip && f.flip == r.flips) return f.batch = r.flushes, false;
         if (r.flushes < f.batch + kBatchesInFlight + 1) return false;
         r.vertex_keep.give(f.block, f.at, f.size);
         return true;
@@ -4788,9 +4869,9 @@ void renderer_report() {
                        static_cast<unsigned long long>(f.all_kept), static_cast<unsigned long long>(f.cameras), static_cast<unsigned long long>(f.cuts), static_cast<unsigned long long>(f.frames_made));
     }
     if (g_renderer && g_renderer->replays)
-        qilin::rt::log("renderer: %llu interpolated frames from %llu matched frame pairs (%llu flips too unlike the last for one); "
+        qilin::rt::log("renderer: %llu interpolated frames recorded and %llu drawn again by the commands of the one before, from %llu matched frame pairs (%llu flips too unlike the last for one); "
                        "%llu matrices rotated (linear blending at the midpoint would shrink a model to %.2f of its size)",
-                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->replay_pairs),
+                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->replayed_again), static_cast<unsigned long long>(g_renderer->replay_pairs),
                        static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
     if (g_renderer) {
         const auto& c = g_renderer->census;
@@ -4919,6 +5000,7 @@ struct FrameRecord {
     struct Constants {
         std::array<float, kVertexConstants * 4> values;
         uint32_t first = 0, end = 0;  // those copied: what the draws given them read
+        std::array<uint64_t, 8> read{};  // ...and which of them they read, a bit each (ConstantsRead::mask)
     };
     struct Item {
         bool clear = false;
@@ -4926,6 +5008,7 @@ struct FrameRecord {
         Clear cleared;
         uint32_t constants = 0;  // (a draw's) in `constants`
         uint64_t key = 0;        // (a draw's) its kind: draw_key
+        KeptList list;           // (a draw's) the kept list it is drawn by (Draw::kept_indices), if any: its place stays as it is until the flip
     };
     std::vector<Item> items;  // (kept between frames, `count` of them this one's: the draws' vectors keep their storage)
     size_t count = 0;
@@ -4980,6 +5063,7 @@ void record_draw(const Draw& d, const qilin::rt::TranslatedShader& vs, const qil
     item->clear = false;
     item->draw = d;
     item->draw.vertex_constants = nullptr;  // (given at its replay)
+    if (d.kept_indices) item->list = *d.kept_indices;
     if (d.fragment_program.empty()) {
         // (Its own copy, for the replay: the game may change it by then.)
         const uint8_t* const program = guest_memory() + d.fragment_address;
@@ -4992,16 +5076,19 @@ void record_draw(const Draw& d, const qilin::rt::TranslatedShader& vs, const qil
     const auto copy = [&](FrameRecord::Constants& c, uint32_t from, uint32_t to) {
         if (from < to) std::memcpy(c.values.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16);
     };
+    const std::array<uint64_t, 8>& read = g_renderer->last_constants_read->mask;  // (the program's, just found: vertex_shader)
     if (f.constant_count == 0 || f.version != d.constants_version) {
         if (f.constant_count == f.constants.size()) f.constants.emplace_back();
         FrameRecord::Constants& c = f.constants[f.constant_count++];
         c.first = first, c.end = std::max(first, end);
         copy(c, first, end);
+        c.read = read;
         f.version = d.constants_version;
     } else if (FrameRecord::Constants& c = f.constants[f.constant_count - 1]; first < end) {
         if (c.first >= c.end) c.first = first, c.end = end, copy(c, first, end);
         if (first < c.first) copy(c, first, c.first), c.first = first;
         if (end > c.end) copy(c, c.end, end), c.end = end;
+        for (size_t i = 0; i < read.size(); ++i) c.read[i] |= read[i];
     }
     item->constants = static_cast<uint32_t>(f.constant_count - 1);
 }
@@ -5056,15 +5143,60 @@ bool match_replay_draws(Renderer& r) {
     return true;
 }
 
-void replay_frame(Renderer& r, float phase) {
+// `count` numbers, each that differs this far from its last frame's value to this one's. (What stands still stays exactly, an
+// infinity too; std::lerp's checks can't be made vectors of.)
+void blend_numbers(float* out, const float* was, const float* is, size_t count, float phase) {
+    for (size_t i = 0; i < count; ++i) {
+        const float between = was[i] + (is[i] - was[i]) * phase;
+        out[i] = is[i] != was[i] ? between : is[i];
+    }
+}
+
+// A pair's constants at a phase (those its draws read), and where they are: in `halfway`, or this frame's own where nothing is their counterpart.
+const float* blend_constants(Renderer& r, Renderer::Replay::Pair& p, float phase, std::array<float, kVertexConstants * 4>& halfway) {
+    const FrameRecord::Constants& a = g_records[g_record_now].constants[p.ours];
+    if (p.theirs < 0) return a.values.data();
+    const FrameRecord::Constants& b = g_records[g_record_now ^ 1].constants[static_cast<size_t>(p.theirs)];
+    for (uint32_t word = 0; word < a.read.size(); ++word)
+        for (uint64_t left = a.read[word]; left;) {
+            const auto from = static_cast<uint32_t>(std::countr_zero(left)), run = static_cast<uint32_t>(std::countr_one(left >> from));
+            left = from + run < 64 ? left & (~uint64_t{0} << (from + run)) : 0;
+            const uint32_t first = word * 64 + from, end = first + run;
+            const uint32_t both = std::clamp(b.first, first, end), alone = std::clamp(b.end, both, end);  // (with a counterpart)
+            std::copy(a.values.begin() + 4 * first, a.values.begin() + 4 * both, halfway.begin() + 4 * first);
+            blend_numbers(halfway.data() + 4 * both, b.values.data() + 4 * both, a.values.data() + 4 * both, size_t{alone - both} * 4, phase);
+            std::copy(a.values.begin() + 4 * alone, a.values.begin() + 4 * end, halfway.begin() + 4 * alone);
+        }
+    // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
+    for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
+        if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end || !(a.read[0] >> c & 15)) continue;
+        const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
+        Turn turn;
+        if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn)) continue;
+        if (p.within < 0) p.within = origin_within(*p.draw) ? 1 : 0;
+        if (!p.within) break;
+        turn_at(was, is, turn, phase, halfway.data() + 4 * c);
+        ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
+    }
+    return halfway.data();
+}
+
+// `others_follow`: the flip has more pictures in between after this one (Renderer::Replay).
+void replay_frame(Renderer& r, float phase, bool others_follow) {
     FrameRecord& now = g_records[g_record_now];
-    const FrameRecord& before = g_records[g_record_now ^ 1];
     const auto& match = r.replay_matches;
     r.replaying = true;
     ++r.replays;
+    Renderer::Replay& noted = r.replay;
+    // (A development aid for comparing pictures and times: RR7_REPLAY_AGAIN=0 records each picture in between.)
+    const char* const again = std::getenv("RR7_REPLAY_AGAIN");
+    noted.noting = others_follow && !r.recording && !r.care && !(again && *again == '0'), noted.whole = false;
+    noted.pairs.clear(), noted.blocks.clear(), noted.pieces.clear(), noted.surfaces.clear();
+    noted.batch = r.flushes, noted.images_gone = r.images_gone;
     // The constants a draw is given: blended at this phase when the source versions differ from the draw before's (each
     // pair its own version, past any the game's can reach, so the renderer copies them again only then).
     static std::array<float, kVertexConstants * 4> halfway;
+    const float* blended = nullptr;
     static uint64_t versions = 0;
     int64_t last_ours = -1, last_theirs = -2;
     for (uint32_t i = 0; i < now.count && !r.no_between; ++i) {
@@ -5074,35 +5206,93 @@ void replay_frame(Renderer& r, float phase) {
             continue;
         }
         Draw& d = item.draw;
-        const FrameRecord::Constants& a = now.constants[item.constants];
-        const int64_t theirs_at = match[i] < 0 ? int64_t{-1} : int64_t{before.items[static_cast<size_t>(match[i])].constants};
+        const int64_t theirs_at = match[i] < 0 ? int64_t{-1} : int64_t{g_records[g_record_now ^ 1].items[static_cast<size_t>(match[i])].constants};
         if (static_cast<int64_t>(item.constants) != last_ours || theirs_at != last_theirs) {
             last_ours = item.constants, last_theirs = theirs_at, ++versions;
-            if (theirs_at >= 0) {
-                const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
-                for (uint32_t c = a.first; c < a.end; ++c)
-                    for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
-                        halfway[k] = c >= b.first && c < b.end && a.values[k] != b.values[k] ? b.values[k] + (a.values[k] - b.values[k]) * phase : a.values[k];  // (what stands still stays exactly, an infinity too; std::lerp's checks can't be made vectors of)
-                // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
-                bool checked_origin = false;
-                for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
-                    if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end) continue;
-                    const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
-                    Turn turn;
-                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn)) continue;
-                    if (!checked_origin && !origin_within(d)) break;
-                    checked_origin = true;
-                    turn_at(was, is, turn, phase, halfway.data() + 4 * c);
-                    ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
-                }
-            }
+            noted.pairs.push_back({item.constants, theirs_at, &d});
+            blended = blend_constants(r, noted.pairs.back(), phase, halfway);
         }
-        d.vertex_constants = theirs_at >= 0 ? halfway.data() : a.values.data();
+        d.vertex_constants = blended;
         d.constants_version = (uint64_t{1} << 63) | versions;
+        if (d.kept_indices) d.kept_indices = &item.list;
         renderer_draw(d);
     }
+    if (noted.noting && r.recording && r.flushes == noted.batch && r.images_gone == noted.images_gone) {
+        noted.whole = true;
+        for (SurfaceEntry* s : r.relaid) noted.surfaces.push_back({s, s->submitted, s->layout});
+        for (SurfaceEntry* s : r.touched)
+            if (!s->relaid) noted.surfaces.push_back({s, s->layout, s->layout});
+    }
     renderer_flush("an interpolated frame");
+    noted.noting = false;
     r.replaying = false;
+}
+
+// A flip's next picture in between, at `phase`, by the first one's commands done again with this phase's constants (Renderer::
+// Replay): false where they can't be, and it is drawn as the first was. `n`: the how manieth such picture of this flip.
+bool replay_again(Renderer& r, float phase, size_t n) {
+    Renderer::Replay& p = r.replay;
+    Renderer::Batch& b = r.batches[p.batch % kBatchesInFlight];
+    if (!p.whole || r.no_between || r.recording || r.flushes != p.batch + 1 || r.images_gone != p.images_gone || b.number != p.batch || n >= b.again.size()) return false;
+    Renderer::Batch::Again& again = b.again[n];
+    VkDeviceSize bytes = 0;
+    for (const Renderer::Replay::Piece& piece : p.pieces) bytes += (piece.used + 15) & ~VkDeviceSize{15};
+    const VkDeviceSize from = (r.arena_used + 15) & ~VkDeviceSize{15};
+    if (again.submitted || from + bytes > b.arena.size) return false;
+    r.arena_used = from + bytes;
+    static std::vector<VkBufferCopy> copies;  // (kept between pictures: only the RSX's thread draws)
+    copies.clear();
+    VkDeviceSize next = from;
+    for (const Renderer::Replay::Piece& piece : p.pieces) copies.push_back({next, piece.at, piece.used}), next += (piece.used + 15) & ~VkDeviceSize{15};
+    static std::array<float, kVertexConstants * 4> halfway;
+    const float* blended = nullptr;
+    uint32_t last = UINT32_MAX;
+    for (const Renderer::Replay::Block& block : p.blocks) {
+        if (block.pair != last) blended = blend_constants(r, p.pairs[block.pair], phase, halfway), last = block.pair;
+        for (uint32_t i = 0; i < block.read.count; ++i) {
+            const auto [first, end] = block.read.runs[i];
+            const VkDeviceSize place = block.at + VkDeviceSize{first} * 16 - copies[block.piece].dstOffset;
+            std::memcpy(static_cast<uint8_t*>(b.arena.mapped) + copies[block.piece].srcOffset + place, blended + 4 * first, size_t{end - first} * 16);
+        }
+    }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    host::check(vkBeginCommandBuffer(again.before, &begin), "vkBeginCommandBuffer");
+    const auto wait = [&](VkPipelineStageFlags2 src, VkAccessFlags2 wrote, VkPipelineStageFlags2 dst, VkAccessFlags2 then) {
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = src, barrier.srcAccessMask = wrote, barrier.dstStageMask = dst, barrier.dstAccessMask = then;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = 1, dependency.pMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(again.before, &dependency);
+    };
+    constexpr VkPipelineStageFlags2 kVertices = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, kCopies = VK_PIPELINE_STAGE_2_COPY_BIT;
+    if (!copies.empty()) {
+        // (The picture before read them there, or a copy put them there that nothing read.)
+        wait(kVertices | kCopies, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCopies, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBuffer(again.before, b.arena.buffer, b.arena.buffer, static_cast<uint32_t>(copies.size()), copies.data());
+        wait(kCopies, VK_ACCESS_2_TRANSFER_WRITE_BIT, kVertices, VK_ACCESS_2_UNIFORM_READ_BIT);
+    }
+    // (A write-back on another thread leaves a surface in the layout it says, under this lock.)
+    const std::lock_guard pending_lock(g_pending_mutex);
+    Barriers back(again.before);
+    for (const Renderer::Replay::Surface& s : p.surfaces)
+        if (s.entry->submitted != s.begun) back.add(s.entry->image.image, s.entry->submitted, s.begun, s.entry->submitted, aspects(*s.entry), s.entry->layer);
+    back.give();
+    host::check(vkEndCommandBuffer(again.before), "vkEndCommandBuffer");
+    const VkCommandBuffer buffers[2] = {again.before, b.cmd};
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 2, submit.pCommandBuffers = buffers;
+    {
+        const std::lock_guard lock(*r.queue);
+        renderer_submit(r, submit, again.fence, "a picture in between drawn again");
+    }
+    again.submitted = true;
+    for (const Renderer::Replay::Surface& s : p.surfaces) {
+        s.entry->layout = s.entry->submitted = s.ended;
+        if (s.entry->shadow) ++s.entry->version;
+    }
+    ++r.replayed_again;
+    return true;
 }
 
 SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) {
@@ -6015,6 +6205,7 @@ static void draw_now(const Draw& d) {
         uint32_t unit = 0;
         CachedTexture* cached = nullptr;
         bool decode = false;  // its texels changed (or are new): decoded, and uploaded in this draw
+        bool fresh = false;   // ...its own image not sampled earlier in the batch
         bool ahead = false;   // ...and its image not used earlier in the batch: uploaded ahead of the batch's draws
         // The colour surfaces the renderer holds whose pixels the texture is (texture_surface_faces: one, or a cube map's
         // six faces): copied from their images on the GPU, not read from guest memory (where they may not be yet); `copy`
@@ -6415,6 +6606,7 @@ static void draw_now(const Draw& d) {
         vertex_bytes += reads[attributes++].bytes;
     }
     VkDeviceSize needed = r.align * 8 + vertex_bytes + index_list.size() * 4 + kVertexConstants * 16 + r.fragment_range;
+    if (r.replay.noting) needed += kReplayPiece + r.align;
     if (scene && three_d) needed += kVertexConstants * 16 + r.align;  // (FSR 3: the last frame's constants, if it moved)
     for (const Upload& up : uploads) needed += up.decode ? (up.from_shadow ? up.part.bytes : up.texels.bytes) + r.align : 0;
     begin_batch(r, false);  // (the packs updated above, before the replacements were taken)
@@ -6452,7 +6644,12 @@ static void draw_now(const Draw& d) {
     }
     // (Used in the batch this draw is in, if one of those flushes began another: so that a later draw in it decoding one
     // again doesn't upload it ahead of this one.)
-    for (const Upload& up : uploads) up.cached->used = r.flushes;
+    for (Upload& up : uploads) {
+        up.cached->used = r.flushes;
+        if (up.direct) continue;  // (its surface's image, not its own)
+        up.fresh = up.cached->sampled_batch != r.flushes;
+        up.cached->sampled_batch = r.flushes;
+    }
     VkCommandBuffer cmd = r.cmd;
     lap(DrawStep::room);
 
@@ -6516,8 +6713,7 @@ static void draw_now(const Draw& d) {
     if (list) {
         add_draw_stat(g_stats.kept_lists, 1);
     } else if (!index_list.empty()) {
-        if (d.index_array.count >= kFewestKeptIndices && provoking == Provoking::any && !d.logged && !r.replaying && keep_vertices() &&
-            between_hz(r) <= 60.5)
+        if (d.index_array.count >= kFewestKeptIndices && provoking == Provoking::any && !d.logged && !r.replaying && keep_vertices())
             list = keep_list(r, d, *assembly, index_list, index_type);
         if (!list) {
             index_at = arena_take_indices(r, index_list.size() * index_bytes);
@@ -6570,7 +6766,7 @@ static void draw_now(const Draw& d) {
             }
             if (!blocks.insert(h).second) g_frame_counts.constants_earlier += kTimedDraws;
         }
-        r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{block.first()} * 16, VkDeviceSize{block.end()} * 16, VkDeviceSize{block.constants()} * 16);
+        r.constants_at = r.replay.noting ? arena_take_replay_block(r, block) : arena_take_block(r, kVertexConstants * 16, VkDeviceSize{block.first()} * 16, VkDeviceSize{block.end()} * 16, VkDeviceSize{block.constants()} * 16);
         for (uint32_t i = 0; i < block.count; ++i) {
             const auto [from, to] = block.runs[i];
             std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, size_t{to - from} * 16);
@@ -6661,6 +6857,9 @@ static void draw_now(const Draw& d) {
             if (up.faces) {
                 // The surfaces' images into the texture's, a face (a layer) each.
                 if (!up.copy) continue;
+                // (Sampled before in this batch as another wrote it: done again, those draws would find this copy.)
+                if (!up.fresh && up.cached->written_batch != r.flushes) r.replay.noting = false;
+                up.cached->written_batch = r.flushes;
                 if (parts_timed()) note_surface_copy(r, *up.cached, up.why, *up.surfaces[0], up.texels.width, up.texels.height, up.faces, target);
                 // (One barrier before the faces' copies and one after.)
                 ready.add(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -6739,6 +6938,7 @@ static void draw_now(const Draw& d) {
             if (up.ahead) {
                 r.ahead.push_back({image.image, was, first_region, region_count});
             } else {
+                r.replay.noting = false;  // (likewise)
                 ready.add(image.image, was, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), ready.give();
                 vkCmdCopyBufferToImage(cmd, r.arena.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(region_count), levels);
                 ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7387,7 +7587,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     if (samples.count != 0 || !(cadence_hz > 60.5)) r.replay_matched = matched;
     for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];
-        replay_frame(r, phase);
+        if (i == 0 || !replay_again(r, phase, i - 1)) replay_frame(r, phase, i == 0 && samples.count > 1);
         if (r.no_between || r.scale_short) {  // (a part of it found no memory: never shown)
             r.replay_matched = false;
             break;

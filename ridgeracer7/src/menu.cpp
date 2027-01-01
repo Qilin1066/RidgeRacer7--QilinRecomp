@@ -1364,7 +1364,7 @@ void Menu::second_player_settings() {
     static constexpr const char* kSecond[] = {"None: every controller is player one's", "The second controller to press a button",
                                               "The first controller (player one on the keyboard)"};
     const auto now = static_cast<size_t>(s_.second_player);
-    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x * 0.6f, ImGui::GetFontSize() * 26.0f));
+    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x * 0.6f, ImGui::GetFontSize() * 40.0f));
     if (ImGui::BeginCombo("Second player", kSecond[now])) {
         for (size_t i = 0; i < std::size(kSecond); ++i)
             if (ImGui::Selectable(kSecond[i], i == now)) s_.second_player = static_cast<SecondPlayer>(i);

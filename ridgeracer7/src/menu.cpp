@@ -247,7 +247,7 @@ ShownPads shown_pads(const host::Display& display) {
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, std::mutex& queue)
-    : display_(display), s_(settings), folder_(std::move(folder)), menu_pads_(std::make_unique<MenuPads>()), queue_(queue) {
+    : menu_pads_(std::make_unique<MenuPads>()), display_(display), s_(settings), folder_(std::move(folder)), queue_(queue) {
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
     IMGUI_CHECKVERSION();

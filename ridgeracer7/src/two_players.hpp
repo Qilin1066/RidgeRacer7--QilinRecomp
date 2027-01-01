@@ -37,8 +37,8 @@ inline PlayersPads players_pads(const PadState& one, const PadState& two, bool s
     out.first.digital1 |= two.digital1, out.first.digital2 |= two.digital2;
     for (size_t i = 0; i < std::size(out.first.pressure); ++i) out.first.pressure[i] = std::max(out.first.pressure[i], two.pressure[i]);
     const auto stick = [](uint16_t& x, uint16_t& y, uint16_t other_x, uint16_t other_y) {
-        const auto far = [](int h, int v) { return (h - 128) * (h - 128) + (v - 128) * (v - 128); };
-        if (far(other_x, other_y) > far(x, y)) x = other_x, y = other_y;
+        const auto pushed = [](int h, int v) { return (h - 128) * (h - 128) + (v - 128) * (v - 128); };
+        if (pushed(other_x, other_y) > pushed(x, y)) x = other_x, y = other_y;
     };
     stick(out.first.left_x, out.first.left_y, two.left_x, two.left_y);
     stick(out.first.right_x, out.first.right_y, two.right_x, two.right_y);

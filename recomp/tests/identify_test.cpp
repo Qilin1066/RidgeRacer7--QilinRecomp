@@ -2,6 +2,7 @@
 // decrypted program or the fonts missing, another game, another version, another program, and what can't be read. No
 // game files are needed: the tests give a supported build of their own, hashed from the synthetic files.
 // `qilin_identify_test --qilin <qilin>` runs the real qilin instead, on a game folder whose name no ANSI code page holds.
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>

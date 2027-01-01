@@ -96,6 +96,24 @@ class ValidationInputsTest(unittest.TestCase):
         parsed, _ = validate_shaders.shader_modules(declarations + module("1v12") + row("0") + row("1", "1v12"))
         self.assertEqual(set(parsed), {"0", "1", "1v12"})
 
+    def test_shader_words_written_as_string_literals_are_read(self):
+        # As lift_files.cpp's spirv_definition writes them: an array's last byte is its literal's own closing zero.
+        def module(literals, sizes, words=2):
+            members = " ".join(f"char p{i}[{size}];" for i, size in enumerate(sizes))
+            return (f"const union {{ struct {{ {members} }} bytes; uint32_t words[{words}]; }} kSpirv0 = {{{{\n    {literals}}}}};\n"
+                    "    {0x0000000000000001ull, true, 0x00000100u, kSpirv0.words, 2, {kSpirv0.words, nullptr}},\n")
+
+        for literals, sizes in ((r'"\3\2#\7}8\1"', [8]), (r'"\3\2#\7"' + '\n    ' + r'"}8\1"', [8]), (r'"\3\2#\7}8\001"', [8])):
+            with self.subTest(text=literals):
+                parsed, rows = validate_shaders.shader_modules(module(literals, sizes))
+                self.assertEqual(parsed, {"0": "0x07230203u,0x0001387du,"})
+                self.assertEqual(len(rows), 1)
+        parsed, _ = validate_shaders.shader_modules(module(r'"ab",' + '\n    ' + r'"\1\2\3\4"', [3, 5]))
+        self.assertEqual(parsed, {"0": "0x01006261u,0x00040302u,"})
+        for malformed in (module(r'"\3\2#\7}8\1"', [7]), module(r'"\3\2#\7}8\1"', [8], 3), module(r'"\3\2#\7}8\9"', [8])):
+            with self.subTest(text=malformed), self.assertRaises(ValueError):
+                validate_shaders.shader_modules(malformed)
+
     def test_ndk_revision_matches_one_complete_property(self):
         script = Path(__file__).resolve().parents[1] / "player-kit" / "package-android.py"
         revision = runpy.run_path(str(script))["ndk_revision"]

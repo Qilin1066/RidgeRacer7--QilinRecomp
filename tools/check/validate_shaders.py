@@ -22,10 +22,34 @@ import subprocess
 import sys
 
 
+def literal_bytes(text):
+    """The bytes of C string literals side by side: printable characters as they are, the rest in octal."""
+    if not re.fullmatch(r'\s*(?:"(?:[^"\\\n]|\\[0-7]{1,3})*"\s*)+', text):
+        raise ValueError("malformed string literals")
+    out = bytearray()
+    for piece in re.findall(r'"([^"]*)"', text):
+        for octal, plain in re.findall(r"\\([0-7]{1,3})|([^\\])", piece):
+            out.append(int(octal, 8) if octal else ord(plain))
+    return bytes(out)
+
+
+def literal_module(name, members, count, body):
+    """A module as the lift writes it (lift_files.cpp's spirv_definition): arrays of bytes, each ending in its literal's own zero."""
+    sizes = [int(size) for size in re.findall(r"char p\d+\[(\d+)\];", members)]
+    arrays = re.split(r'(?<="),', body)
+    data = b"".join(literal_bytes(array) + b"\0" for array in arrays)
+    if len(arrays) != len(sizes) or [len(literal_bytes(array)) + 1 for array in arrays] != sizes or len(data) != 4 * int(count):
+        raise ValueError(f"kSpirv{name}'s literals don't have the sizes it gives")
+    return "".join(f"0x{word:08x}u," for word in struct.unpack(f"<{count}I", data))
+
+
 def shader_modules(text):
     entries = re.findall(r"const uint32_t kSpirv(\d+(?:v\d+)?)\[\] = \{([^}]*)\};", text)
+    entries += [(name, literal_module(name, members, count, body)) for members, count, name, body in
+                re.findall(r'const union \{ struct \{([^}]*)\} bytes; uint32_t words\[(\d+)\]; \} kSpirv(\d+(?:v\d+)?) = '
+                           r'\{\{((?:\s*"(?:[^"\\\n]|\\[0-7]{1,3})*",?)+)\}\};', text)]
     modules = dict(entries)
-    table = re.findall(r"\{0x([0-9a-f]{16})ull, (true|false), 0x([0-9a-f]{8})u, kSpirv(\d+),([^\n]*)", text)
+    table = re.findall(r"\{0x([0-9a-f]{16})ull, (true|false), 0x([0-9a-f]{8})u, kSpirv(\d+)(?:\.words)?,([^\n]*)", text)
     rows = [row[:4] for row in table]
     indices = {index for _, _, _, index in rows}
     plain = {key for key in modules if "v" not in key}

@@ -76,7 +76,7 @@ bool g_installed = false;
 bool g_begins_known = false;  // the system says where a function's code begins (function_begin), as the table does
 
 // Where the function begins that a host address is in, by its unwinding data; 0 where it has none (a small function that
-// calls nothing may have none on Windows), or the system can't say.
+// calls nothing may have none on Windows), or the system can't say (Apple's).
 uintptr_t function_begin(uintptr_t address) {
 #if defined(_WIN32)
     DWORD64 image = 0;
@@ -90,8 +90,13 @@ uintptr_t function_begin(uintptr_t address) {
     }
 #endif
     return entry ? static_cast<uintptr_t>(image + entry->BeginAddress) : 0;
+#elif defined(__APPLE__)
+    // (Its linker folds neighbouring functions with the same unwinding into one entry: it would name the first of them.)
+    (void)address;
+    return 0;
 #else
-    return reinterpret_cast<uintptr_t>(_Unwind_FindEnclosingFunction(reinterpret_cast<void*>(address)));
+    // (One further on: GCC's looks a byte before, for return addresses; LLVM's, of Android, at the address itself.)
+    return reinterpret_cast<uintptr_t>(_Unwind_FindEnclosingFunction(reinterpret_cast<void*>(address + 1)));
 #endif
 }
 

@@ -332,6 +332,7 @@ void begin_end(int code) {
     bool soon = false;
     (void)qilin::host::quit_requested(&soon);
     (void)code, (void)soon;
+    set_audio_volume(0, true);  // (the game's music went on with no window to it, for as long as the last files took)
 #if !defined(QILIN_PGO_GENERATE)  // (a profiling build's counts, and a trace, take what they take)
     if (!trace::on()) end_within(std::chrono::milliseconds(soon || g_little_time ? 4500 : 20000), code);
 #endif

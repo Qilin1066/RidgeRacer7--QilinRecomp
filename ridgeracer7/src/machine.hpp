@@ -235,6 +235,7 @@ void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> op
 // The sound's loudness, 0 to 100%, or silent (the settings' volume, and mute_unfocused): any thread; the mixer takes it
 // up before its next block.
 void set_audio_volume(unsigned percent, bool muted);
+bool audio_muted();
 // Both sides to both ears, loud moments quieter and quiet ones louder, and the sides' balance, -100 (left) to 100.
 void set_audio_shape(bool mono, bool night, int balance);
 // Sound kept queued for the device beyond the usual, 0 to 100 ms (the settings' extra_latency): any thread, at any time.

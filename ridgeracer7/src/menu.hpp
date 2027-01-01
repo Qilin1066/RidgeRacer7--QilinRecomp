@@ -83,6 +83,7 @@ public:
     void look_for_deletion();
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
     void notify(const std::string& text, uint64_t ms = 20000);
+    void unsay(const std::string& text);  // (that notice alone)
     // Why the game stands still, beside that until the next call; "": it goes on.
     void pause_note(const std::string& why);
     // The game is drawn more carefully than usual after its graphics driver stopped (graphics_care.hpp): the Display page says so,

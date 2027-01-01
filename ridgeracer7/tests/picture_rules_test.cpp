@@ -166,6 +166,11 @@ void banner() {
     check(std::string(b.note(5000)) == "the save wasn't written" && !*b.paused() && b.any(5000) && !b.any(21'000), "the game goes on: the word is there for its time");
     b.pause("paused");
     check(b.any(uint64_t{1} << 50), "a pause is said for as long as it lasts");
+    b.pause("");
+    b.say("it stands still", 1000, 600'000), b.say("the save wasn't written", 2000, 20'000), b.unsay("it stands still");
+    check(std::string(b.note(5000)) == "the save wasn't written", "a word that is over takes no other with it");
+    b.say("it stands still", 6000, 600'000), b.unsay("it stands still");
+    check(!b.any(7000), "and goes itself");
 }
 
 // The camera's movement from a still thing's matrices: a point of the road seen by the camera of one frame and of the next.

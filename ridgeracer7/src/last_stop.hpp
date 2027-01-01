@@ -107,6 +107,28 @@ inline LogEnd log_end(const std::filesystem::path& log) {
     return end_of_it;
 }
 
+// A start that finds the data folder taken: the last run may be at its last files still (LogEnd::ending). `lock` tries for
+// about a second; `show` is called each second from the third on, and says false where the player gave up.
+enum class Restart {
+    had,           // the folder is ours
+    running,       // another copy has it, and isn't ending
+    leave,         // given up, or another start was waiting too and had it first: the game is coming, nothing to say
+    still_ending,  // it takes longer than any end may
+};
+template <class Lock, class End, class Show>
+Restart take_over(Lock lock, End end, Show show, int most = 33) {
+    bool was_ending = false;
+    for (int second = 1;; ++second) {
+        if (lock()) return Restart::had;
+        const LogEnd now = end();
+        if (now == LogEnd::ending) was_ending = true;
+        else if (was_ending && now == LogEnd::cut) return Restart::leave;  // (a new run's log: it has begun and not ended)
+        if (second >= 3 && !was_ending) return Restart::running;
+        if (second >= most) return Restart::still_ending;
+        if (second >= 3 && !show()) return Restart::leave;
+    }
+}
+
 // Whether a stop was shown to the player as it came (report.cpp says so under it, where the system shows it only for some).
 inline bool stop_was_shown(const std::filesystem::path& log) {
     const auto lines = stop_report(log);

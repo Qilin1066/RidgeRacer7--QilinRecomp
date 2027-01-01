@@ -27,6 +27,9 @@ void end_within(std::chrono::milliseconds limit, int code, std::chrono::millisec
         std::thread([=] {
             std::this_thread::sleep_for(limit);
             const bool files = qilin::host::settle_writes(for_files);
+            // (A stop being reported, its box perhaps before the player: waited for as a second thread's stop is, which then ends
+            // the process itself.)
+            (void)qilin::rt::begin_stop();
             // (crash_line: it waits neither for the log's thread nor for a line being written.)
             qilin::rt::crash_line("the end took longer than %lld s (a graphics driver that no longer answers?): ended anyway%s", static_cast<long long>(limit.count() / 1000),
                                   files ? "" : "; a file was still being written");

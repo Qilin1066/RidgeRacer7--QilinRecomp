@@ -14,6 +14,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <tuple>
 #include <thread>
 
 #include "last_stop.hpp"
@@ -561,6 +562,25 @@ int main() {
             check(std::filesystem::last_write_time(dir / "crash.log") == std::filesystem::last_write_time(dir / "a.log") && log_time(dir / "crash.log").starts_with("20"), "with its time");
             // A run that ended without a word is told from one that ended as asked, with a stop, or is still at its last files.
             {
+                {
+                    // A start during the last run's end: as it is each second, who has the folder and what the log says.
+                    const auto start = [](std::string_view ends, size_t free_at, size_t given_up_at = 99) {
+                        size_t second = 0, shown = 0;
+                        const Restart is = take_over([&] { return ++second == free_at; },
+                                                     [&] {
+                                                         const char at = ends[std::min(second, ends.size()) - 1];
+                                                         return at == 'e' ? LogEnd::ending : at == 'r' ? LogEnd::cut : at == 'n' ? LogEnd::none : LogEnd::asked;
+                                                     },
+                                                     [&] { return ++shown < given_up_at; });
+                        return std::tuple(is, second, shown);
+                    };
+                    check(start("e", 2) == std::tuple(Restart::had, size_t{2}, size_t{0}), "a short end: nothing to see");
+                    check(start("eeeeea", 9) == std::tuple(Restart::had, size_t{9}, size_t{6}), "a long one is shown from the third second");
+                    check(start("r", 99) == std::tuple(Restart::running, size_t{3}, size_t{0}), "a game that runs is said to");
+                    check(start("eeeenr", 99) == std::tuple(Restart::leave, size_t{6}, size_t{3}), "another start had it first: left without a word");
+                    check(start("e", 99, 4) == std::tuple(Restart::leave, size_t{6}, size_t{4}), "given up by the player");
+                    check(std::get<0>(start("e", 99)) == Restart::still_ending, "not for ever");
+                }
                 const auto log = [&](const char* name, std::string_view written) { std::ofstream(dir / name, std::ios::binary) << written; return dir / name; };
                 const std::string first = "Ridge Racer 7 QilinRecomp 0.20.0 (Windows x86-64)\n";
                 const auto cut = log("cut.log", first + "[   1.234] flip 600: 1280x720\r\n[  12.345] watchdog: the game has shown no new frame for 10 s\n");

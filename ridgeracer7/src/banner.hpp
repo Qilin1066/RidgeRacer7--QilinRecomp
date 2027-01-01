@@ -11,6 +11,10 @@ namespace rr7 {
 class Banner {
 public:
     void say(std::string text, uint64_t now_ms, uint64_t ms) { note_ = std::move(text), until_ = now_ms + ms; }
+    // `text` is over, if it is what stands there: another said since stays.
+    void unsay(const std::string& text) {
+        if (note_ == text) until_ = 0;
+    }
     // Until the next: "" for a game that goes on.
     void pause(std::string why) { pause_ = std::move(why); }
     // "" for none, now.

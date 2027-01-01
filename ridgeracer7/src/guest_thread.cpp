@@ -93,10 +93,10 @@ GuestThread::GuestThread(std::function<void()> fn) {
     if (!start(std::move(fn), 21, error)) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(error));
 }
 
-GuestThread GuestThread::if_given(std::function<void()> fn, int tries) {
+GuestThread GuestThread::if_given(std::function<void()> fn, int tries, int* why) {
     GuestThread thread;
     int error = 0;
-    (void)thread.start(std::move(fn), tries, error);
+    if (!thread.start(std::move(fn), tries, error) && why) *why = error;
     return thread;
 }
 

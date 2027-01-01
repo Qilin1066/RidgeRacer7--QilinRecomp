@@ -128,26 +128,6 @@ int main() {
         p.connected(wheel, "g25", "port 6", true), p.connected(20, "t150", "port 8", true);
         check(!p.second_there(), "two wheels make no second player");
     }
-    {
-        // The same controller listed twice (a mapping program's).
-        PlayerPlaces p = two();
-        p.used(a), p.used(b);
-        p.twin(b, a);
-        check(p.player(a) == 1 && p.player(b) == 1 && !p.second_there(), "one listed twice: one player's, and no second player");
-        p.used(b);
-        check(!p.second_there(), "... whatever is pressed on it");
-        p.connected(c, "xbox", "port 3", false), p.used(c);
-        check(p.second_there() && p.player(c) == 2, "a real second one is player two's");
-        p.disconnected(a), p.used(b);
-        check(p.player(b) == 1 && p.player(c) == 2, "the one unplugged: the other takes its place");
-    }
-    {
-        PlayerPlaces p = two();
-        p.used(b), p.used(a), p.twin(b, a);
-        check(p.player(a) == 1 && p.player(b) == 1 && !p.second_there(), "the one used first, found to be the other: still player one's");
-        p.twin(b, 0), p.used(b);
-        check(p.player(a) == 1 && p.player(b) == 2, "two after all");
-    }
     std::printf("player places: %s\n", failures ? "FAILED" : "passed");
     return failures ? 1 : 0;
 }

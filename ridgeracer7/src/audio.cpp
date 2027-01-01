@@ -262,16 +262,18 @@ void mixer() {
     audio::Joined joined;
     // The test sound while the game is paused: nothing else plays, and the card's queue alone sets the pace.
     const auto play_held_test = [&] {
-        const int64_t give_up = now_ns() + 3'000'000'000;  // (on a device that won't open)
+        int64_t give_up = now_ns() + 3'000'000'000;  // (on a device that won't open, or takes nothing more)
         for (bool first = true; test.playing() && pause_requested();) {
             take_settings();
             const auto queued = out->queue_depth();
-            if (!queued || out->changing()) {
-                if (now_ns() > give_up) return test.stop();
-                out->put(nullptr, 0);
-                first = true;
-            }
-            if (!queued || out->changing() || static_cast<double>(*queued) >= config.target_frames) {
+            const bool opening = !queued || out->changing();
+            if (opening) first = true;
+            if (opening || static_cast<double>(*queued) >= config.target_frames) {
+                if (now_ns() > give_up) {
+                    test.stop();
+                    break;
+                }
+                out->put(nullptr, 0);  // (which also sees that the device has stopped, and opens another)
                 qilin::host::sleep_precisely_until(Clock::now() + std::chrono::milliseconds(3));
                 continue;
             }
@@ -279,6 +281,7 @@ void mixer() {
             test.add(samples.data(), kBlockSamples);
             out->put(samples.data(), kBlockSamples, first ? static_cast<size_t>(config.target_frames) : 0);
             first = false;
+            give_up = now_ns() + 6'000'000'000;  // (a device that stopped is known after 2.5 seconds, and another opened)
         }
         out->fade_out();
     };

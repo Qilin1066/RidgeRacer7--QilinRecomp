@@ -338,6 +338,7 @@ struct Display::Impl {
         uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
         PadsHeld now;            // what it does as of the last poll (player_pads)
         uint64_t used_at = 0;    // SDL's ticks: when it last did anything
+        std::optional<std::array<float, 3>> driven;  // a wheel's turn and pedals, as of when they last counted as used
         BatteryWatch battery;
         bool on_battery = false;
         int charge = -1;  // the battery's, in percent
@@ -1743,6 +1744,13 @@ bool Display::poll() {
         // (A stick out of its dead zone is a player at it too; a wheel that rests a little to one side isn't.)
         if (used || (!pad.wheel && (now.left_x != 0 || now.left_y != 0 || now.right_x != 0 || now.right_y != 0)))
             pad.used_at = std::max<uint64_t>(now_ms, 1), d.last_used = pad.id;
+        // (One that is turned, or its pedals moved, is being driven, if by less than that: pulled out, it is missed.)
+        if (pad.wheel) {
+            const std::array<float, 3> driven{now.left_x, now.gas, now.brake};
+            const auto moved = [&](size_t i) { return std::fabs(driven[i] - (*pad.driven)[i]) > 0.05f; };
+            if (!pad.driven) pad.driven = driven;
+            else if (moved(0) || moved(1) || moved(2)) pad.driven = driven, pad.used_at = std::max<uint64_t>(now_ms, 1);
+        }
         // (Of one in use: a spare's battery is nobody's business now.)
         if (pad.used_at == std::max<uint64_t>(now_ms, 1) && pad.battery.low(pad.on_battery, pad.charge)) {
             const char* const name = SDL_GetGamepadName(p);

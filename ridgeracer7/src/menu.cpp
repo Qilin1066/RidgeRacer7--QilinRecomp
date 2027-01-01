@@ -1964,7 +1964,7 @@ void Menu::pedals() {
         case Step::let_go: words = "Press every pedal once, then let go of them all."; break;
         case Step::gas: words = "Press the accelerator all the way."; break;
         case Step::gas_off: words = "Let go of it."; break;
-        case Step::brake: words = "Press the brake all the way."; break;
+        case Step::brake: words = "Press the brake all the way, then let go of it."; break;
         case Step::done:
             s_.wheel_pedals = display_.learnt_pedals();
             display_.learn_pedals(false);

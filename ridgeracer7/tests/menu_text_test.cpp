@@ -312,6 +312,7 @@ void test_messages() {
     check(qilin::widgets::named("#").starts_with("# ##"), "a key called # has its name on its button");
     is("Screenshot: C:/Bilder/1.png", "Bildschirmfoto: C:/Bilder/1.png");
     is("Captured for a report: C:/x", "Für einen Bericht aufgezeichnet: C:/x");
+    is("RACE, found in RPCS3, saved 2026-12-22 18:04:05", "RACE, in RPCS3 gefunden, gespeichert 2026-12-22 18:04:05");
     is("F1 or Esc (controller: Back + Start): settings.\nAccelerate: Cross (key Z), brake: Square (no key) (the game's controller configuration A)",
        "F1 oder Esc (Controller: Back + Start): Einstellungen.\nGas: Kreuz (Taste Z), Bremse: Quadrat (keine Taste) (Controller-Belegung A des Spiels)");
     is("Shift up: R1 (W; Pad RB), down: L1 (Q; Pad LB). Menus: Cross (Z; Pad A) to confirm, Circle (X; Pad B) to go back.",

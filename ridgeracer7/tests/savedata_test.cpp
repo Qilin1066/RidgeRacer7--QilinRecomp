@@ -781,6 +781,15 @@ int main() {
         let_go();
         check(rr7::write_refused_saves() && file(folder / "DATA.BIN") == "three" && file(kept / "1" / "DATA.BIN") == "two", "let go, it is written, the one before it kept");
         check(rr7::take_save_note().find("is written now") != std::string::npos && rr7::write_refused_saves() && rr7::take_save_note().empty(), "once, and said");
+        {   // A replay isn't kept: another may be in its slot by the time the disk takes it.
+            refuse();
+            payload = "a replay";
+            check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0x8002b402u && rr7::take_save_note().find("couldn't be saved") != std::string::npos, "a replay refused, and said");
+            let_go();
+            std::ofstream(folder / "DATA.BIN", std::ios::binary) << "another replay";
+            check(rr7::write_refused_saves() && file(folder / "DATA.BIN") == "another replay" && rr7::take_save_note().empty(), "what is in its slot now isn't written over");
+            check(save("three") == 0, "saved again");
+        }
         refuse();
         check(save("four") == 0x8002b402u, "refused again");
         let_go();

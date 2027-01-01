@@ -1022,6 +1022,11 @@ void cellFsOpen(Cpu& c) {
             where.host = *spelled;
             continue;
         }
+        // (In parts, the file itself is there in no spelling, but its folder may be in another.)
+        Resolved folder = where;
+        folder.host = where.host.parent_path();
+        if (!stdfs::exists(folder.host, error))
+            if (const auto spelled = other_spelling(folder)) where.host = *spelled / where.host.filename();
         if (split = open_parts(where.host); !split.empty()) file = split.front().file;
         break;
     }

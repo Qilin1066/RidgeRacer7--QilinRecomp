@@ -99,6 +99,7 @@ void store64(uint32_t at, uint64_t value) {
 bool pause_requested() { return paused.load() || quick_pause == QuickPause::requested; }
 std::atomic<bool> woken{false}, seen_closed{false}, seen_open{false};
 std::atomic<unsigned> holds{0};
+std::atomic<bool> stall_device{false};
 void wake_held(HoldPoint) { woken = true; }
 bool held_for(HoldPoint, std::chrono::milliseconds most) {
     if (quick_pause == QuickPause::requested) {
@@ -110,6 +111,7 @@ bool held_for(HoldPoint, std::chrono::milliseconds most) {
     }
     parked = true;
     ++holds;
+    if (watched_output && stall_device.exchange(false)) watched_output->stop_device_for_test();  // (on the mixer's thread)
     const auto until = std::chrono::steady_clock::now() + most;
     if (watched_output) (watched_output->playing() ? seen_open : seen_closed) = true;
     while (paused && !woken.exchange(false) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
@@ -177,6 +179,26 @@ int main(int argc, char** argv) {
                   quick_pause = QuickPause::second_block;
                   return false;
               }), "and the device plays them again");
+        std::_Exit(0);
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "stalled-test") {
+        paused = false;
+        rr7::set_audio_output([] {
+            auto out = std::make_unique<qilin::host::AudioOut>(48000);
+            watched_output = out.get();
+            return out;
+        });
+        live_queue = 5;
+        check(call("cellAudioInit") == 0 && call("cellAudioSetNotifyEventQueue", key) == 0, "start the audio mixer");
+        check(wait_for([] { return deliveries.load() >= 4; }), "the mixer runs before the pause");
+        rr7::stall_device = true, paused = true;
+        check(wait_for([] { return !rr7::stall_device; }), "the device takes nothing more");
+        const unsigned before = rr7::holds;
+        rr7::play_test_sound();
+        // (Played on another device opened in its place, or given up: over in any case, and the mixer held again.)
+        const auto until = std::chrono::steady_clock::now() + 15s;
+        while (rr7::holds == before && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(5ms);
+        check(rr7::holds > before, "the test sound ends on a device that stopped, while the game stays paused");
         std::_Exit(0);
     }
     if (argc > 1 && std::string_view(argv[1]) == "failed-output") {

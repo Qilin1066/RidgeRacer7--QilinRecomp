@@ -46,6 +46,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - B (Circle) goes back everywhere in the settings menu: out of a question or list first, then to the game. Start, Escape and Android's Back do the same.
 - LB and RB turn the settings menu's pages.
 - The settings menu names the buttons of the controller in your hands: L1, ZL, Share, Options.
+- Setting the pedals also works where the accelerator and the brake share one axis and the brake is let go at once.
+- A steering wheel pulled out after minutes of driving without a button pauses the race like any other.
+- The sound test ends, or plays on another device, where the sound device stops in the middle of it.
+- Linux and Android: an RR7.DAT in parts is also found where the disc's folders have their names in small letters.
 - A wheel's buttons and D-pad work the settings menu; the wheel itself and its pedals don't.
 - "Test the controllers" shows a steering wheel's turn and pedals as the game gets them, and no longer takes a turned wheel for a worn stick.
 - The settings menu, notices and F3 are larger on a 4K screen whose system reports no scale; a size you set stays.
@@ -84,7 +88,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Fixed
 
 - A backup or cloud program holding an old copy of a save no longer stops the game from saving.
-- A save the disk refused is written as soon as it can be, at the latest when you quit.
+- A save the disk refused is written as soon as it can be, at the latest when you quit. A replay is not: save it again.
 - If the drive with your saves is away for a moment, the game says so and never starts anew over your progress.
 - If the drive with the game's files goes away, the game waits for it and goes on once it is back.
 - A copy of the disc with RR7.DAT split in parts (.66600, .66601) is played as it is.

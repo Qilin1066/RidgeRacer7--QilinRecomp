@@ -894,10 +894,11 @@ add_test(NAME ridgeracer7_audio_imports COMMAND ridgeracer7_audio_import_test)
 add_test(NAME ridgeracer7_audio_without_output COMMAND ridgeracer7_audio_import_test failed-output)
 add_test(NAME ridgeracer7_audio_quick_pause COMMAND ridgeracer7_audio_import_test quick-pause)
 add_test(NAME ridgeracer7_audio_long_pause COMMAND ridgeracer7_audio_import_test long-pause)
-set_tests_properties(ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+add_test(NAME ridgeracer7_audio_stalled_test COMMAND ridgeracer7_audio_import_test stalled-test)
+set_tests_properties(ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause ridgeracer7_audio_stalled_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
 # Up to 3.7 s measured (2026-12-17) while a parallel build loaded every core; it waits up to 30 s for the mixer thread
 # (a bound on a hang), so the limit covers that.
-set_tests_properties(ridgeracer7_audio_imports ridgeracer7_audio_without_output ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause PROPERTIES TIMEOUT 60)
+set_tests_properties(ridgeracer7_audio_imports ridgeracer7_audio_without_output ridgeracer7_audio_quick_pause ridgeracer7_audio_long_pause ridgeracer7_audio_stalled_test PROPERTIES TIMEOUT 60)
 if(WIN32)
     target_link_libraries(ridgeracer7_machine PRIVATE dbghelp)  # (RR7_PROFILE's host threads' names: host_profile.cpp)
 endif()

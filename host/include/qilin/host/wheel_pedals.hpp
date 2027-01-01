@@ -227,8 +227,9 @@ public:
             int most = 12000;
             for (const Axis& a : axes) {
                 Seen& s = seen(a);
-                if (step_ == PedalStep::brake && a.id == gas_id_ && a.axis == places_.gas.axis && (a.value > s.rest) == (places_.gas.down > places_.gas.rest)) continue;
-                if (std::abs(a.value - s.rest) > std::abs(s.furthest - s.rest)) s.furthest = a.value;
+                // (The accelerator's side of an axis the two share isn't the brake; but let go, the brake comes to rest at the middle or a little over it.)
+                const bool gas_side = step_ == PedalStep::brake && a.id == gas_id_ && a.axis == places_.gas.axis && (a.value > s.rest) == (places_.gas.down > places_.gas.rest);
+                if (!gas_side && std::abs(a.value - s.rest) > std::abs(s.furthest - s.rest)) s.furthest = a.value;
                 if (std::abs(s.furthest - s.rest) > most) most = std::abs(s.furthest - s.rest), pressed = &a;
             }
             if (pressed) {

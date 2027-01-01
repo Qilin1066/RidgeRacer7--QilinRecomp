@@ -898,11 +898,12 @@ bool load_or_save_in(Cpu& c, bool saving, const std::string& name, const stdfs::
             if (description_held && readable(folder / "PARAM.SFO", true) == Readable::no) why = "another program is using its PARAM.SFO";
             else written = write_save(changes, folder, history_of(name), &why);
             // (Refused, it is tried again on its own; written, it is newer than one refused before.)
+            // (A replay isn't kept: by then another may be in the slot the player chose.)
             if (written) refused_saves().erase(name);
-            else keep_refused_save(name, changes);
+            else if (!chosen) keep_refused_save(name, changes);
         }
         if (!written) {
-            qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so, and it is tried again", name.c_str(), why.c_str());
+            qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so%s", name.c_str(), why.c_str(), chosen ? "" : ", and it is tried again");
             qilin::saves::unread_saves().failed(name, why);
             c.r[3] = kErrorAccess;
             return false;

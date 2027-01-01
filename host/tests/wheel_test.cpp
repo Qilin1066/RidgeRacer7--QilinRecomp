@@ -223,6 +223,16 @@ int main() {
         l.start();
         run(0, -32768), run(0, 0), wait(1200), run(0, -32768), run(0, 0), run(0, 32767), run(0, 0);
         check(l.step() == PedalStep::done && l.places() == PedalPlaces{{guid, 1, 0, -32768}, {guid, 1, 0, 32767}}, "two on one axis, the one way and the other");
+        // Let go at once, from all the way down to the middle, or a little past it, whichever side is the accelerator's.
+        for (const int gas : {-32768, 32767})
+            for (const int let_go_at : {0, 400, -400}) {
+                axes = {{7, guid, 1, 0}};
+                l.start();
+                run(0, gas), run(0, 0), wait(1200), run(0, gas), run(0, 0);
+                check(l.step() == PedalStep::brake, "the brake is asked for");
+                run(0, -1 - gas), axes[0].value = let_go_at, wait(200);
+                check(l.step() == PedalStep::done && l.places() == PedalPlaces{{guid, 1, 0, gas}, {guid, 1, 0, -1 - gas}}, "let go at once");
+            }
     }
     check(wheel_turned(0.3f, 30) == 1 && near(wheel_turned(-0.15f, 30), -0.5f) && wheel_turned(0.3f, 100) == 0.3f && wheel_turned(-1, 10) == -1, "a part of the turn is full lock");
 

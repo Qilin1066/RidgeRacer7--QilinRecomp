@@ -33,8 +33,7 @@ struct AudioOut::Pulls {
     std::atomic<uint32_t> last_frames{0};
     std::atomic<uint32_t> alive{0};  // every request, never taken back to 0: a card that stops asking has stopped
     // (Counted without a lock: the card's thread never waits for the mixer's.)
-    std::atomic<uint32_t> pulls{0}, underruns{0};
-    std::atomic<uint64_t> short_frames{0};
+    PacedCounts counts;
     PlayingDevice card;  // its format, as its requests last had it
 };
 
@@ -128,11 +127,7 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
         const int queued = SDL_GetAudioStreamQueued(stream);
         if (queued >= 0 && total > queued) short_bytes = total - queued;
     }
-    p.pulls.fetch_add(1, std::memory_order_relaxed);
-    if (short_bytes > kMarginFrames * kFrameBytes) {
-        p.short_frames.fetch_add(static_cast<uint64_t>(short_bytes / kFrameBytes), std::memory_order_relaxed);
-        p.underruns.fetch_add(1, std::memory_order_release);  // (its frames counted before it: take_paced_stats)
-    }
+    p.counts.add(short_bytes > kMarginFrames * kFrameBytes ? static_cast<uint32_t>(short_bytes / kFrameBytes) : 0);
 }
 // SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and drops
 // it), so the card's requests never stop for ready() to see; SDL says so only with this event, which may come on any
@@ -570,13 +565,7 @@ void AudioOut::fade_out() {
     if (stream_ && !send(silence_.data(), silence_.size() / 2)) lost("can't be given sound");
 }
 
-AudioOut::PacedStats AudioOut::take_paced_stats() {
-    PacedStats stats;
-    stats.pulls = pulls_->pulls.exchange(0, std::memory_order_relaxed);
-    stats.underruns = pulls_->underruns.exchange(0, std::memory_order_acquire);
-    stats.short_frames = pulls_->short_frames.exchange(0, std::memory_order_relaxed);
-    return stats;
-}
+AudioOut::PacedStats AudioOut::take_paced_stats() { return pulls_->counts.take(); }
 
 bool set_audio_thread_priority(AudioThread role) {
     const bool mixer = role == AudioThread::mixer;

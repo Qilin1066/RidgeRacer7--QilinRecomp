@@ -52,11 +52,48 @@ void volume() {
     }
     check(same && got.back() == 77, "every sample at every volume");
 }
+
+// The card's requests counted on one thread as fast as it can and taken on two others: each is taken whole, and none is
+// lost. (By the real card's few requests a second a request that comes apart shows once in thousands of runs.)
+void paced_counts() {
+    using Counts = qilin::host::AudioOut::PacedCounts;
+    Counts counts;
+    constexpr uint32_t kTakes = 300'000, kShort = 7;  // (every third request is short, by 7)
+    std::atomic<bool> stop{false}, whole{true};
+    std::atomic<uint64_t> pulls{0}, underruns{0}, frames{0};
+    const auto take = [&] {
+        const auto s = counts.take();
+        // (Three in a row hold one short one.)
+        if (s.underruns > s.pulls || s.short_frames != uint64_t{s.underruns} * kShort) whole = false;
+        if (s.underruns > s.pulls / 3 + 1 || s.underruns < s.pulls / 3) whole = false;
+        pulls += s.pulls, underruns += s.underruns, frames += s.short_frames;
+    };
+    std::vector<std::thread> takers;
+    for (int i = 0; i < 2; ++i)
+        takers.emplace_back([&] {
+            for (uint32_t k = 0; k < kTakes; ++k) take();
+            stop = true;
+        });
+    uint64_t made = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+        if (made - pulls > Counts::kMost / 2) std::this_thread::yield();  // (the takers have no core: none is to reach its most)
+        else counts.add(made++ % 3 == 0 ? kShort : 0);
+    }
+    for (std::thread& t : takers) t.join();
+    take();
+    check(whole, "a request is taken whole: with its underrun and its frames");
+    check(pulls == made && underruns == (made + 2) / 3 && frames == underruns * kShort, "and none is lost or taken twice");
+    for (uint32_t i = 0; i < Counts::kMost + 10; ++i) counts.add(0xffffffffu);
+    const auto most = counts.take(), none = counts.take();
+    check(most.pulls == Counts::kMost && most.underruns == Counts::kMost && most.short_frames == 0xffffffffu &&
+              none.pulls == 0 && none.underruns == 0 && none.short_frames == 0, "counts nobody takes stop at their most");
+}
 }  // namespace
 
 int main() {
     using qilin::host::AudioOut;
     volume();
+    paced_counts();
     constexpr size_t kBlock = 256, kPrime = 1024;
     const std::vector<int16_t> block(kBlock * 2, 1000);
     // No sound system at all (a driver SDL doesn't have): silent, said once, and nothing stops.
@@ -138,13 +175,14 @@ int main() {
                 std::this_thread::yield();
             }
         });
-        for (const auto deadline = SDL_GetTicks() + 5'000; !underrun && SDL_GetTicks() < deadline;) {
+        for (const auto deadline = SDL_GetTicks() + 30'000; !underrun && SDL_GetTicks() < deadline;) {
             sample();
             SDL_Delay(1);
         }
         stop_reader.store(true, std::memory_order_relaxed);
         reader.join();
-        check(underrun && coherent, "each stats reader gets complete pull and underrun counts");
+        check(underrun, "a card that finds the queue short counts an underrun");  // (30 s: a bound on a hang, not a measure)
+        check(coherent, "each stats reader gets complete pull and underrun counts");
     }
     {
         AudioOut out(48000);

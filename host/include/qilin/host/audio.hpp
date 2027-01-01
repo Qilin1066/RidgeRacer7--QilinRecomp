@@ -101,6 +101,34 @@ public:
         uint64_t short_frames = 0;
     };
     PacedStats take_paced_stats();
+    // ... counted by the card's thread, which must not wait for a lock, and taken by any other: all three in one word, so
+    // that a request is taken whole. Each in a word of its own, a request between two of the takes came apart: an underrun
+    // without its request or its frames, the rest at the next take. Each stops at its most (requests nobody has taken for
+    // ten minutes).
+    class PacedCounts {
+    public:
+        static constexpr uint32_t kMost = 0xffff;  // requests and underruns
+        void add(uint32_t short_frames) {          // a request; 0: it found enough
+            uint64_t was = word_.load(std::memory_order_relaxed), now;
+            do {
+                PacedStats s = unpacked(was);
+                s.pulls = std::min(s.pulls + 1, kMost);
+                if (short_frames) s.underruns = std::min(s.underruns + 1, kMost);
+                s.short_frames = std::min<uint64_t>(s.short_frames + short_frames, 0xffffffffu);
+                now = uint64_t{s.pulls} << 48 | uint64_t{s.underruns} << 32 | s.short_frames;
+            } while (!word_.compare_exchange_weak(was, now, std::memory_order_relaxed));
+        }
+        PacedStats take() { return unpacked(word_.exchange(0, std::memory_order_relaxed)); }
+
+    private:
+        static PacedStats unpacked(uint64_t w) {
+            PacedStats s;
+            s.pulls = static_cast<uint32_t>(w >> 48), s.underruns = static_cast<uint32_t>(w >> 32) & 0xffff, s.short_frames = w & 0xffffffffu;
+            return s;
+        }
+        static_assert(std::atomic<uint64_t>::is_always_lock_free);
+        std::atomic<uint64_t> word_{0};
+    };
 
     struct Pulls;  // what the card's thread sees (audio.cpp)
 

@@ -164,7 +164,7 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
     unsigned scaled_for_ = 0;
-    unsigned zoom() const;  // the menu's size, percent
+    unsigned zoom(unsigned set) const;  // the menu's size, percent, with this in the settings
     VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)

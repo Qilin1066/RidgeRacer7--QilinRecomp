@@ -581,16 +581,29 @@ struct MenuLayoutTest {
         expect(seats.first == "the keyboard" && seats.second == "Pad", "player one on the keyboard");
         expect(two_seats({"Pad"}, {2}, true, false).first == "the steering wheel" && two_seats({"Pad"}, {2}, false, true).first == "the touch controls", "a wheel, the screen");
 
-        expect(menu_zoom(100, 1, 2160, true) == 200 && menu_zoom(100, 1, 2160, false) == 150, "a 4K picture where no scale is reported");
-        expect(menu_zoom(100, 1, 1440, false) == 100 && menu_zoom(100, 1, 1080, true) == 100 && menu_zoom(100, 1, 720, true) == 100, "no other display changes");
-        expect(menu_zoom(100, 1.5f, 2160, false) == 100 && menu_zoom(120, 1, 2160, true) == 120, "nor one with a scale, nor the player's own size");
+#if defined(QILIN_MENU_HANDHELD)
+        expect(menu_zoom(100, 1, 2752, 2064, false) == 100, "a tablet's menu doesn't grow");
+#else
+        expect(menu_zoom(100, 1, 3840, 2160, true) == 200 && menu_zoom(100, 1, 3840, 2160, false) == 150, "a 4K picture where no scale is reported");
+        expect(menu_zoom(100, 1, 1440, 2560, false) == 100 && menu_zoom(100, 1, 1080, 1920, true) == 100, "a screen on its side");
+        // 100% chosen on a 4K screen stays 100% (and one more), whatever was set before.
+        expect(menu_zoom(kept_menu_size(100, menu_zoom(100, 1, 3840, 2160, false)), 1, 3840, 2160, false) == 101, "the player's own 100%");
+#endif
+        expect(kept_menu_size(100, 100) == 100 && kept_menu_size(120, 150) == 120, "other sizes are kept as chosen");
+        expect(menu_zoom(100, 1, 2560, 1440, false) == 100 && menu_zoom(100, 1, 1920, 1080, true) == 100 && menu_zoom(100, 1, 1280, 720, true) == 100, "no other display changes");
+        expect(menu_zoom(100, 1.5f, 3840, 2160, false) == 100 && menu_zoom(120, 1, 3840, 2160, true) == 120, "nor one with a scale, nor the player's own size");
 
         // The report, from the menu.
         Settings s = default_settings();
         s.muted = true;
         std::mutex queue;
         qilin::host::Display display({});
-        Menu menu(display, s, std::filesystem::path("menu-layout-test"), queue);
+#if defined(_WIN32)
+        const std::string data = "D:/Some Name/rr7";
+#else
+        const std::string data = "/media/Some Name/rr7";
+#endif
+        Menu menu(display, s, std::filesystem::path(data), queue);
         const char* const home = std::getenv(
 #if defined(_WIN32)
             "USERPROFILE"
@@ -600,11 +613,13 @@ struct MenuLayoutTest {
         );
         const std::string file = std::string(home ? home : "") + "/shot.png";
         menu.banner_.say("Screenshot saved: " + file, 0, 5000);
+        menu.banner_.say("Captured for a report: " + data + "/captures/capture-1.tar", 0, 5000);
         console.title_id = "BLUS30001";
         const std::string text = menu.details();
         for (const char* each : {"Disc: BLUS30001", "System: Windows 10.0.26100", "Processor: Some Processor", "Memory: ", "Render resolution: ", "Aspect ratio: ", "Controllers: ", "Two play: no",
                                  "Frame times: ", "Screenshot saved: "})
             expect(text.contains(each), each);
+        expect(!text.contains("Some Name") && text.contains("<data folder>/captures/capture-1.tar"), "nor the name over the data folder");
         expect(!home || !*home || !text.contains(home), "no folder of the player's");
         console = {};
         ++drawn;

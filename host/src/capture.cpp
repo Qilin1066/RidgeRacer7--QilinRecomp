@@ -13,8 +13,10 @@
 #include <cerrno>
 #include <chrono>
 #include <initializer_list>
+#include <mutex>
 #include <new>
 #include <string_view>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -306,19 +308,39 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
-std::string without_profile(std::string text) {
-    const qilin::ProfileRedaction privacy;
-    privacy.redact(text);
+namespace {
+std::mutex g_hidden_mutex;
+std::vector<std::pair<std::filesystem::path, std::string>> g_hidden;  // (hide_from_reports)
+
+qilin::ProfileRedaction report_privacy(const std::filesystem::path& data_folder) {
+    qilin::ProfileRedaction privacy;
+    privacy.also(data_folder, "<data folder>");
+    const std::lock_guard hold(g_hidden_mutex);
+    for (const auto& [folder, marker] : g_hidden) privacy.also(folder, marker);
+    return privacy;
+}
+}  // namespace
+
+void hide_from_reports(const std::filesystem::path& folder, const std::string& marker) {
+    std::error_code error;
+    std::filesystem::path whole = folder.empty() ? folder : std::filesystem::absolute(folder, error);
+    if (error || whole.empty()) return;
+    const std::lock_guard hold(g_hidden_mutex);
+    g_hidden.emplace_back(std::move(whole), marker);
+}
+
+std::string without_folders(std::string text, const std::filesystem::path& data_folder) {
+    report_privacy(data_folder).redact(text);
     return text;
 }
 
 void TarWriter::add_text(const std::string& name, std::string text) {
-    text = without_profile(std::move(text));
+    text = without_folders(std::move(text), hidden_);
     add(name, text.data(), text.size());
 }
 
 bool TarWriter::add_text_file(const std::string& name, const std::filesystem::path& file) {
-    const qilin::ProfileRedaction privacy;
+    const qilin::ProfileRedaction privacy = report_privacy(hidden_);
     if (!privacy.active()) return add_file(name, file);
     if (!out_ || !ok_ || !valid_path(file)) return false;
     std::error_code ec;

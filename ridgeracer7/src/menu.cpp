@@ -204,11 +204,25 @@ float window_scale(SDL_Window* window) {
 
 // The menu's size, percent of its usual. Where the system reports no scale for a display (1: Steam's game mode, X11,
 // Windows at 100%), a 4K television had letters of 16 lines in 2160: there the menu goes by the picture's height, from
-// 1080 lines on in the game mode (seen from a sofa), from 1440 on at a desk. Only while the player has set no size.
-unsigned menu_zoom(unsigned set, float display_scale, int height, bool sofa) {
+// 1080 lines on in the game mode (seen from a sofa), from 1440 on at a desk. Only while the player has set no size. By its width too: a screen on
+// its side is no nearer television. Not on a phone or tablet: an iPad's scale is 1 here with 2064 lines, in the hand.
+unsigned menu_zoom(unsigned set, float display_scale, int width, int height, bool sofa) {
     set = std::clamp(set, kMenuScaleMin, kMenuScaleMax);
+#if defined(QILIN_MENU_HANDHELD)
+    (void)display_scale, (void)width, (void)height, (void)sofa;
+    return set;
+#else
     if (set != default_settings().menu_scale || display_scale > 1.01f) return set;
-    return std::clamp(unsigned(std::max(height, 0)) * 100 / (sofa ? 1080 : 1440), set, kMenuScaleMax);
+    const int lines = std::max(std::min(height, width / 16 * 9), 0);
+    return std::clamp(unsigned(lines) * 100 / (sofa ? 1080 : 1440), set, kMenuScaleMax);
+#endif
+}
+
+// What the settings keep of a size the player chose. The usual one means "by itself" there: where that is another size
+// (`by_itself`), the player's own 100% is kept beside it.
+unsigned kept_menu_size(unsigned chosen, unsigned by_itself) {
+    const unsigned usual = default_settings().menu_scale;
+    return chosen == usual && by_itself != usual ? usual + 1 : chosen;
 }
 
 // The names of the controllers there are, as shown, and whose each is.
@@ -370,16 +384,16 @@ Menu::~Menu() {
 
 // 1.25x, as the other recomps have it, times the display's own scale and the player's menu size. Made again when either
 // changes: the window moved to a display of another scale kept the first one's, too small to read or too large to fit.
-unsigned Menu::zoom() const {
+unsigned Menu::zoom(unsigned set) const {
     auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    return menu_zoom(s_.menu_scale, window_scale(window), h, qilin::host::steam_game_mode());
+    return menu_zoom(set, window_scale(window), w, h, qilin::host::steam_game_mode());
 }
 
 void Menu::follow_scale() {
     const float dpi = window_scale(static_cast<SDL_Window*>(display_.sdl_window()));
-    const unsigned zoom = this->zoom();
+    const unsigned zoom = this->zoom(s_.menu_scale);
     const bool fingers = open_ && finger_menu_;
     if (dpi == scaled_dpi_ && zoom == scaled_for_ && fingers == finger_sized_) return;
     scaled_dpi_ = dpi, scaled_for_ = zoom, finger_sized_ = fingers;
@@ -1553,7 +1567,7 @@ std::string Menu::details() {
     f.two_play = two_players_now(), f.wheel = display_.has_wheel();
     f.controllers = shown_pads(display_).names;
     f.settings = settings_changed(s_), f.notices = banner_.said();
-    return qilin::host::without_profile(report_text(f));
+    return qilin::host::without_folders(report_text(f), folder_);
 }
 
 void Menu::copy_details() {
@@ -1651,6 +1665,7 @@ void Menu::finish_capture() {
         const std::filesystem::path file = dir / (name + ".tar");
         const std::vector<std::vector<uint8_t>> pngs = frames.take_pngs();
         qilin::host::TarWriter tar(file);
+        tar.hide(folder);
         for (size_t i = 0; i < pngs.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/ridgeracer7.ini", ini);
         tar.add_text_file(name + "/ridgeracer7.log", folder / "ridgeracer7.log");
@@ -2292,11 +2307,10 @@ void Menu::display_page() {
         // (Taken when the slider is let go: the menu growing under the mouse moved the slider away from it.)
         static int size = 0;
         static bool sliding = false, chosen = false;
-        if (!sliding) size = int(zoom());  // (larger by itself on a 4K television)
+        if (!sliding) size = int(zoom(s_.menu_scale));  // (larger by itself on a 4K television)
         if (ImGui::SliderInt("Menu size", &size, int(kMenuScaleMin), int(kMenuScaleMax), "%d%%", ImGuiSliderFlags_AlwaysClamp)) chosen = true;
         sliding = ImGui::IsItemActive();
-        // (The usual size is "by itself" in the settings: the player's own is beside it there.)
-        if (!sliding && std::exchange(chosen, false)) s_.menu_scale = unsigned(size) == default_settings().menu_scale && zoom() != s_.menu_scale ? unsigned(size) + 1 : unsigned(size);
+        if (!sliding && std::exchange(chosen, false)) s_.menu_scale = kept_menu_size(unsigned(size), zoom(default_settings().menu_scale));
     }
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();

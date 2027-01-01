@@ -696,6 +696,8 @@ int main(int argc, char** argv) {
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
+    // (The log names it where its drive goes; F9 packs the log for others to read.)
+    qilin::host::hide_from_reports(files->usrdir.empty() ? files->elf.parent_path() : files->usrdir.parent_path().parent_path(), "<game folder>");
     if (flash_arg) {
         info.flash = qilin::native_path(flash_arg);
         // (The fonts the game opens, as the launcher's check looks for them: a data/font folder without them passed, and the
@@ -865,6 +867,7 @@ int main(int argc, char** argv) {
         std::error_code error;
         if (std::filesystem::equivalent(theirs, info.hdd, error) || !std::filesystem::is_directory(theirs / "home", error)) continue;
         if (!rr7::offer_found_save(rr7::savedata_folder(info.hdd), data_folder / "save-history", theirs / "home", "BLJS10001GAME", "GAME", 0x77)) continue;
+        qilin::host::hide_from_reports(flash.parent_path(), "<RPCS3 folder>");
         qilin::rt::log("a save of the game was found in %s and copied for Save recovery", qilin::utf8_path(theirs).c_str());
         settings_problems.push_back("A save of this game was found in RPCS3. To go on with it: in the menu, Save recovery, Previous saves,");
         settings_problems.push_back("  Restore at the next start; then quit the game and start it again.");

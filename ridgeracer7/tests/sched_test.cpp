@@ -323,6 +323,15 @@ void sleeping() {
     join(threads);
 }
 
+// A thread's first token, taken and given back: it is lent within a millisecond, whatever the thread's priority (the game looks a
+// frame later whether a thread it started runs); how long it had to wait for it, in microseconds.
+int64_t run_once() {
+    rr7::take_core();
+    const int64_t patience = rr7::last_lend_patience().count();
+    rr7::give_up_core();
+    return patience;
+}
+
 // A thread of better priority waiting while the holder runs on without calling the system runs on a lent token at once;
 // one of worse priority only after a long one; the lent tokens are repaid.
 void lend() {
@@ -352,6 +361,7 @@ void lend() {
     // machine could miss the 50 ms in which it waits.)
     took_us = -1;
     threads.push_back(guest(2000, 2000, [] {
+        run_once();
         const auto asked = std::chrono::steady_clock::now();
         rr7::take_core();
         took_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - asked).count();
@@ -360,7 +370,7 @@ void lend() {
     const auto again = std::chrono::steady_clock::now();
     while (recorded() == 1 && std::chrono::steady_clock::now() - again < 5s) {
     }
-    check(recorded() == 2 && rr7::lent_tokens() == 2, "the worse thread ran on a lent token in the end");
+    check(recorded() == 2 && rr7::lent_tokens() == 3, "the worse thread ran on a lent token in the end");
     std::printf("the worse thread had its token %lld us after asking\n", static_cast<long long>(took_us.load()));
     check(took_us.load() >= 50000, "no lent token for a worse thread before 50 ms");
     join(threads);
@@ -382,8 +392,9 @@ void lend_wakes() {
     rr7::configure_scheduler(1, false, true);
     become_guest(500);
     std::vector<std::thread> threads;
-    static std::atomic<int64_t> took_us{-1}, host_us{-1};
+    static std::atomic<int64_t> took_us{-1}, host_us{-1}, first_us{-1};
     const auto timed = [] {
+        first_us = run_once();
         const auto asked = std::chrono::steady_clock::now();
         rr7::take_core();
         took_us = micros(std::chrono::steady_clock::now() - asked);
@@ -411,7 +422,8 @@ void lend_wakes() {
                         "times; the host ran it %lld us late just after\n",
                         priority, static_cast<long long>(took_us.load()), static_cast<long long>(rr7::last_lend_patience().count()),
                         static_cast<unsigned long long>(woke), static_cast<long long>(host_us.load()));
-            check(woke <= 3, "a thread waiting for a lent token wakes only when it may borrow");
+            check(woke <= 6, "a thread waiting for a lent token wakes only when it may borrow");  // (three times at most for each of its two)
+            check(first_us.load() == (worse ? 1000 : 250), "a thread that has never run is let borrow after 1 ms at most");
             check(rr7::last_lend_patience().count() == patience_us,
                   worse ? "a worse thread is let borrow after 50 ms of waiting" : "an equal thread is let borrow after 250 us of waiting");
             check(took_us.load() >= patience_us, worse ? "a worse thread is lent a token after 50 ms, not before" : "an equal thread is lent a token after 250 us, not before");
@@ -442,6 +454,7 @@ void lend_hurry() {
     for (uint32_t attempt = 0; attempt < kTries && !tried; ++attempt) {
         asked_at = -1, took_at = -1;
         threads.push_back(guest(600 + attempt, 500, [since] {
+            run_once();
             asked_at = since();
             rr7::take_core();
             took_at = since();

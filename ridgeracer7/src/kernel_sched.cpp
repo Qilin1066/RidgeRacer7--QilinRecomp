@@ -97,6 +97,7 @@ struct SchedThread {
     std::atomic<bool> holding{false};
     std::atomic<bool> granted{false};  // set under g_mutex; read by its own thread without it: it then goes on at once
     bool queued = false;               // under g_mutex
+    bool fresh = true;                 // it has held no token yet (changed by its own thread, never while it is queued; read under g_mutex while it is)
     int64_t seq = 0;                       // its place among equals while queued
     std::chrono::steady_clock::time_point since;  // queued since
     // When it wakes to look at lending again if not given a token before (under g_mutex): the earliest it may borrow.
@@ -115,6 +116,10 @@ namespace {
 // that should have given it up).
 constexpr auto kPatience = std::chrono::microseconds(250);  // (the game's sound thread, priority 0, has 5.33 ms a block)
 constexpr auto kLongPatience = std::chrono::milliseconds(50);
+// A thread that has not run yet: on the console one of the two hardware threads is soon free for it, and the game counts on that.
+// (Its install starts two threads of the worst priority and looks a frame later whether they run: if not, it takes them for
+// finished and waits for their end, the picture standing still for the whole install.)
+constexpr auto kFirstPatience = std::chrono::milliseconds(1);
 constexpr uint64_t kLentLogged = 8;  // the first so many lent tokens are logged
 
 // The tokens free (negative while some are lent) and the threads waiting for one, in one word, so that both are seen
@@ -214,7 +219,8 @@ int32_t worst_holder() {
 std::chrono::steady_clock::time_point borrow_time(const SchedThread* t, int32_t worst) {
     const int32_t mine = t->priority.load(std::memory_order_relaxed);
     if (worst > mine) return t->since;  // (at once: the console would have preempted that holder)
-    return t->since + (worst == mine ? std::chrono::steady_clock::duration(kPatience) : kLongPatience);
+    if (worst == mine) return t->since + kPatience;
+    return t->since + (t->fresh ? std::chrono::steady_clock::duration(kFirstPatience) : kLongPatience);
 }
 
 std::chrono::steady_clock::time_point borrow_time(const SchedThread* t) {
@@ -383,6 +389,7 @@ void take_core() {
     while (free_of(s) > 0 && waiting_of(s) == 0)
         if (g_state.compare_exchange_weak(s, pack(free_of(s) - 1, 0), std::memory_order_seq_cst, std::memory_order_relaxed)) {
             trace::note(trace::Kind::TokenTake);
+            t->fresh = false;
             return;
         }
     std::unique_lock lock(g_mutex);
@@ -393,6 +400,7 @@ void take_core() {
             if (g_state.compare_exchange_weak(s, pack(free_of(s) - 1, 0))) {
                 t->holding.store(true, std::memory_order_relaxed);
                 trace::note(trace::Kind::TokenTake);
+                t->fresh = false;
                 return;
             }
             continue;
@@ -402,6 +410,7 @@ void take_core() {
     t->seq = ++g_back_seq;
     enqueue(t);
     wait_for_grant(lock, t);
+    t->fresh = false;
 }
 
 void give_up_core() {

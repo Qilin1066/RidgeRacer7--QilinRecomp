@@ -234,7 +234,9 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, u
                 break;
             }
             case OpConvertFToS: each([&](uint32_t c) { return static_cast<uint32_t>(static_cast<int32_t>(fa(3, c))); }); break;
-            case OpQuantizeToF16: each([&](uint32_t c) { return u(to_half_and_back(fa(3, c))); }); break;
+            case OpBitcast: each([&](uint32_t c) { return a(3, c); }); break;
+            case OpShiftRightLogical: each([&](uint32_t c) { return a(3, c) >> a(4, c); }); break;
+            case OpBitwiseAnd: each([&](uint32_t c) { return a(3, c) & a(4, c); }); break;
             case OpFNegate: each([&](uint32_t c) { return u(-fa(3, c)); }); break;
             case OpIAdd: each([&](uint32_t c) { return a(3, c) + a(4, c); }); break;
             case OpFAdd: each([&](uint32_t c) { return u(fa(3, c) + fa(4, c)); }); break;
@@ -262,7 +264,7 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, u
             case OpFOrdGreaterThanEqual: each([&](uint32_t c) { return uint32_t{fa(3, c) >= fa(4, c)}; }); break;
             case OpExtInst:
                 switch (i[4]) {
-                case GlslRound: each([&](uint32_t c) { return u(std::nearbyint(fa(5, c))); }); break;
+                case GlslRound: case GlslRoundEven: each([&](uint32_t c) { return u(std::nearbyint(fa(5, c))); }); break;
                 case GlslFAbs: each([&](uint32_t c) { return u(std::fabs(fa(5, c))); }); break;
                 case GlslFloor: each([&](uint32_t c) { return u(std::floor(fa(5, c))); }); break;
                 case GlslExp2: each([&](uint32_t c) { return u(std::exp2(fa(5, c))); }); break;
@@ -419,11 +421,17 @@ inline std::array<Vec4, 17> run_vertex(const std::vector<qilin::rsx::VpInsn>& pr
     std::exit(1);
 }
 
-// The colour of a fragment program: R0, or H0 (`from_half`). `cubes`: the units that are cube maps.
-inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const Inputs& in, bool from_half, uint32_t cubes) {
+// The colour of a fragment program: R0, or H0 (`from_half`). `cubes`: the units that are cube maps. `tested`: the alpha the alpha test sees.
+// The RSX rounds every result it keeps in fp16. Here, as in the translation, a number that it would have rounded is noted (`late`) and
+// rounded where that shows: read by FLR, FRC, a comparison, RCP, RSQ, LG2 or a division as its divisor, a texture's place, and the alpha
+// test. RCP, RSQ, EX2 and the divisions are infinite from 65520 on at once.
+inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const Inputs& in, bool from_half, uint32_t cubes, float* tested = nullptr) {
     using namespace qilin::rsx;
     static constexpr unsigned kLocation[14] = {0, 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    using Late = std::array<bool, 4>;
     std::array<Vec4, 64> full{}, half{};
+    std::array<Late, 64> full_late{}, half_late{};
+    for (size_t k = 0; k < 64; ++k) full_late[k].fill(true), half_late[k].fill(true);  // (0 is an fp16 number)
     Vec4 cc{};
     size_t constant = 0;
     for (const FpInsn& i : program) {
@@ -437,10 +445,25 @@ inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const I
             const bool back = !in.front && i.input <= 2 && i.input >= 1;
             return fetched(s, in.at[kLocation[i.input] + (back ? 2 : 0)]);
         };
-        const Vec4 a = source(0);
+        const auto late = [&](unsigned k) {
+            const FpSource& s = i.src[k];
+            Late l{};
+            if (s.type == FpRegister::temp)
+                for (unsigned p = 0; p < 4; ++p) l[p] = (s.half ? half_late : full_late)[s.index][s.swizzle[p]];
+            return l;
+        };
+        const bool compares = i.op == kFpSlt || i.op == kFpSge || i.op == kFpSgt || i.op == kFpSle || i.op == kFpSeq || i.op == kFpSne;
+        const bool divides = i.op == kFpDiv || i.op == kFpDivsq, steps = i.op == kFpFlr || i.op == kFpFrc;
+        const auto shown = [&](Vec4 v, unsigned k, bool rounds) {
+            const Late l = rounds ? late(k) : Late{};
+            for (unsigned p = 0; p < 4; ++p)
+                if (l[p]) v[p] = to_half_and_back(v[p]);
+            return v;
+        };
+        const Vec4 a = shown(source(0), 0, compares || steps || i.op == kFpRcp || i.op == kFpRsq || i.op == kFpLg2 || i.op == kFpTex);
         const bool one = i.op == kFpMov || i.op == kFpFrc || i.op == kFpFlr || i.op == kFpRcp || i.op == kFpRsq || i.op == kFpEx2 || i.op == kFpLg2 ||
                          i.op == kFpTex || i.op == kFpNrm;
-        const Vec4 b = one ? Vec4{} : source(1);
+        const Vec4 b = one ? Vec4{} : shown(source(1), 1, compares || divides);
         const Vec4 c = i.op == kFpMad ? source(2) : Vec4{};
         const float three = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         const Vec4 texel = i.op == kFpTex ? sample(i.tex_unit, (cubes >> i.tex_unit) & 1, a[0], a[1], (cubes >> i.tex_unit) & 1 ? a[2] : 0.0f) : Vec4{};
@@ -478,17 +501,27 @@ inline Vec4 run_fragment(const std::vector<qilin::rsx::FpInsn>& program, const I
             float v = r[k] * kScale[i.scale];
             if (i.saturate) v = saturated(v);
             if (i.precision == 2) v = std::nearbyint(std::fmin(std::fmax(v, -2.0f), 2.0f - 1.0f / 1024.0f) * 1024.0f) * (1.0f / 1024.0f);
-            return i.precision == 1 || i.out_half ? to_half_and_back(v) : v;
+            const bool grows = divides || i.op == kFpRcp || i.op == kFpRsq || i.op == kFpEx2;
+            return (i.precision == 1 || i.out_half) && grows && std::fabs(v) >= 65520.0f ? std::copysign(INFINITY, v) : v;
         });
+        Late r_late{};
+        if (i.precision || i.out_half || (compares && i.scale == 0)) r_late.fill(true);
+        else if (i.scale == 0 && (i.op == kFpMov || i.op == kFpFlr)) r_late = late(0);
+        else if (i.scale == 0 && (i.op == kFpMin || i.op == kFpMax))
+            for (unsigned k = 0; k < 4; ++k) r_late[k] = late(0)[k] && late(1)[k];
         Vec4& to = (i.out_half ? half : full)[i.out];
+        Late& to_late = (i.out_half ? half_late : full_late)[i.out];
         const Vec4 codes = cc;
         for (unsigned k = 0; k < 4; ++k) {
             if (!(i.mask & (8u >> k))) continue;
             if (!i.no_dest && holds(i.cond, codes[i.cond_swizzle[k]])) to[k] = r[k];
+            if (!i.no_dest && i.cond != 0) to_late[k] = r_late[k] && (i.cond == 7 || to_late[k]);
             if (i.cond_write) cc[k] = r[k];
         }
     }
-    return from_half ? half[0] : full[0];
+    const Vec4& colour = (from_half ? half : full)[0];
+    if (tested) *tested = (from_half ? half_late : full_late)[0][3] ? to_half_and_back(colour[3]) : colour[3];
+    return colour;
 }
 
 // The same number, any NaN being any other's (and, with `ulps`, within that many units in the last place).

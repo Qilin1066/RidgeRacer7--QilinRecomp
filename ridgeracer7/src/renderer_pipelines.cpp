@@ -233,7 +233,7 @@ uint64_t fnv64(const void* data, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 // the keys of the pipelines made (behind their layout's version, their count and hash).
 constexpr char kCacheMagic[8] = {'R', 'R', '7', 'P', 'C', 'A', 'C', 'H'};
 constexpr char kKeysMagic[8] = {'R', 'R', '7', 'P', 'K', 'E', 'Y', 'S'};
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;  // 2: the fragment programs without OpQuantizeToF16; what the driver made of the ones before is of no use
 constexpr const char* kCacheFile = "pipelines.cache";
 constexpr const char* kKeysFile = "pipelines.keys";
 

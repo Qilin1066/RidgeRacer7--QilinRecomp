@@ -26,10 +26,11 @@ enum Op : uint16_t {
     OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
     OpConstant = 43, OpConstantComposite = 44, OpSpecConstantTrue = 48, OpSpecConstantFalse = 49, OpSpecConstant = 50, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62,
     OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80,
-    OpCompositeExtract = 81, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpConvertFToS = 110, OpConvertSToF = 111, OpQuantizeToF16 = 116,
+    OpCompositeExtract = 81, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpConvertFToS = 110, OpConvertSToF = 111, OpBitcast = 124,
     OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpFSub = 131, OpFMul = 133, OpFDiv = 136, OpVectorTimesScalar = 142, OpDot = 148,
     OpAny = 154, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169, OpIEqual = 170, OpSLessThan = 177, OpFOrdEqual = 180,
     OpFUnordNotEqual = 183, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186, OpFOrdLessThanEqual = 188, OpFOrdGreaterThanEqual = 190,
+    OpShiftRightLogical = 194, OpBitwiseAnd = 199,
     OpDPdx = 207, OpDPdy = 208,
     OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252,
     OpReturn = 253, OpUnreachable = 255,
@@ -50,7 +51,7 @@ enum : uint32_t {
 };
 // GLSL.std.450's instructions.
 enum Glsl : uint32_t {
-    GlslRound = 1, GlslFAbs = 4, GlslFloor = 8, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslPow = 26, GlslExp2 = 29, GlslLog2 = 30,
+    GlslRound = 1, GlslRoundEven = 2, GlslFAbs = 4, GlslFloor = 8, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslPow = 26, GlslExp2 = 29, GlslLog2 = 30,
     GlslSqrt = 31, GlslInverseSqrt = 32, GlslFMin = 37, GlslFMax = 40, GlslFClamp = 43, GlslSClamp = 45, GlslFma = 50, GlslNormalize = 69,
 };
 

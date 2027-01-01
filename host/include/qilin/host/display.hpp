@@ -19,11 +19,15 @@
 #include <vector>
 
 #include "qilin/host/pad.hpp"
+#include "qilin/host/pad_rules.hpp"
 #include "qilin/host/player_places.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/host/wheel_effects.hpp"
+#include "qilin/host/wheel_pedals.hpp"
+
+struct SDL_Gamepad;
 
 namespace qilin::host {
 
@@ -100,15 +104,19 @@ public:
     bool key_down(int code) const;
     class KeyboardState {
     public:
-        bool down(int code) const {
-            if (code <= 0 || static_cast<std::size_t>(code) >= tapped_.size()) return false;
+        // 0: it isn't. Else a number that is higher the later it was pressed: of two keys for opposite directions, the one
+        // pressed last counts.
+        uint32_t down(int code) const {
+            if (code <= 0 || static_cast<std::size_t>(code) >= tapped_.size()) return 0;
             const auto i = static_cast<std::size_t>(code);
-            return tapped_[i] || (i < held_.size() && held_[i] && !consumed_[i]);
+            if (!tapped_[i] && !(i < held_.size() && held_[i] && !consumed_[i])) return 0;
+            return i < order_.size() && order_[i] ? order_[i] : 1;
         }
 
     private:
         friend class Display;
         std::span<const bool> tapped_, consumed_, held_;
+        std::span<const uint32_t> order_;
     };
     // A view for several key lookups on the window thread, valid until the next poll.
     KeyboardState keyboard_state() const;
@@ -132,8 +140,26 @@ public:
     void play_wheel_forces(const WheelForces& forces, float strength, bool reverse);
     // The controllers connected now.
     unsigned pad_count() const;
-    // Linux: controllers the kernel lists that this account may not read, by name (asked again every three seconds, while
-    // no controller is there). Always empty elsewhere.
+    // What has happened to them that the player should be told, since the last call (pad_rules.hpp).
+    std::vector<PadNews> take_pad_news();
+    // The controller used last (SDL's id; 0: none that is still there), and whether any was used this lately: some phones
+    // list one that isn't there.
+    uint32_t last_pad() const;
+    bool pads_used_within(uint64_t ms) const;
+    // Those that may move about a menu: a wheel, which rests where it was left, isn't one.
+    std::vector<SDL_Gamepad*> menu_pads() const;
+    // What is plugged in and can't be played with, a sentence each: not opened yet, or its buttons aren't known.
+    std::vector<std::string> unusable_pads() const;
+    bool has_joystick() const;  // anything that SDL calls one is connected: a wheel, its pedals, a controller
+    // A wheel's pedals as the player set them (wheel_pedals.hpp's text; empty: found by themselves), and how much of its turn
+    // is full lock, in percent.
+    void set_wheel(const std::string& pedals, unsigned turn);
+    // The player shows which pedal is which: on, then the step they are at after each poll, and at the last the text to keep.
+    void learn_pedals(bool on);
+    PedalStep pedal_step() const;
+    std::string learnt_pedals() const;
+    // Linux: controllers the kernel lists that this account may not read and that reach the game no other way, by name (asked
+    // again every three seconds). Always empty elsewhere.
     const std::vector<std::string>& refused_pads();
     // If the mouse moved over the window since the last poll: where, over the
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).

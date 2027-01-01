@@ -189,6 +189,8 @@ struct Settings {
     bool wheel_force = true;          // a steering wheel is given the game's forces
     unsigned wheel_force_strength = 30;  // of the wheel's own most, 0-100
     bool wheel_force_reverse = false; // its driver has left and right the other way round
+    std::string wheel_pedals;         // its pedals as the player set them (wheel_pedals.hpp's text); empty: found by themselves
+    unsigned wheel_turn = 100;        // this much of its turn is full lock, 10-100
     std::array<std::vector<Binding>, kControlCount> controls;
     std::vector<Binding> mute;        // the inputs that turn the sound off and on; none unless the player gives it some
     // The inputs of one row of the menu's table: a control, or (kMuteRow) the mute.
@@ -296,7 +298,8 @@ ControlTable control_table(const Settings& s, const std::function<int(const std:
 // What the host has, as of one poll.
 struct HostInput {
     uint32_t buttons = 0;                  // host::PadButton bits (and kPadClick)
-    std::function<bool(int)> key_down;     // by code; may be empty (no keyboard)
+    // By code, 0: not held; held, higher the later it was pressed, where that is known. May be empty (no keyboard).
+    std::function<uint32_t(int)> key_down;
     float left_x = 0, left_y = 0, right_x = 0, right_y = 0;  // -1 to 1, y up
     float left_trigger = 0, right_trigger = 0;               // 0 to 1
     // A steering wheel's pedals, 0 to 1: they press the buttons that accelerate and brake in the game's own controller
@@ -312,7 +315,9 @@ struct HostInput {
 // to a trigger (pad:LT, pad:RT) is held from a sixteenth of its pull and
 // takes its pressure from it, so that throttle and brake can be held part
 // way; any other input presses its button all the way. A key bound to a
-// stick's direction pushes that stick all the way.
+// stick's direction pushes that stick all the way. Of two keys held for
+// opposite directions the one pressed last counts: no stick or D-pad goes
+// both ways, and changing from one to the other overlaps.
 PadState compose(const ControlTable& t, const HostInput& in);
 // The same as a steering wheel does it (usb_wheel.hpp), for the game's own wheel driver: `pad` is compose's of `in`
 // without its pedals. The pedals are the wheel's, or how far the configuration's accelerator and brake are pressed.

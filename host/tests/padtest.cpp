@@ -259,6 +259,73 @@ int main() {
     check(rumble.level.load() == 0, "rumble turned off stops at once");
     SDL_CloseJoystick(j2);
 
+    SDL_DetachVirtualJoystick(second);
+    d.poll();
+    {
+        // What the player is told of them: the one just unplugged had been used, and its name is known.
+        const auto news = d.take_pad_news();
+        check(!news.empty() && news.back().kind == h::PadNews::Kind::lost && !news.back().name.empty() && news.back().idle_ms < 60000 &&
+                  d.take_pad_news().empty(), "a controller that goes is told of, once, with when it was last used");
+        check(d.last_pad() == 0 && !d.pads_used_within(60000), "none is there to have been used");
+        SDL_VirtualJoystickDesc odd;
+        SDL_INIT_INTERFACE(&odd);
+        odd.type = SDL_JOYSTICK_TYPE_UNKNOWN, odd.naxes = 1, odd.nbuttons = 4, odd.name = "Odd controller";
+        const SDL_JoystickID strange = SDL_AttachVirtualJoystick(&odd);
+        for (int i = 0; i < 5; ++i) d.poll();
+        const auto known = d.take_pad_news();
+        check(known.size() == 1 && known[0].kind == h::PadNews::Kind::unknown && known[0].name == "Odd controller", "one whose buttons aren't known: said as it is plugged in");
+        check(d.unusable_pads().size() == 1 && d.has_joystick(), "and listed");
+        SDL_DetachVirtualJoystick(strange);
+        d.poll();
+    }
+    {
+        // A steering wheel whose driver says nothing true of its pedals until the first report (they rest at the top).
+        SDL_VirtualJoystickDesc wheel;
+        SDL_INIT_INTERFACE(&wheel);
+        wheel.type = SDL_JOYSTICK_TYPE_WHEEL, wheel.naxes = 4, wheel.nbuttons = 12, wheel.nhats = 1, wheel.name = "Virtual wheel";
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&wheel);
+        SDL_Joystick* const w = SDL_OpenJoystick(id);
+        float gas = 0, brake = 0, left = 0, right = 0, x = 0, y = 0;
+        const auto settle = [&] {
+            for (int i = 0; i < 5; ++i) d.poll();
+            d.pedals(gas, brake), d.triggers(left, right), d.left_stick(x, y);
+        };
+        settle();
+        for (const int axis : {1, 2, 3}) SDL_SetJoystickVirtualAxis(w, axis, 32767);
+        settle();
+        check(d.has_wheel() && gas == 0 && brake == 0, "a wheel's first report says where its pedals rest: nothing pressed");
+        SDL_SetJoystickVirtualAxis(w, 1, -32768);
+        settle();
+        check(gas > 0.99f && brake == 0, "its first pedal is the gas");
+        SDL_SetJoystickVirtualButton(w, 6, true);
+        settle();
+        check(right == 1 && left == 0 && (d.buttons() & h::kPadRT), "its seventh button is R2, held all the way");
+        SDL_SetJoystickVirtualButton(w, 6, false);
+        SDL_SetJoystickVirtualAxis(w, 0, 16384);
+        settle();
+        check(x > 0.49f && x < 0.51f && right == 0, "half turned: half the lock");
+        d.set_wheel("", 50);
+        settle();
+        check(x > 0.99f, "with half of its turn for full lock: all of it");
+        check(d.menu_pads().empty() && d.pads_used_within(60000) && d.last_pad() == id, "it doesn't move about the menu");
+        // Shown by the player: the third axis is the gas, the first the brake.
+        d.learn_pedals(true);
+        const auto push = [&](int axis) {
+            for (const int to : {0, -32768, 0, 32767}) SDL_SetJoystickVirtualAxis(w, axis, static_cast<Sint16>(to)), settle();
+        };
+        push(1);
+        for (int i = 0; i < 60 && d.pedal_step() == h::PedalStep::let_go; ++i) SDL_Delay(25), d.poll();
+        push(3), push(1);
+        check(d.pedal_step() == h::PedalStep::done, "the pedals shown one after the other");
+        d.set_wheel(d.learnt_pedals(), 100);
+        SDL_SetJoystickVirtualAxis(w, 3, -32768);
+        settle();
+        check(gas > 0.99f && brake == 0, "the pedal shown first is the gas now");
+        SDL_CloseJoystick(w);
+        SDL_DetachVirtualJoystick(id);
+        d.poll();
+    }
+
     {
         // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
         // app still runs. (Those calls are its own, on every system.)

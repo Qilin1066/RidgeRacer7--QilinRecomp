@@ -17,9 +17,11 @@
 #include <sstream>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/host/wheel_pedals.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
@@ -747,6 +749,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         if (name == "wheel_force_reverse") return boolean(s.wheel_force_reverse);
+        if (name == "wheel_turn") return number(s.wheel_turn, 10, 100);
+        if (name == "wheel_pedals") {
+            qilin::host::PedalPlaces places;
+            if (!qilin::host::read_pedals(value, places)) return fail("wheel_pedals is what the settings menu writes as the pedals are set there; nothing for pedals found by themselves");
+            s.wheel_pedals = qilin::host::pedals_text(places);
+            return true;
+        }
         if (name == "touch_controls") {
             if (v == "auto") s.touch = TouchMode::automatic;
             else if (v == "always") s.touch = TouchMode::always;
@@ -959,6 +968,10 @@ std::string settings_text(const Settings& s) {
         "wheel_force = " + b(s.wheel_force) + "\n"
         "wheel_force_strength = " + std::to_string(s.wheel_force_strength) + "\n"
         "wheel_force_reverse = " + b(s.wheel_force_reverse) + "\n"
+        "# wheel_turn: how much of the wheel's turn is full lock, 10 to 100 percent. wheel_pedals: which pedal is which, as\n"
+        "# the settings menu writes it when they are set there; nothing: as found by themselves.\n"
+        "wheel_turn = " + std::to_string(s.wheel_turn) + "\n"
+        "wheel_pedals = " + s.wheel_pedals + "\n"
         "# The controls drawn on the screen for fingers: auto (on a phone or tablet, once it is touched with no\n"
         "# controller connected), always, or off. Their size, 50 to 150 percent, how solid they are, 10 to 100\n"
         "# percent, and whether the car is steered on the right.\n"
@@ -1311,12 +1324,23 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     const auto trigger = [](float value) { return std::isfinite(value) && value > kHeld ? std::min(value, 1.0f) : 0.0f; };
     const float left_pull = trigger(in.left_trigger), right_pull = trigger(in.right_trigger);
     const uint32_t pressed_triggers = (left_pull > 0 ? host::kPadLT : 0u) | (right_pull > 0 ? host::kPadRT : 0u);
+    // Of the keys for two opposite directions, the one pressed first gives way (bit c: Control c's keys count for nothing).
+    uint32_t gives_way = 0;
+    const auto last_key = [&](Control c) {
+        uint32_t last = 0;
+        for (const int code : t.entries[static_cast<unsigned>(c)].keys) last = std::max(last, in.key_down(code));
+        return last;
+    };
+    if (in.key_down)
+        for (const auto& [one, other] : {std::pair{kCtlLeft, kCtlRight}, std::pair{kCtlUp, kCtlDown}, std::pair{kCtlLeftLeft, kCtlLeftRight},
+                                         std::pair{kCtlLeftUp, kCtlLeftDown}, std::pair{kCtlRightLeft, kCtlRightRight}, std::pair{kCtlRightUp, kCtlRightDown}})
+            if (const uint32_t a = last_key(one), b = last_key(other); a && b && a != b) gives_way |= 1u << static_cast<unsigned>(a < b ? one : other);
     // How far its bound inputs press each control, 0 to 1.
     const auto bound = [&](unsigned c) {
         const ControlTable::Entry& e = t.entries[c];
         if (e.pad & in.buttons & ~kTriggers) return 1.0f;
         if (e.mouse && (in.buttons & host::kPadClick)) return 1.0f;
-        if (in.key_down)
+        if (in.key_down && !((gives_way >> c) & 1u))
             for (const int code : e.keys)
                 if (in.key_down(code)) return 1.0f;
         if (!(e.pad & pressed_triggers)) return 0.0f;

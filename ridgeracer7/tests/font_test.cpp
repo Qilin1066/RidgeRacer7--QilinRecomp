@@ -99,11 +99,14 @@ uint32_t load32(uint32_t address) {
 void damaged_file() {
     std::vector<uint8_t> file(12 + 16 + 100);
     file[5] = 1;                 // one table
+    std::memcpy(file.data() + 12, "glyf", 4);
     file[12 + 11] = 28;          // at 28
     file[12 + 15] = 100;         // of 100 bytes
     check(rr7::whole_font_file(file), "a whole font file");
     for (size_t size = 0; size < file.size(); ++size)
         if (rr7::whole_font_file(std::span(file).first(size))) check(false, "a font file cut short anywhere is known for it");
+    std::memcpy(file.data() + 12, "DSIG", 4);
+    check(rr7::whole_font_file(std::span(file).first(60)), "a table nothing is drawn from may be cut");
     check(rr7::wants_stand_in(0x1f3ce) && rr7::wants_stand_in(0x0e01), "an emoji and a letter no font has are shown as a question mark");
     for (const uint32_t unseen : {0x0au, 0x200du, 0xfe0fu, 0xe001u, 0x1f3fbu, 0x301u})
         check(!rr7::wants_stand_in(unseen), "what was never to be seen stays unseen");

@@ -7,8 +7,8 @@
 
 namespace rr7 {
 
-// Whether a TrueType file is all there: each of its tables lies inside it. (One cut short in copying can still be opened,
-// and only the characters past the cut are then missing.)
+// Whether the tables a TrueType file can't be drawn without lie inside it. (One cut short in copying can still be opened,
+// and only the characters past the cut are then missing.) Another table cut is no matter.
 inline bool whole_font_file(std::span<const uint8_t> file) {
     const auto be = [&](size_t at, unsigned bytes) {
         uint64_t v = 0;
@@ -18,8 +18,13 @@ inline bool whole_font_file(std::span<const uint8_t> file) {
     if (file.size() < 12) return false;
     const size_t tables = be(4, 2);
     if (tables == 0 || file.size() < 12 + 16 * tables) return false;
-    for (size_t i = 0; i < tables; ++i)
-        if (be(12 + 16 * i + 8, 4) + be(12 + 16 * i + 12, 4) > file.size()) return false;
+    for (size_t i = 0; i < tables; ++i) {
+        const auto name = static_cast<uint32_t>(be(12 + 16 * i, 4));
+        // glyf, loca, CFF, cmap, head, hhea, hmtx, maxp
+        bool needed = false;
+        for (const uint32_t one : {0x676c7966u, 0x6c6f6361u, 0x43464620u, 0x636d6170u, 0x68656164u, 0x68686561u, 0x686d7478u, 0x6d617870u}) needed |= name == one;
+        if (needed && be(12 + 16 * i + 8, 4) + be(12 + 16 * i + 12, 4) > file.size()) return false;
+    }
     return true;
 }
 

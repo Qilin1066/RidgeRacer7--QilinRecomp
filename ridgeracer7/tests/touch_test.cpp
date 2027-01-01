@@ -179,6 +179,34 @@ void fingers() {
         t.move(3, 600, 250);
         CHECK(t.state().x == 0);
     }
+    {  // A thumb that wanders up as it steers still steers all the way, and back at once.
+        TouchControls t;
+        ready(t);
+        t.down(1, 200, 250, 0);
+        t.move(1, 200 + l.stick.w, 250 - l.stick.w);
+        CHECK(t.state().x == 1 && t.state().y == -1);
+        t.move(1, 200 + 2 * l.stick.w, 250 - l.stick.w / 2);
+        CHECK(t.state().x == 1);
+        t.move(1, 200 + l.stick.w, 250);
+        CHECK(t.state().x == 0);
+    }
+    {  // A thumb that lands beside the gas takes it as it slides there; the one that brings the controls up doesn't.
+        TouchControls t;
+        ready(t);
+        const TouchSpot& gas = l.at(TouchKey::Gas);
+        const float beside = gas.x + gas.w + 6 * l.unit;
+        t.down(1, beside, gas.y, 0);
+        CHECK(t.state() == TouchState{});
+        t.move(1, gas.x, gas.y);
+        CHECK(t.state().gas > 0.7f);
+        t.up(1, true, 500);
+        CHECK(t.state() == TouchState{});
+        t.update(TouchMode::automatic, true, true, 1000);
+        t.update(TouchMode::automatic, true, false, 1016);
+        t.down(2, beside, gas.y, 1020);
+        t.move(2, gas.x, gas.y);
+        CHECK(t.show() == Show::All && t.state() == TouchState{});
+    }
     {  // The D-pad: eight ways, and none in the middle.
         TouchControls t;
         ready(t);

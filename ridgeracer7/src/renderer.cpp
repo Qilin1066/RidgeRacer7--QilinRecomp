@@ -6428,7 +6428,10 @@ static void draw_now(const Draw& d) {
         const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
         const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
         const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
-        if (HudRect box; target.wide && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, pass_box(d, box))) {
+        HudRect box;
+        const uint32_t corners = target.wide ? pass_box(d, box) : 0;
+        const bool half = corners && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, corners, from_memory);
+        if (half) {
             vertex_push[6] = vertex_push[7] = 0.0f;  // (a pass over one player's half of a split screen: from edge to edge)
         } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
@@ -6446,7 +6449,7 @@ static void draw_now(const Draw& d) {
         const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
         const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
         HudRect place;
-        if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
+        if (flat && !half && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
             // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
             // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
             // menu on it together in the middle.)

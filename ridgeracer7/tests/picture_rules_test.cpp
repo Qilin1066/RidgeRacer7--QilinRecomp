@@ -1,7 +1,7 @@
 // Rules behind the picture, without a GPU or the game: where a program keeps its cameras' 16:9 and depth limit
 // (camera_constants.hpp), the render resolution and width a GPU takes, the pixels a depth surface is made larger and smaller
 // by, the camera's movement (camera_motion.hpp), the HUD's groups (hud_groups.hpp), and what is remembered of a
-// graphics driver that stopped (graphics_care.hpp). With a program's file (an ELF of the
+// graphics driver that stopped (graphics_care.hpp); and how far the log reads around a spoiled heap mark (heap_guard.hpp). With a program's file (an ELF of the
 // player's own) as the argument: where its cameras' constants are.
 #include <array>
 #include <bit>
@@ -16,6 +16,7 @@
 #include "camera_width.hpp"
 #include "elf.hpp"
 #include "graphics_care.hpp"
+#include "heap_guard.hpp"
 #include "hud_groups.hpp"
 #include "picture_memory.hpp"
 #include "render_formats.hpp"
@@ -249,12 +250,23 @@ void hud_groups() {
     // A split screen's passes, as the game draws them: one large triangle, or a quad, over one player's half.
     const rr7::HudRect triangle{-1.0f, 3.0f, -1.0f, 3.0f}, quad{-1.0f, 1.0f, -1.0f, 1.0f};
     const rr7::HudWindow upper{0, 0, 1920, 540}, lower{0, 540, 1920, 1080}, whole{0, 0, 1920, 1080}, left{0, 0, 960, 540};
-    check(rr7::split_pass(upper, 1920, 1080, triangle, 3) && rr7::split_pass(lower, 1920, 1080, triangle, 3) && rr7::split_pass(lower, 1920, 1080, quad, 4) &&
-              rr7::split_pass({0, 64, 256, 128}, 256, 128, triangle, 3),
+    check(rr7::split_pass(upper, 1920, 1080, triangle, 3, false) && rr7::split_pass(lower, 1920, 1080, triangle, 3, true) && rr7::split_pass(lower, 1920, 1080, quad, 4, false) &&
+              rr7::split_pass({0, 64, 256, 128}, 256, 128, triangle, 3, false),
           "a pass over one player's half reaches from side to side");
-    check(!rr7::split_pass(whole, 1920, 1080, triangle, 3) && !rr7::split_pass(left, 1920, 1080, quad, 4) && !rr7::split_pass(upper, 1920, 1080, quad, 3) &&
-              !rr7::split_pass(lower, 1920, 1080, {-0.25f, 0.25f, 0.4f, 0.8f}, 4) && !rr7::split_pass(upper, 1920, 1080, quad, 0),
-          "and nothing else is one: the whole picture's, a quarter's, a triangle over part of it, the mirror, a mesh");
+    check(!rr7::split_pass(whole, 1920, 1080, triangle, 3, false) && !rr7::split_pass(left, 1920, 1080, quad, 4, false) && !rr7::split_pass(upper, 1920, 1080, quad, 3, false) &&
+              !rr7::split_pass(lower, 1920, 1080, {-0.25f, 0.25f, 0.4f, 0.8f}, 4, false) && !rr7::split_pass(upper, 1920, 1080, quad, 0, false) &&
+              !rr7::split_pass(upper, 1920, 1080, quad, 4, true),
+          "and nothing else is one: the whole picture's, a quarter's, a triangle over part of it, the mirror, a mesh, a picture from the game's files");
+}
+// The log's words around a spoiled mark never leave the 64 KB page the mark is in.
+void mark_words() {
+    const auto is = [](uint32_t at, uint32_t from, uint32_t count) {
+        const rr7::MarkWords w = rr7::words_around(at);
+        return w.from == from && w.count == count;
+    };
+    check(is(0x10020100, 0x100200e0, 24), "32 bytes before a mark and 64 from it");
+    check(is(0x10020008, 0x10020000, 18) && is(0x10020000, 0x10020000, 16), "none of the page before");
+    check(is(0x1002fff8, 0x1002ffd8, 10) && is(0xfffffff8, 0xffffffd8, 10), "none of the page after");
 }
 }  // namespace
 
@@ -270,7 +282,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), mark_words();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

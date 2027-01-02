@@ -286,6 +286,11 @@ void hud_groups() {
               !rr7::split_pass(upper, 1920, 1080, quad, 4, true),
           "and nothing else is one: the whole picture's, a quarter's, a triangle over part of it, the mirror, a mesh, a picture from the game's files");
 
+    // The nitrous' streaks, the screen drawn again by a mesh past its edges, go over all of a wider picture (issue 57).
+    check(rr7::screen_again(true, {-1.37f, 1.37f, -1.43f, 1.31f}) && rr7::screen_again(true, quad) && !rr7::screen_again(true, {-1.0f, 0.5f, -1.0f, 1.0f}) &&
+              !rr7::screen_again(true, {-1.0f, 1.0f, -0.9f, 1.0f}) && !rr7::screen_again(false, quad),
+          "the screen drawn again over all of the picture, a part of it, and a file's picture");
+
     // The pause's shade and the introduction's bands, from side to side; and what only looks like one.
     check(rr7::side_to_side({-1.015f, 1.015f, -1, 1}, 4, 1920) && rr7::side_to_side({-1.0f, 0.9995f, 0.6f, 1}, 4, 1920), "a shade and a band reach from side to side");
     check(!rr7::side_to_side({-1, 0.99f, -1, 1}, 4, 1920) && !rr7::side_to_side({-0.9f, 1, -1, 1}, 4, 1920) && !rr7::side_to_side({-1, 1, -1, 1}, 3, 1920), "a panel, and a triangle, don't");

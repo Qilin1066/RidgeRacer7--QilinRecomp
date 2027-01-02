@@ -2541,6 +2541,20 @@ uint32_t pass_box(const Draw& d, HudRect& out) {
     const std::array<float, 8> as_it_stands{1.0f, 1.0f, 0.0f, 0.0f};
     return hud_rect(d, as_it_stands, out, 3.01f) ? d.count : 0;
 }
+// What a flat draw's vertices span across and down, by their first two numbers, as they stand in memory: the other two can be anything
+// (the nitrous' streaks have the noise's place there).
+bool mesh_box(const Draw& d, HudRect& out) {
+    const uint32_t format = d.attribute_format[0], stride = (format >> 8) & 0xff;
+    if ((format & 0xf) != 2 || ((format >> 4) & 0xf) < 2 || stride < 8 || d.count < 3 || d.count > 4096) return false;  // (2: 32-bit floats)
+    out = {2.0f, -2.0f, 2.0f, -2.0f};
+    const uint8_t* from = guest_memory() + d.attribute_address[0] + size_t{d.first} * stride;
+    for (uint32_t i = 0; i < d.count; ++i, from += stride) {
+        const float x = std::bit_cast<float>(load_be32(from)), y = std::bit_cast<float>(load_be32(from + 4));
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        out.x0 = std::min(out.x0, x), out.x1 = std::max(out.x1, x), out.y0 = std::min(out.y0, y), out.y1 = std::max(out.y1, y);
+    }
+    return true;
+}
 // Whether a quad's texture can be made wider (smooth_along_rows), read from guest memory: asked of quads from
 // side to side of a wider picture alone, one or two a frame, and looked at again every kShadeBatches batches.
 bool plain_across(const Draw& d, const TextureUnit& t, uint64_t batch) {
@@ -7101,6 +7115,11 @@ static void draw_now(const Draw& d) {
             return up.faces == 0 && !g_screen_copies.holds(guest_memory(), {t.address, t.control3 & 0xfffff, (t.rect >> 16) * 4, t.rect & 0xffff}, r.wide);
         }));
         const bool half = corners && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, corners, from_files);
+        // (The screen drawn again by a mesh, the nitrous' streaks: as wide as the scene. A pass of three or four vertices from surfaces
+        // alone is stretched by its corners, below.)
+        HudRect mesh;
+        const bool again = target.wide && flat && !half && (!corners || from_files) &&
+                           std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 1 && up.surfaces[0]->wide; }) && mesh_box(d, mesh) && screen_again(true, mesh);
         // (A shade or a band of the game's from side to side, of one colour or a smooth passage: to the wider picture's edges. The race's pause
         // darkened the middle alone, and the bands over a course's introduction ended short of both sides.)
         HudRect shade;
@@ -7110,7 +7129,7 @@ static void draw_now(const Draw& d) {
                               plain_across(d, (*textures)[uploads[0].unit], r.flushes);
         const bool shaded = is_shade && target.wide && hud != 2;
         if (is_shade && top_to_bottom(shade, d.color.height)) g_hud.shade();
-        if ((half || shaded) && target.wide) {
+        if ((half || shaded || again) && target.wide) {
             vertex_push[6] = vertex_push[7] = 0.0f;  // (and a pass over one player's half of a split screen: from edge to edge)
         } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
@@ -7129,7 +7148,7 @@ static void draw_now(const Draw& d) {
         // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
         // edge of a wider picture and in by the insets.
         HudRect place;
-        if (flat && !half && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
+        if (flat && !half && !again && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
             // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
             // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
             // menu on it together in the middle.)

@@ -1361,6 +1361,22 @@ qilin::rt::TranslatedShader make_race_shader(unsigned program) {
     return s;
 }
 
+// A 2D vertex program: one instruction that reads no matrix (the nitrous' streaks, the spot held against a light's depth).
+uint32_t g_flat_spirv[2];
+constexpr std::array<uint32_t, 4> kFlatInstruction{0x00401c6cu ^ 0x3f00u, 0x0040000du, 0x8106c083u, 0x6041ff81u};
+qilin::rt::TranslatedShader make_flat_shader() {
+    qilin::rt::TranslatedShader s{};
+    s.vertex = true, s.address = 0x190000u;
+    g_flat_spirv[0] = 0x07230203u, g_flat_spirv[1] = s.address;
+    s.spirv = g_flat_spirv, s.spirv_words = 2;
+    std::vector<uint8_t> keyed;
+    for (const uint32_t w : kFlatInstruction) keyed.resize(keyed.size() + 4), put_be32(keyed.data() + keyed.size() - 4, w);
+    s.inputs = 1u << 0 | 1u << 3 | 1u << 8, s.outputs = 1u << 0 | 1u << 1 | 1u << 7;
+    s.constants_first = 0, s.constants_end = 1;
+    s.key = fnv(keyed);
+    return s;
+}
+
 qilin::rt::TranslatedShader make_cube_shader() {
     auto s = make_shader(false, 3);
     s.cube_textures = 2;
@@ -1376,7 +1392,8 @@ namespace qilin::rt {
 extern const TranslatedShader kTranslatedShaders[] = {
     make_shader(true, 0),  make_shader(true, 1),  make_shader(true, 2),  make_shader(true, 3),  make_shader(false, 0), make_shader(false, 1),
     make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7),
-    make_cube_shader(),    make_race_shader(0),   make_race_shader(1),   make_race_shader(2),   make_race_shader(3)};
+    make_cube_shader(),    make_race_shader(0),   make_race_shader(1),   make_race_shader(2),   make_race_shader(3),
+    make_flat_shader()};
 extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 }  // namespace qilin::rt
 
@@ -2034,6 +2051,39 @@ bool verify_scaled(rr7::RsxState& s, uint32_t bytes) {
     draw();
     if (g_made_smaller || rr7::renderer_times().surface_textures != copied)
         return std::fprintf(stderr, "the scene was copied, or made the game's size, on its way to the screen\n"), false;
+
+    // What is flat but the scene's own isn't narrowed into the middle of a wider picture (issue 57): the nitrous' streaks, a mesh that
+    // draws that picture again over the whole screen by a texture of noise, whose place stands where the depth would. A mesh over a
+    // part, and a file's picture, are.
+    {
+        constexpr uint32_t kMesh = 26u << 20, kFlatAt = 400;
+        rr7::run_method(s, 0x1e9c, kFlatAt, 0, acts);
+        for (const uint32_t w : kFlatInstruction) rr7::run_method(s, 0x0b80, w, 0, acts);
+        enum class Of { screen, file };
+        const auto narrowed = [&](Of of, float right, bool held) {
+            constexpr std::array<std::array<float, 2>, 6> places{{{-1.4f, -1.4f}, {0, -1.4f}, {1, -1.4f}, {1, 1.4f}, {0, 1.4f}, {-1.4f, 1.4f}}};
+            for (size_t k = 0; k < places.size(); ++k) {
+                uint8_t* const p = rr7::guest_memory() + rr7::kRsxLocal + kMesh + k * kVertexStride;
+                put_be32(p, f(places[k][0] == 1.0f ? right : places[k][0])), put_be32(p + 4, f(places[k][1])), put_be32(p + 8, f(7.0f * static_cast<float>(k))), put_be32(p + 12, f(-3.0f));
+            }
+            run_frame(s, acts, bytes);
+            set(0x0210, {28u << 20});
+            set(0x1ea0, {kFlatAt}), set(0x08e4, {(kFragment + 3 * 128) | 1u});  // (a fragment program that samples two textures)
+            set(0x0a6c, {0x203u, 0, held ? 1u : 0u});
+            set(0x1680, {kMesh}), set(0x1740, {2u | 4u << 4 | kVertexStride << 8});
+            if (of == Of::screen) set(0x1a00, {kColour, 1u | 2u << 4 | 0xa5u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, kWidth << 16 | kHeight, 0}), set(0x1840, {1u << 20 | kPitch});
+            else set(0x1a00, {kTextures, 1u | 2u << 4 | 0x86u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, 256u << 16 | 256u, 0});
+            set(0x1a20, {kTextures, 1u | 2u << 4 | 0x86u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, 256u << 16 | 256u, 0});
+            set(0x1808, {7}), set(0x1814, {5u << 24}), set(0x1808, {0});  // (six vertices, a fan)
+            std::array<float, 8> push{};
+            std::memcpy(push.data(), g_bound.push.data(), sizeof push);
+            return push[6] != 0.0f;
+        };
+        if (narrowed(Of::screen, 1.4f, false)) return std::fprintf(stderr, "the screen drawn again by a mesh and a file's texture is pressed into the middle of a wide picture\n"), false;
+        if (!narrowed(Of::file, 1.4f, false) || !narrowed(Of::file, 1.4f, true) || !narrowed(Of::screen, 0.5f, false))
+            return std::fprintf(stderr, "a file's picture, or a part of the screen, isn't kept in the middle of a wide picture\n"), false;
+        set(0x0a6c, {0x203u, 1, 1});
+    }
 
     // A player's half of a split screen kept and put back, at the size it was drawn too; and as soon as another is drawn.
     constexpr uint32_t kHalf = 25u << 20;

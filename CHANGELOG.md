@@ -97,6 +97,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The announcer beginning to speak just as a crash or another effect sounds no longer ends the game with error code 70 (#58). Now and then both took the same place among the game's sounds. It had nothing to do with the car.
 - On a Mac with Apple silicon a crash report also names the function that called the one at fault, where that one calls no other.
 - The films and the menus' backdrops reach the left and bottom edges of the picture: a thin black line stood there.
 - Above the original resolution the buttons of the pause menu are whole: a thin dark line ran through the frame of each.

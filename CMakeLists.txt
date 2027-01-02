@@ -276,6 +276,12 @@ target_include_directories(ridgeracer7_texture_lists_test PRIVATE ridgeracer7/sr
 target_link_libraries(ridgeracer7_texture_lists_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_texture_lists_test COMMAND ridgeracer7_texture_lists_test)
 set_tests_properties(ridgeracer7_texture_lists_test PROPERTIES TIMEOUT 30)
+# The free voices of its sound library, likewise (sound_voices_test.cpp).
+add_executable(ridgeracer7_sound_voices_test ridgeracer7/tests/sound_voices_test.cpp ridgeracer7/src/sound_voices.cpp)
+target_include_directories(ridgeracer7_sound_voices_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_sound_voices_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_sound_voices_test COMMAND ridgeracer7_sound_voices_test)
+set_tests_properties(ridgeracer7_sound_voices_test PROPERTIES TIMEOUT 30)
 # Its countdown of half-rate frames after a late one (late_frame_test.cpp).
 add_executable(ridgeracer7_late_frame_test ridgeracer7/tests/late_frame_test.cpp)
 target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
@@ -819,6 +825,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/atrac.cpp
     ridgeracer7/src/resource_table.cpp
     ridgeracer7/src/texture_lists.cpp
+    ridgeracer7/src/sound_voices.cpp
     ridgeracer7/src/late_frame.cpp
     ridgeracer7/src/car_scene.cpp
     ridgeracer7/src/heap_guard.cpp

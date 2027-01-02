@@ -1211,6 +1211,26 @@ int cmd_lift(const Args& a) {
     constexpr const char* kTextureDeclarations =
         "namespace rr7 {\nvoid texture_cells_enter();\nvoid texture_cells_leave();\nvoid texture_groups_enter();\nvoid texture_groups_leave();\n"
         "void texture_id_mark_set(uint64_t);\nuint64_t texture_id_mark();\n}\n";
+    // The voices of the game's sound library, taken by several of its threads and given back by another without a lock (issue 58;
+    // ridgeracer7/src/sound_voices.hpp): one taken whole, on both of its ways out (0038FDAC); one given back, from where it is
+    // said to be free (in 00390A74) until its caller has put its request to stop back too (in 0038FF14, its only caller).
+    const std::vector<TextureFunction> voice_functions = {
+        {0x1CD13CCD586393B2ull, 49, {{0x0, "    rr7::sound_voices_enter();\n"}, {0x94, "    rr7::sound_voices_leave();\n"}, {0xC0, "    rr7::sound_voices_leave();\n"}}},
+        {0xF2692BF7E35DF26Full, 37, {{0x70, "    rr7::sound_voices_enter();\n"}}},
+        {0x100E12D41403CD5Bull, 122, {{0x16C, "    rr7::sound_voices_leave();\n"}}},
+    };
+    constexpr const char* kVoiceDeclarations = "namespace rr7 {\nvoid sound_voices_enter();\nvoid sound_voices_leave();\n}\n";
+    std::map<uint32_t, const TextureFunction*> voice_hooks;
+    std::vector<size_t> voice_found(voice_functions.size());
+    for (const auto& [start, f] : cfg->functions())
+        for (const TextureFunction& v : voice_functions)
+            if (f.landing_pads.empty() && v.words == f.words && f.end - f.start == f.words * 4 && shape_of(f) == v.shape) {
+                voice_hooks.emplace(start, &v);
+                ++voice_found[static_cast<size_t>(&v - voice_functions.data())];
+            }
+    // (All or none: the lock is taken in one of them and let go of in another.)
+    const size_t voices_known = static_cast<size_t>(std::ranges::count_if(voice_found, [](size_t n) { return n != 0; }));
+    if (!each_found_once(voice_found)) voice_hooks.clear();
     std::map<uint32_t, const TextureFunction*> texture_hooks;
     for (const auto& [start, f] : cfg->functions())
         for (const TextureFunction& t : texture_functions) {
@@ -1296,6 +1316,10 @@ int cmd_lift(const Args& a) {
                 ++table_hooked;
                 break;
             }
+        if (const auto it = voice_hooks.find(start); it != voice_hooks.end()) {
+            for (const HostBefore& h : it->second->before) input.host_before.emplace_back(start + h.at, h.code);
+            input.declarations = kVoiceDeclarations;
+        }
         if (f.landing_pads.empty() && f.words == frame_function.words)
             if (f.end - f.start == f.words * 4 && shape_of(f) == frame_function.shape) {
                 for (const HostBefore& b : frame_function.before) input.host_before.emplace_back(start + b.at, b.code);
@@ -1342,9 +1366,9 @@ int cmd_lift(const Args& a) {
     // another one than those known then shows which mends it runs without.
     if (const auto entry = std::ranges::find(inputs, elf.entry_code(), &LiftInput::start); entry != inputs.end()) {
         entry->host_before.emplace_back(entry->start,
-                                        std::format("    rr7::lifted_places({}, \"heap {}/{}, texture table {}/{}, texture lists {}/{}, frames {}/1, menu cars {}/{}, memory guard {}/1\");\n",
+                                        std::format("    rr7::lifted_places({}, \"heap {}/{}, texture table {}/{}, texture lists {}/{}, sound voices {}/{}, frames {}/1, menu cars {}/{}, memory guard {}/1\");\n",
                                                     cars_mended, heap_hooked, heap_functions.size(), table_hooked, table_functions.size(), texture_hooks.size(), texture_functions.size(),
-                                                    frame_hooked, cars_known, car_functions.size(), free_hooked) +
+                                                    voices_known, voice_functions.size(), frame_hooked, cars_known, car_functions.size(), free_hooked) +
                                             std::format("    rr7::game_mode_at(0x{:08X}u);\n", mode_at));
         entry->declarations += "namespace rr7 {\nvoid lifted_places(bool, const char*);\nvoid game_mode_at(uint32_t);\n}\n";
     }
@@ -1449,6 +1473,8 @@ int cmd_lift(const Args& a) {
     std::println("the game's table of textures: {} of its 3 functions found, one thread at a time in them (ridgeracer7/src/resource_table.cpp)", table_hooked);
     std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
                  texture_hooks.size(), texture_functions.size());
+    std::println("the game's sound voices: {} of their {} functions found, {} (ridgeracer7/src/sound_voices.hpp)", voices_known, voice_functions.size(),
+                 voice_hooks.empty() ? "not each of them once: NO lock on them" : "one taken or given back at a time");
     std::println("the game's frames: {} of its 1 function found, one late frame costing one (ridgeracer7/src/late_frame.hpp)", frame_hooked);
     std::println("the menus' cars: {} of their {} functions found, {} (ridgeracer7/src/car_scene.hpp)", cars_known, car_functions.size(),
                  cars_mended ? "a car let go of set aside until it is destroyed" : "not each of them once: NO car is set aside");

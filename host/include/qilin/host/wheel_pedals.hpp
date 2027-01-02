@@ -24,12 +24,17 @@ public:
     explicit PedalAxes(const std::vector<int16_t>& start, const std::vector<bool>& known = {}) {
         for (size_t i = 0; i < start.size(); ++i) axes_.push_back({start[i], start[i], start[i], i >= known.size() || known[i]});
     }
+    // The pedals' axes where the kind of wheel is known to have them in an order of its own (wheel.hpp's pedal_order).
+    void order(int gas, int brake) {
+        if (gas > 0 && brake > 0 && static_cast<size_t>(std::max(gas, brake)) < axes_.size()) order_[0] = static_cast<size_t>(gas), order_[1] = static_cast<size_t>(brake);
+    }
     bool knows(size_t axis) const { return axis >= axes_.size() || axes_[axis].known; }
     // SDL's first value of an axis that had none as it was opened.
     void rests(size_t axis, int value) {
         if (axis >= axes_.size() || axes_[axis].known) return;
         Axis& a = axes_[axis];
         a.rest = a.heard = value, a.known = true;
+        a.travelled = std::abs(a.now - value) > 3000 && a.reported;
         if (!a.reported) a.now = value;
     }
     // Every report of an axis, in order.
@@ -39,19 +44,28 @@ public:
         if (value == a.now) return;
         a.jumped = axis > 0 && a.known && !a.reported && std::abs(value) > 29000 && std::abs(value - a.rest) > 24000;
         if (a.jumped) a.first = value;
+        a.fresh = axis > 0 && a.known && !a.reported && std::abs(a.rest) <= kMiddle;
         a.reported = true, a.now = value;
         if (std::abs(value) < 29000 && std::abs(value - a.heard) > 1500) a.stepped = true;
+        if (std::abs(value - a.rest) > 3000) a.travelled = true;
     }
     // After each poll's reports. A wheel that hasn't sent any yet has values of its driver's own: the middle, or (Linux) the
     // bottom of each axis, which for pedals that rest at the top is all the way down. Its first report then puts all its
     // pedals at their ends at once, just after it was opened, and that is where they rest. One axis alone is never taken so:
-    // that is a foot, however fast.
+    // that is a foot, however fast. Windows says "the middle" of every axis until a wheel is first touched, which may be minutes
+    // later: two axes heard of for the first time at once, out of the very middle, are such a report whenever it comes, and a
+    // pedal part way down in it is one that is being pressed. So are three from one end to the other: nobody has three feet.
     void polled(uint64_t now) {
         if (!since_) since_ = now + 1;
-        const bool first_report = now < since_ + 1000 && std::count_if(axes_.begin(), axes_.end(), [](const Axis& a) { return a.jumped; }) > 1;
+        const auto jumps = std::count_if(axes_.begin(), axes_.end(), [](const Axis& a) { return a.jumped; });
+        const bool first_report = jumps > (now < since_ + 1000 ? 1 : 2);
+        const bool out_of_middle = std::count_if(axes_.begin(), axes_.end(), [](const Axis& a) { return a.fresh; }) > 1 &&
+                                   std::any_of(axes_.begin(), axes_.end(), [](const Axis& a) { return a.fresh && a.jumped; });
         for (Axis& a : axes_) {
-            if (first_report && a.jumped) a.rest = a.heard = a.first;
-            a.jumped = false;
+            if (a.jumped && (first_report || (out_of_middle && a.fresh))) a.rest = a.heard = a.first, a.travelled = false;
+            else if (out_of_middle && a.fresh) a.late = true;
+            if (out_of_middle && a.fresh) a.settled = false, a.still_at = 0;
+            a.jumped = a.fresh = false;
         }
         for (size_t i = 1; i < axes_.size(); ++i) doubt(i, now);
         weigh(now);
@@ -60,19 +74,28 @@ public:
     int value(size_t axis) const { return axis < axes_.size() ? axes_[axis].now : 0; }
     // Whether its driver has said anything of it yet: until then value() is the middle, or a bottom, that nobody pressed.
     bool told(size_t axis) const { return axis < axes_.size() && (axes_[axis].known || axes_[axis].reported); }
+    // Whether it has been clearly away from where it rests.
+    bool travelled(size_t axis) const { return axis < axes_.size() && axes_[axis].travelled; }
     float gas() const { return pedal(0); }
     float brake() const { return pedal(1); }
+    // The axis each is on, 0 for none; the same one where they share it.
+    size_t gas_axis() const { return axis_of(0); }
+    size_t brake_axis() const { return axis_of(1); }
 
 private:
     struct Axis {
         int rest = 0, now = 0, first = 0;
         bool known = true, reported = false, jumped = false;
+        bool fresh = false;      // heard of for the first time, out of the very middle, since the last poll
+        bool late = false;       // that middle was nobody's word (polled()): part way down then, its rest not seen yet
+        bool travelled = false;
         // (doubt())
         int heard = rest, still = rest;  // the first value heard of it; where it has been since `still_at`
         uint64_t still_at = 0;
         bool stepped = false;            // it was somewhere between: a lever that knows only its ends never is
         bool settled = false;
     };
+    static constexpr int kMiddle = 1500;  // as far as an axis that rests in the middle may be from it
     static bool at_end(int value) { return std::abs(value) > 16384; }
     // The end where all the other pedals rest: 1 the top, -1 the bottom, 0 none or not the same.
     int others_rest(size_t axis) const {
@@ -97,10 +120,11 @@ private:
         const uint64_t still_for = now + 1 - a.still_at;
         const int others = others_rest(axis);
         const bool middle = !at_end(a.rest);
+        if (middle && std::abs(a.heard) <= kMiddle && !a.late) return;  // (truly the middle: two pedals on it, or none)
         if (others && a.now * others > 29000 && (middle ? a.stepped : a.rest * others < 0)) {
             if (still_for >= 500) {
                 const int was = a.rest;
-                a.rest = a.now, a.settled = true;
+                a.rest = a.now, a.settled = true, a.travelled = false;
                 if (!middle) in_question(axis, was);
             }
             return;
@@ -134,22 +158,42 @@ private:
     }
     // May yet be a pedal, so that the one after it isn't taken for it: nothing heard of it, or held part way down. (One in
     // the very middle that never was anywhere else is no pedal.)
-    static bool open(const Axis& a) { return !a.known || (!a.settled && (a.stepped || std::abs(a.heard) > 1500)); }
-    // The axes after the wheel's own that rest at an end, in order: the first is the accelerator, the second the brake. None:
-    // both share the axis after the wheel's, which rests in the middle.
-    float pedal(size_t which) const {
-        size_t found = 0;
-        const bool apart = std::any_of(axes_.begin() + (axes_.empty() ? 0 : 1), axes_.end(), [](const Axis& a) { return at_end(a.rest); });
-        for (size_t i = 1; apart && i < axes_.size(); ++i) {
-            const Axis& a = axes_[i];
-            if (!at_end(a.rest) && !open(a)) continue;
-            if (found++ != which) continue;
-            if (!at_end(a.rest)) return 0;
-            return std::clamp(static_cast<float>(a.rest > 0 ? 32767 - a.now : a.now + 32768) / 65535.0f, 0.0f, 1.0f);
-        }
-        if (found || axes_.size() < 2) return 0;
-        return std::clamp(static_cast<float>(which == 0 ? -axes_[1].now : axes_[1].now) / 32767.0f, 0.0f, 1.0f);
+    static bool open(const Axis& a) { return !a.known || (!a.settled && (a.late || std::abs(a.heard) > kMiddle)); }
+    // The axis both pedals share (a driver set to "combined pedals", a wheel in its compatibility mode), 0 for none: one that
+    // rests in the very middle and moves, while nothing has come from those that rest at an end. Such a driver may still list
+    // the axes the pedals would have had apart; they stay where they are. With none at an end it is the one after the
+    // wheel's, until another moves.
+    size_t shared() const {
+        bool apart = false;
+        for (size_t i = 1; i < axes_.size(); ++i)
+            if (at_end(axes_[i].rest)) {
+                if (axes_[i].travelled) return 0;
+                apart = true;
+            }
+        for (size_t i = 1; i < axes_.size(); ++i)
+            if (const Axis& a = axes_[i]; a.known && !a.late && a.stepped && a.travelled && std::abs(a.rest) <= kMiddle) return i;
+        return apart || axes_.size() < 2 ? 0 : 1;
     }
+    // The axes after the wheel's own that rest at an end, in the kind's own order, or the first the accelerator and the second
+    // the brake.
+    size_t axis_of(size_t which) const {
+        if (const size_t both = shared()) return both;
+        if (order_[which]) return at_end(axes_[order_[which]].rest) ? order_[which] : 0;
+        size_t found = 0;
+        for (size_t i = 1; i < axes_.size(); ++i) {
+            const bool pedal = at_end(axes_[i].rest);
+            if ((pedal || open(axes_[i])) && found++ == which) return pedal ? i : 0;
+        }
+        return 0;
+    }
+    float pedal(size_t which) const {
+        const size_t at = axis_of(which);
+        if (!at) return 0;
+        const Axis& a = axes_[at];
+        if (!at_end(a.rest)) return std::clamp(static_cast<float>(which == 0 ? a.rest - a.now : a.now - a.rest) / 32767.0f, 0.0f, 1.0f);
+        return std::clamp(static_cast<float>(a.rest > 0 ? 32767 - a.now : a.now + 32768) / 65535.0f, 0.0f, 1.0f);
+    }
+    size_t order_[2] = {0, 0};
     std::vector<Axis> axes_;
     struct Question {
         size_t one = 0, other = 0;     // the axes (0: nothing in question)

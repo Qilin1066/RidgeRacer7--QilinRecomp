@@ -55,6 +55,12 @@ bool Display::pads_used_within(uint64_t) const { return false; }
 std::vector<SDL_Gamepad*> Display::menu_pads() const { return {}; }
 std::vector<std::string> Display::unusable_pads() const { return {"Wireless Controller is connected, but its buttons aren't known here: a gamecontrollerdb.txt with a line for it, in the game's data folder, makes it work."}; }
 std::vector<PadShown> Display::pads_shown() const { return {shown_wheel(0, 1, 1, 0)}; }
+WheelNote note_there = WheelNote::compatibility;
+bool pedal_moved_there = false;
+std::vector<AxesShown> Display::axes_shown() const {
+    using Is = AxesShown::Is;
+    return {{"Logitech G27 Racing Wheel USB", true, pedal_moved_there, note_there, {{0.5f, Is::wheel}, {1, Is::unused}, {1, Is::gas}, {0, Is::brake}, {0.5f, Is::both}}}};
+}
 bool Display::has_joystick() const { return true; }
 PedalStep pedals_at = PedalStep::off;
 void Display::learn_pedals(bool on) { pedals_at = on ? PedalStep::let_go : PedalStep::off; }
@@ -874,6 +880,12 @@ struct MenuLayoutTest {
         s.wide_offered = false, menu.look_for_screens();
         expect(!menu.opening_, "a player who has set it isn't asked");
         s.aspect_ratio = "16:9", s.wide_offered = true;
+        // What is said of a wheel, each in its turn.
+        menu.ok_ = true, draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true;
+        for (const auto note : {qilin::host::WheelNote::starting, qilin::host::WheelNote::no_pedals, qilin::host::WheelNote::none})
+            qilin::host::note_there = note, frames(1);
+        qilin::host::pedal_moved_there = true, frames(1);
+        qilin::host::pedal_moved_there = false, qilin::host::note_there = qilin::host::WheelNote::compatibility;
         // The pedals, as the steps come.
         menu.ok_ = true, draw = &Menu::draw_menu, menu.open_ = menu.save_copies_read_ = true, frames(3);
         qilin::host::pedals_at = qilin::host::PedalStep::gas, frames(1);

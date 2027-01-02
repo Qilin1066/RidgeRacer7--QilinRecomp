@@ -392,8 +392,9 @@ struct Display::Impl {
         SDL_JoystickID id = 0;
         std::string device;  // its GUID
         bool wheel = false;
-        bool laid_out = false;  // its layout is wheel.hpp's: its pedals are where they rest, not where the layout says
+        bool laid_out = false;  // its layout is wheel.hpp's, or has no pedals: they are where they rest, not where the layout says
         PedalAxes axes;
+        std::vector<bool> said;  // the axes whose first movement is in the log
     };
     std::vector<Stick> sticks;
     std::vector<std::string> laid_out_wheels;    // the kinds map_wheel made a layout for, this run (SDL keeps it for the kind)
@@ -426,8 +427,35 @@ struct Display::Impl {
         if (!j) return;  // (a wheel's own failure is map_wheel's or open_pad's to say)
         std::vector<bool> known;
         for (int a = 0; a < SDL_GetNumJoystickAxes(j); ++a) known.push_back(SDL_GetJoystickAxisInitialState(j, a, nullptr));
+        const std::vector<int16_t> start = axes_at_start(j);
         sticks.push_back({j, id, device, wheel, std::find(laid_out_wheels.begin(), laid_out_wheels.end(), device) != laid_out_wheels.end(),
-                          PedalAxes(axes_at_start(j), known)});
+                          PedalAxes(start, known), std::vector<bool>(start.size(), false)});
+#ifdef _WIN32
+        constexpr bool as_described = false;
+#else
+        constexpr bool as_described = true;
+#endif
+        if (wheel) {
+            const PedalOrder order = pedal_order(SDL_GetJoystickVendor(j), SDL_GetJoystickProduct(j), static_cast<int>(start.size()), as_described);
+            sticks.back().axes.order(order.gas, order.brake);
+        }
+        std::string at;
+        for (size_t a = 0; a < start.size(); ++a) at += (a ? ", " : "") + (known[a] ? std::to_string(start[a]) : std::string("nothing yet"));
+        say("controllers: the axes of \"%s\" as it is opened: %s", SDL_GetJoystickName(j) ? SDL_GetJoystickName(j) : "?", at.empty() ? "none" : at.c_str());
+    }
+    // Whether a wheel's layout has both pedals on axes. One that isn't ours (the player's file, another program's) may leave them
+    // out, or have them as buttons; SDL's axes then say nothing of them.
+    static bool has_pedals(SDL_Gamepad* pad) {
+        int n = 0;
+        bool left = false, right = false;
+        SDL_GamepadBinding** const all = SDL_GetGamepadBindings(pad, &n);
+        for (int i = 0; all && i < n; ++i) {
+            if (all[i]->input_type != SDL_GAMEPAD_BINDTYPE_AXIS || all[i]->output_type != SDL_GAMEPAD_BINDTYPE_AXIS) continue;
+            left = left || all[i]->output.axis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+            right = right || all[i]->output.axis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        }
+        SDL_free(all);
+        return left && right;
     }
     void read_sticks() {
         int n = 0;
@@ -524,7 +552,8 @@ struct Display::Impl {
             read_stick(id);
             // (Read since before it had its layout, where it couldn't be opened as a pad at first.)
             for (Stick& one : sticks)
-                if (one.id == id) one.laid_out = std::find(laid_out_wheels.begin(), laid_out_wheels.end(), one.device) != laid_out_wheels.end();
+                if (one.id == id)
+                    one.laid_out = std::find(laid_out_wheels.begin(), laid_out_wheels.end(), one.device) != laid_out_wheels.end() || !has_pedals(pad);
         }
         {
             char guid[33]{};
@@ -1656,6 +1685,12 @@ bool Display::poll() {
         for (size_t a = 0; a < stick.axes.size(); ++a)
             if (Sint16 v = 0; !stick.axes.knows(a) && SDL_GetJoystickAxisInitialState(stick.joystick, static_cast<int>(a), &v)) stick.axes.rests(a, v);
         stick.axes.polled(now_ms);
+        for (size_t a = 0; a < stick.said.size(); ++a)
+            if (!stick.said[a] && stick.axes.travelled(a)) {
+                stick.said[a] = true;
+                const char* const name = SDL_GetJoystickName(stick.joystick);
+                say("controllers: axis %zu of \"%s\" moves (now %d)", a, name ? name : "?", stick.axes.value(a));
+            }
     }
     if (d.learner.running()) {
         std::vector<PedalLearner::Axis> axes;
@@ -1930,6 +1965,32 @@ std::vector<PadShown> Display::pads_shown() const {
                                        {axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)}, impl_->deadzone));
     }
     if (float gas = 0, brake = 0; !has_wheel() && impl_->set_pedals(gas, brake)) out.push_back(shown_pedals(impl_->lone_gas, impl_->lone_brake));
+    return out;
+}
+std::vector<AxesShown> Display::axes_shown() const {
+    using Is = AxesShown::Is;
+    std::vector<AxesShown> out;
+    const PedalPlaces& own = impl_->pedals;
+    float ignored = 0;
+    const bool own_there = impl_->set_pedals(ignored, ignored);
+    for (const Impl::Stick& stick : impl_->sticks) {
+        AxesShown shown;
+        const char* const name = SDL_GetJoystickName(stick.joystick);
+        shown.name = name ? name : "";
+        shown.wheel = stick.wheel;
+        if (stick.wheel)
+            shown.note = wheel_note(SDL_GetJoystickVendor(stick.joystick), SDL_GetJoystickProduct(stick.joystick), static_cast<int>(stick.axes.size()));
+        for (size_t a = 0; a < stick.axes.size(); ++a) {
+            const auto pedal = [&](const PedalPlace& place, size_t found) {
+                return own_there ? place.device == stick.device && place.axis == static_cast<int>(a) : stick.wheel && stick.laid_out && a && found == a;
+            };
+            const bool gas = pedal(own.gas, stick.axes.gas_axis()), brake = pedal(own.brake, stick.axes.brake_axis());
+            const Is is = gas && brake ? Is::both : gas ? Is::gas : brake ? Is::brake : stick.wheel && a == 0 ? Is::wheel : Is::unused;
+            shown.axes.push_back({static_cast<float>(stick.axes.value(a) + 32768) / 65535.0f, is});
+            shown.pedal_moved = shown.pedal_moved || ((a || !stick.wheel) && stick.axes.travelled(a));
+        }
+        out.push_back(std::move(shown));
+    }
     return out;
 }
 std::vector<std::string> Display::unusable_pads() const {

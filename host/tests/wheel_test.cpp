@@ -196,6 +196,109 @@ int main() {
         both.go(1, 0, 1000), both.go(1, 32767, 20000);
         check(both.a.gas() == 0 && near(both.a.brake(), 1), "and the other way");
     }
+    {
+        // The forms a G27 and its like come in (every 16 ms a poll).
+        struct Form {
+            PedalAxes a;
+            uint64_t now = 1000;
+            void hold(uint64_t ms) {
+                for (const uint64_t end = now + ms; now < end; now += 16) a.polled(now);
+            }
+            void go(int axis, int to, uint64_t ms = 200) {
+                for (int from = a.value(static_cast<size_t>(axis)), i = 1; i <= 6; ++i) a.moved(axis, from + (to - from) * i / 6), hold(16);
+                hold(ms);
+            }
+        };
+        for (const int16_t end : {int16_t{32767}, int16_t{-32768}}) {
+            // "Combined pedals", with the axes they would have apart still listed and never moving.
+            Form joined{PedalAxes({0, 0, end, end})};
+            joined.hold(60000);
+            check(joined.a.gas() == 0 && joined.a.brake() == 0, "pedals on one axis beside idle ones: at rest");
+            joined.go(1, -32768, 6000);
+            check(near(joined.a.gas(), 1) && joined.a.brake() == 0 && joined.a.gas_axis() == 1, "the gas is its one half");
+            joined.go(1, 0), joined.go(1, 32767, 6000);
+            check(joined.a.gas() == 0 && near(joined.a.brake(), 1) && joined.a.brake_axis() == 1, "the brake the other");
+            joined.go(1, 0), joined.go(1, -16384);
+            check(near(joined.a.gas(), 0.5f) && joined.a.brake() == 0, "and held long it still rests in the middle");
+
+            // The same, none of it known before the first report.
+            Form told{PedalAxes({0, 0, 0, 0}, {false, false, false, false})};
+            told.hold(5000), told.a.moved(1, 128), told.a.moved(2, end), told.a.moved(3, end);
+            told.a.rests(1, 128), told.a.rests(2, end), told.a.rests(3, end), told.hold(100);
+            check(told.a.gas() == 0 && told.a.brake() == 0 && !told.a.travelled(2), "heard of late, a little off the middle: at rest");
+            told.go(1, -32768);
+            check(near(told.a.gas(), 1) && told.a.brake() == 0, "and the gas");
+
+            // A little stick before the pedals isn't them for longer than until one of them moves.
+            Form stick{PedalAxes({0, 0, end, end})};
+            stick.hold(500), stick.go(1, -20000), stick.go(1, 0), stick.go(2, -1 - end);
+            check(near(stick.a.gas(), 1) && stick.a.brake() == 0, "a stick moved before the pedals: they are the pedals once pressed");
+            stick.go(1, 20000);
+            check(near(stick.a.gas(), 1) && stick.a.brake() == 0, "and it is no pedal any more");
+
+            // Windows: "the middle" of everything until the wheel is first touched, here after a minute.
+            Form quiet{PedalAxes({0, 0, 0, 0})};
+            quiet.hold(60000), quiet.a.moved(0, 900);
+            for (const int axis : {1, 2, 3}) quiet.a.moved(axis, end);
+            quiet.hold(100);
+            check(quiet.a.gas() == 0 && quiet.a.brake() == 0, "first heard of after a minute: at rest, nothing pressed");
+            quiet.go(1, -1 - end);
+            check(near(quiet.a.gas(), 1) && quiet.a.brake() == 0, "then the gas");
+            quiet.go(1, end), quiet.go(2, -1 - end);
+            check(quiet.a.gas() == 0 && near(quiet.a.brake(), 1), "and the brake");
+
+            // The same, woken by the gas itself, part way down; also where there are two pedals only.
+            for (const int axes : {3, 4}) {
+                Form woken{PedalAxes(std::vector<int16_t>(static_cast<size_t>(axes), 0))};
+                woken.hold(60000), woken.a.moved(1, end / 3);
+                for (int axis = 2; axis < axes; ++axis) woken.a.moved(axis, end);
+                woken.hold(100);
+                check(woken.a.brake() == 0, "woken by a pedal: the other one isn't pressed");
+                woken.go(1, -1 - end), woken.go(1, end, 1000);
+                check(woken.a.gas() == 0 && woken.a.brake() == 0, "let go, it is at rest");
+                woken.go(1, -1 - end);
+                check(near(woken.a.gas(), 1) && woken.a.brake() == 0, "and the gas from then on");
+                woken.go(1, end), woken.go(2, -1 - end);
+                check(woken.a.gas() == 0 && near(woken.a.brake(), 1), "and the brake the brake");
+            }
+
+            // Said to be at the one end, all three really at the other, long after the wheel was opened.
+            const int16_t wrong = static_cast<int16_t>(-1 - end);
+            Form turned{PedalAxes({0, wrong, wrong, wrong})};
+            turned.hold(60000);
+            for (const int axis : {1, 2, 3}) turned.a.moved(axis, end);
+            turned.hold(100);
+            check(turned.a.gas() == 0 && turned.a.brake() == 0, "three at once from end to end: no feet");
+
+            // Linux, macOS: the clutch first.
+            Form clutch{PedalAxes({0, end, end, end})};
+            const PedalOrder order = pedal_order(0x046d, 0xc29b, 4, true);
+            clutch.a.order(order.gas, order.brake), clutch.hold(100), clutch.go(2, -1 - end);
+            check(near(clutch.a.gas(), 1) && clutch.a.brake() == 0, "a G27 as it describes itself: the third axis is the gas");
+            clutch.go(2, end), clutch.go(3, -1 - end);
+            check(clutch.a.gas() == 0 && near(clutch.a.brake(), 1), "the fourth the brake");
+            clutch.go(3, end), clutch.go(1, -1 - end);
+            check(clutch.a.gas() == 0 && clutch.a.brake() == 0, "the second, its clutch, neither");
+            Form both{PedalAxes({0, 0, end, end})};
+            both.a.order(order.gas, order.brake), both.hold(100), both.go(1, -32768);
+            check(near(both.a.gas(), 1) && both.a.brake() == 0, "the same one with its pedals joined");
+        }
+        // Compatibility mode: the wheel and one axis for both, nothing else.
+        Form two{PedalAxes({0, 128})};
+        two.hold(60000), two.go(1, -32768);
+        check(near(two.a.gas(), 1) && two.a.brake() == 0, "two axes only: the gas");
+        two.go(1, 128), two.go(1, 32767);
+        check(two.a.gas() == 0 && near(two.a.brake(), 1), "and the brake");
+        // Joined on a later axis.
+        Form later{PedalAxes({0, 0, 0})};
+        later.hold(6000), later.go(2, -32768);
+        check(near(later.a.gas(), 1) && later.a.brake() == 0, "the axis that moves is the one the two share");
+
+        check(pedal_order(0x046d, 0xc29b, 4, false).gas == 0 && pedal_order(0x046d, 0xc29b, 2, true).gas == 0 && pedal_order(0x046d, 0xc29a, 4, true).gas == 0 &&
+                  pedal_order(0x046d, 0xc299, 4, true).gas == 2 && pedal_order(0x046d, 0xc24f, 4, true).brake == 3, "whose order is another one");
+        check(wheel_note(0x046d, 0xc294, 2) == WheelNote::compatibility && wheel_note(0x046d, 0xc29b, 4) == WheelNote::none && wheel_note(0x046d, 0xc29b, 1) == WheelNote::no_pedals &&
+                  wheel_note(0x046d, 0xc261, 1) == WheelNote::starting && wheel_note(0x044f, 0xb677, 4) == WheelNote::none, "what is said of a wheel");
+    }
     const std::string other = "03000000000000000000000000000001";
     {
         // The settings' text, and what isn't one.

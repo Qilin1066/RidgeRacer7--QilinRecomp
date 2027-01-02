@@ -152,6 +152,8 @@ public:
     std::vector<SDL_Gamepad*> menu_pads() const;
     // All that are open, for a page that tests them, as of the last poll; the player's own pedals too, where no wheel has them.
     std::vector<PadShown> pads_shown() const;
+    // Every axis of the wheels, and of what the player's pedals are on or may be while they set them.
+    std::vector<AxesShown> axes_shown() const;
     // What is plugged in and can't be played with, a sentence each: not opened yet, or its buttons aren't known. Asked for at
     // each picture that shows it: those not opened are tried again meanwhile.
     std::vector<std::string> unusable_pads() const;

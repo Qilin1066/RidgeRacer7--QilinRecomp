@@ -99,6 +99,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - On a Mac with Apple silicon a crash report also names the function that called the one at fault, where that one calls no other.
 - The films and the menus' backdrops reach the left and bottom edges of the picture: a thin black line stood there.
+- Above the original resolution the buttons of the pause menu are whole: a thin dark line ran through the frame of each.
 - A backup or cloud program holding an old copy of a save no longer stops the game from saving.
 - A save the disk refused is written as soon as it can be, at the latest when you quit. A replay is not: save it again.
 - If the drive with your saves is away for a moment, the game says so and never starts anew over your progress.

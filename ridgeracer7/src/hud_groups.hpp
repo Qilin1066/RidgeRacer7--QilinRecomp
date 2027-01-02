@@ -43,6 +43,51 @@ inline EdgeFit whole_picture_fit(const HudRect& place, uint32_t vertices, uint32
     along(place.x0, place.x1, fit.scale_x, fit.move_x), along(place.y0, place.y1, fit.scale_y, fit.move_y);
     return fit;
 }
+// A frame's 2D quads so far, and where a new one's sides are to lie so that it meets them (above the game's own resolution).
+// The game puts a button's frame, a panel, together from pieces that don't quite meet: one ends at 709.0, the next begins at
+// 709.3. At its own size no pixel's middle lies between the two; drawn twice as large one does, and a dark line ran through every
+// button of the pause menu. So where two that stand in one row (or column) have sides that the game's own pixels can't tell
+// apart, the later one's goes to the earlier one's; the same for two that lie over each other by as little, a line twice as bright.
+class HudSeams {
+public:
+    void begin() { drawn_.clear(); }
+    // `place` as it is to be drawn on a picture of `width` by `height` of the game's pixels; remembered as that.
+    HudRect met(HudRect place, uint32_t width, uint32_t height) {
+        constexpr size_t kMost = 1024;  // (a frame has some hundreds)
+        if (!width || !height || !(place.x1 > place.x0) || !(place.y1 > place.y0)) return place;
+        const HudRect was = place;
+        for (size_t i = drawn_.size(); i-- > 0;) {
+            const HudRect& d = drawn_[i];
+            if (level(d.y0, was.y0, height) && level(d.y1, was.y1, height)) join(was.x0, was.x1, d.x0, d.x1, width, place.x0, place.x1);
+            if (level(d.x0, was.x0, width) && level(d.x1, was.x1, width)) join(was.y0, was.y1, d.y0, d.y1, height, place.y0, place.y1);
+        }
+        if (drawn_.size() < kMost) drawn_.push_back(place);
+        return place;
+    }
+    // What the viewport is made larger by and moved by for `from` to be drawn at `to`; across, the vertex program has divided by `narrowed`.
+    static EdgeFit fit(const HudRect& from, const HudRect& to, float narrowed = 1.0f) {
+        EdgeFit out;
+        const auto along = [](float low, float high, float to_low, float to_high, float by, float& scale, float& move) {
+            if (low == to_low && high == to_high) return;
+            scale = (to_high - to_low) / (high - low), move = (1 - scale + (to_low - scale * low) / by) / 2;
+        };
+        along(from.x0, from.x1, to.x0, to.x1, narrowed, out.scale_x, out.move_x), along(from.y0, from.y1, to.y0, to.y1, 1.0f, out.scale_y, out.move_y);
+        return out;
+    }
+
+private:
+    static float pixels(float at, uint32_t size) { return (at + 1) / 2 * static_cast<float>(size); }
+    // (The first of the game's pixels whose middle is not before `at`.)
+    static bool same_pixel(float a, float b, uint32_t size) { return std::ceil(pixels(a, size) - 0.5f) == std::ceil(pixels(b, size) - 0.5f); }
+    static bool level(float a, float b, uint32_t size) { return std::fabs(pixels(a, size) - pixels(b, size)) < 1.0f; }
+    // (Only a piece of some size: one of a pixel or two would be half gone.)
+    static void join(float low, float high, float other_low, float other_high, uint32_t size, float& to_low, float& to_high) {
+        if (pixels(high, size) - pixels(low, size) < 2.0f) return;
+        if (low == to_low && low != other_high && same_pixel(low, other_high, size)) to_low = other_high;
+        if (high == to_high && high != other_low && same_pixel(high, other_low, size)) to_high = other_low;
+    }
+    std::vector<HudRect> drawn_;
+};
 // Whether a quad reaches from side to side of the game's picture, to within a pixel: a shade over the race, a band above and below it.
 inline bool side_to_side(const HudRect& place, uint32_t vertices, uint32_t width) {
     const float pixel = width ? 2.0f / static_cast<float>(width) : 0.0f;
@@ -176,11 +221,12 @@ inline bool hud_within(const HudRect& r, const HudRect& in) {
 class HudGroups {
 public:
     std::vector<HudRect> now;  // this frame's 2D so far
+    HudSeams seams;
 
     // A frame's drawing begins, and a picture's between two; then each 2D draw as it comes; then a shade over the whole picture.
     // What comes after a shade with 2D under it is a menu over the race (the pause): it stays together in the middle, and is none of
     // the HUD's groups. (The pause's title, where the course map had long stood, went to the side with it, "MENU" left behind.)
-    void begin() { drawn_ = over_ = false, backdrop_ = 0; }
+    void begin() { drawn_ = over_ = false, backdrop_ = 0, seams.begin(); }
     void drew() { drawn_ = true; }
     void shade() { over_ = drawn_; }
     bool over() const { return over_; }

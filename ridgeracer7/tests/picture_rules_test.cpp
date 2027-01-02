@@ -371,6 +371,31 @@ void halves() {
         check(right && 2 * 1280 >= w && 2 * 720 >= h, "larger ones by halves");
     }
 }
+// The pieces of a button's frame, which end and begin between the middles of two of the game's pixels, meet at any resolution.
+void seams() {
+    const auto quad = [](float x0, float x1, float y0, float y1) { return rr7::HudRect{x0 / 960 - 1, x1 / 960 - 1, y0 / 540 - 1, y1 / 540 - 1}; };
+    const auto px = [](float ndc) { return (ndc + 1) * 960; };
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-2f; };
+    rr7::HudSeams s;
+    const auto met = [&](const rr7::HudRect& r) { return s.met(r, 1920, 1080); };
+    const rr7::HudRect left = quad(664.0f, 709.0f, 432, 516), middle = quad(709.35f, 1211.0f, 432, 516);
+    const rr7::HudRect first = met(left), second = met(middle);
+    check(first.x0 == left.x0 && first.x1 == left.x1 && second.x0 == left.x1 && second.x1 == middle.x1 && second.y0 == middle.y0, "two pieces that no pixel's middle parts meet");
+    check(near(px(met(quad(1210.8f, 1256, 432, 516)).x0), 1211), "and two that lie over each other by as little");
+    check(near(px(met(quad(1256.6f, 1300, 432, 516)).x0), 1256.6f), "a gap the game itself shows stays");
+    check(near(px(met(quad(709.35f, 900, 470, 480)).x0), 709.35f), "what doesn't stand in one row with it stays");
+    const rr7::HudRect under = quad(664, 709, 516.3f, 560);
+    check(near((met(under).y0 + 1) * 540, 516), "one under another too");
+    s.begin();
+    check(met(middle).x0 == middle.x0, "another frame's pieces are forgotten");
+    // By the viewport, as it is drawn: in the picture's own shape, and narrowed into the middle of a wider one.
+    for (const float narrowed : {1.0f, 4.0f / 3}) {
+        const rr7::EdgeFit fit = rr7::HudSeams::fit(middle, second, narrowed);
+        const auto shown = [&](float ndc) { return fit.move_x + (1 + ndc / narrowed) / 2 * fit.scale_x; };
+        check(fit.scale_y == 1 && fit.move_y == 0 && std::fabs(shown(middle.x0) - (1 + second.x0 / narrowed) / 2) < 1e-5f && std::fabs(shown(middle.x1) - (1 + second.x1 / narrowed) / 2) < 1e-5f,
+              "the viewport puts the piece where it is to lie");
+    }
+}
 // A film's picture, three quarters of a pixel to the right and up, reaches the screen's edges; what isn't a whole picture stays.
 void whole_pictures() {
     const float x = 0.75f / 960, y = 0.75f / 540;
@@ -501,7 +526,7 @@ int main(int argc, char** argv) {
                     found.distances[1], found.candidates.size());
         return found.known ? 0 : 1;
     }
-    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words(), halves(), whole_pictures(), short_memory(), left_out();
+    cameras(), sizes(), memory(), memory_kinds(), camera_widths(), depth_rows(), care(), banner(), camera_moves(), scenes(), hud_groups(), screen_copies(), mark_words(), halves(), seams(), whole_pictures(), short_memory(), left_out();
     if (!g_failures) std::printf("the picture's rules hold\n");
     return g_failures ? 1 : 0;
 }

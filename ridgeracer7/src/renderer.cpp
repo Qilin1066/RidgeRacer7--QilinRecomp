@@ -7139,6 +7139,9 @@ static void draw_now(const Draw& d) {
             }
             if (!d.indexed) fit = whole_picture_fit(place, d.count, d.color.width, d.color.height);
             if (target.wide) fit.scale_x = 1.0f, fit.move_x = 0.0f;  // (in the middle there, if not stretched)
+            // (Above the game's own resolution: pieces of one frame or panel that don't quite meet, made to. Not the whole picture's.)
+            if (k > 1 && !d.indexed && d.count == 4 && !fit.any())
+                fit = HudSeams::fit(place, g_hud.seams.met(place, d.color.width, d.color.height), target.wide && vertex_push[6] < 1.0f ? 1.0f / (1.0f - vertex_push[6]) : 1.0f);
             int side = 0, end = 0;
             if (!g_hud.over() && (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0))) g_hud.side(place, side, end);
             if (side != 0 && !is_shade) {

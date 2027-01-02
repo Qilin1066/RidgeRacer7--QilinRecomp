@@ -207,6 +207,13 @@ int main() {
                                        guid + " 2 0 32768 " + other + " 0 0 32767", guid + " 2 0 9x " + other + " 0 0 32767"})
             check(!read_pedals(bad, back), "what isn't two pedals is refused");
         check(set.gas.pressed(32767) == 0 && set.gas.pressed(32000) == 0 && set.gas.pressed(-32000) == 1 && near(set.gas.pressed(383), 0.5f), "how far one is pressed");
+        // A base that reports its pedals late, or not before one is moved: nobody has pressed them yet.
+        PedalAxes late({0, 0, 0}, {true, false, false});
+        check(PedalPlaces::pressed(set.gas, late) == 0, "nothing heard of the accelerator yet: not half pressed");
+        late.moved(2, 383);
+        check(near(PedalPlaces::pressed(set.gas, late), 0.5f), "half pressed once it says so");
+        late.moved(2, 32767);
+        check(PedalPlaces::pressed(set.gas, late) == 0 && PedalPlaces::pressed({other, 7, 0, 32767}, late) == 0, "let go of, and an axis there isn't");
     }
     {
         // Shown by the player: a wheel with its clutch first, its brake on a set of pedals with a plug of their own.

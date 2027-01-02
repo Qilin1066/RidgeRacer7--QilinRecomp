@@ -459,8 +459,8 @@ struct Display::Impl {
         if (!pedals.set()) return false;
         const Stick *const gas_on = on(pedals.gas), *const brake_on = on(pedals.brake);
         if (!gas_on || !brake_on) return false;
-        to_gas = pedals.gas.pressed(gas_on->axes.value(static_cast<size_t>(pedals.gas.axis)));
-        to_brake = pedals.brake.pressed(brake_on->axes.value(static_cast<size_t>(pedals.brake.axis)));
+        to_gas = PedalPlaces::pressed(pedals.gas, gas_on->axes);
+        to_brake = PedalPlaces::pressed(pedals.brake, brake_on->axes);
         return true;
     }
 

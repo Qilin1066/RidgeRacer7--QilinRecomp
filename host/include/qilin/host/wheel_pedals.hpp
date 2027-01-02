@@ -58,6 +58,8 @@ public:
     }
     size_t size() const { return axes_.size(); }
     int value(size_t axis) const { return axis < axes_.size() ? axes_[axis].now : 0; }
+    // Whether its driver has said anything of it yet: until then value() is the middle, or a bottom, that nobody pressed.
+    bool told(size_t axis) const { return axis < axes_.size() && (axes_[axis].known || axes_[axis].reported); }
     float gas() const { return pedal(0); }
     float brake() const { return pedal(1); }
 
@@ -173,6 +175,11 @@ struct PedalPlace {
 };
 struct PedalPlaces {
     PedalPlace gas, brake;
+    // How far down one is on the joystick whose axes these are; not at all while nothing has been heard of its axis.
+    static float pressed(const PedalPlace& p, const PedalAxes& axes) {
+        const auto axis = static_cast<size_t>(p.axis);
+        return p.axis >= 0 && axes.told(axis) ? p.pressed(axes.value(axis)) : 0.0f;
+    }
     bool set() const { return gas.axis >= 0 && brake.axis >= 0; }
     bool operator==(const PedalPlaces&) const = default;
 };

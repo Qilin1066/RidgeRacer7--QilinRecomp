@@ -274,6 +274,15 @@ void hud_groups() {
               !rr7::split_pass(upper, 1920, 1080, quad, 4, true),
           "and nothing else is one: the whole picture's, a quarter's, a triangle over part of it, the mirror, a mesh, a picture from the game's files");
 
+    // The pause's shade and the introduction's bands, from side to side; and what only looks like one.
+    check(rr7::side_to_side({-1.015f, 1.015f, -1, 1}, 4, 1920) && rr7::side_to_side({-1.0f, 0.9995f, 0.6f, 1}, 4, 1920), "a shade and a band reach from side to side");
+    check(!rr7::side_to_side({-1, 0.99f, -1, 1}, 4, 1920) && !rr7::side_to_side({-0.9f, 1, -1, 1}, 4, 1920) && !rr7::side_to_side({-1, 1, -1, 1}, 3, 1920), "a panel, and a triangle, don't");
+    std::vector<uint8_t> band(16 * 8 * 4);
+    for (size_t i = 0; i < band.size(); ++i) band[i] = static_cast<uint8_t>(i / 64 * 20 + (i / 4 % 16 == 15 ? 90 : 0) + i / 4 % 16 * 4);
+    check(rr7::smooth_along_rows(band.data(), 16, 8, 0, 0.9f, 0, 1), "a band that passes from one colour to another can be made wider, whatever lies beside what it shows");
+    check(!rr7::smooth_along_rows(band.data(), 16, 8, 0, 1, 0, 1) && !rr7::smooth_along_rows(band.data(), 16, 8, 0, 3, 0, 1) && !rr7::smooth_along_rows(band.data(), 0, 0, 0, 1, 0, 1),
+          "a picture isn't, nor is a texture said again and again");
+
     // The split screen's HUD, a player's half drawn by a quad as the frame before left it, each half in turn: that quad is a pass and
     // none of the HUD, whose parts then stay at their sides in every frame.
     rr7::HudGroups both;

@@ -2541,6 +2541,50 @@ uint32_t pass_box(const Draw& d, HudRect& out) {
     const std::array<float, 8> as_it_stands{1.0f, 1.0f, 0.0f, 0.0f};
     return hud_rect(d, as_it_stands, out, 3.01f) ? d.count : 0;
 }
+// Whether a quad's texture can be made wider (smooth_along_rows), read from guest memory: asked of quads from
+// side to side of a wider picture alone, one or two a frame, and looked at again every kShadeBatches batches.
+bool plain_across(const Draw& d, const TextureUnit& t, uint64_t batch) {
+    constexpr uint64_t kShadeBatches = 30;
+    constexpr uint32_t kMostTexels = 1 << 16;
+    const uint32_t format = d.attribute_format[8], stride = (format >> 8) & 0xff;
+    if (d.indexed || d.count != 4 || (format & 0xff) != 0x22 || stride < 8 || t.cube() || (t.rect >> 16) * (t.rect & 0xffff) > kMostTexels) return false;
+    const auto at = [](const uint8_t* p) {
+        return std::bit_cast<float>(uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | uint32_t{p[3]});
+    };
+    std::array<float, 4> span{at(guest_memory() + d.attribute_address[8] + size_t{d.first} * stride), 0, at(guest_memory() + d.attribute_address[8] + size_t{d.first} * stride + 4), 0};
+    span[1] = span[0], span[3] = span[2];
+    for (uint32_t i = 1; i < 4; ++i) {
+        const uint8_t* const p = guest_memory() + d.attribute_address[8] + size_t{d.first + i} * stride;
+        const float u = at(p), v = at(p + 4);
+        span[0] = std::min(span[0], u), span[1] = std::max(span[1], u), span[2] = std::min(span[2], v), span[3] = std::max(span[3], v);
+    }
+    struct Known {
+        uint32_t address = 0, format = 0, rect = 0;
+        std::array<float, 4> span{};
+        uint64_t batch = 0;
+        bool plain = false;
+    };
+    static std::array<Known, 8> known;  // (the RSX's thread's alone)
+    static size_t next = 0;
+    static std::vector<uint8_t> texels;
+    Known* place = nullptr;
+    for (Known& k : known)
+        if (k.address == t.address && k.format == t.format && k.rect == t.rect && k.span == span) {
+            if (batch - k.batch < kShadeBatches) return k.plain;
+            place = &k;
+        }
+    if (!place) place = &known[next++ % known.size()];
+    auto layout = texture_layout(t);
+    bool plain = false;
+    if (layout && layout->form == TexelForm::rgba8 && layout->faces == 1) {
+        layout->levels = 1;
+        texels.resize(layout->bytes);
+        decode_texels(*layout, guest_memory(), texels.data());
+        plain = smooth_along_rows(texels.data(), layout->width, layout->height, span[0], span[1], span[2], span[3]);
+    }
+    *place = {t.address, t.format, t.rect, span, batch, plain};
+    return plain;
+}
 HudGroups g_hud;               // (the RSX's thread's alone)
 ScreenCopies g_screen_copies;  // (and these)
 }  // namespace
@@ -7056,8 +7100,14 @@ static void draw_now(const Draw& d) {
             return up.faces == 0 && !g_screen_copies.holds(guest_memory(), {t.address, t.control3 & 0xfffff, (t.rect >> 16) * 4, t.rect & 0xffff}, r.wide);
         }));
         const bool half = corners && split_pass({window.x0, window.y0, window.x1, window.y1}, d.color.width, d.color.height, box, corners, from_files);
-        if (half && target.wide) {
-            vertex_push[6] = vertex_push[7] = 0.0f;  // (a pass over one player's half of a split screen: from edge to edge)
+        // (A shade or a band of the game's from side to side, of one colour or a smooth passage: to the wider picture's edges. The race's pause
+        // darkened the middle alone, and the bands over a course's introduction ended short of both sides.)
+        HudRect shade;
+        const bool shaded = target.wide && !half && flat && from_files && hud != 2 && uploads.size() == 1 && is_display_size(target.desc) &&
+                            hud_rect(d, window.push, shade) && side_to_side(shade, d.indexed ? 0 : d.count, d.color.width) &&
+                            plain_across(d, (*textures)[uploads[0].unit], r.flushes);
+        if ((half || shaded) && target.wide) {
+            vertex_push[6] = vertex_push[7] = 0.0f;  // (and a pass over one player's half of a split screen: from edge to edge)
         } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
             vertex_push[7] = (from_files ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
@@ -7081,7 +7131,7 @@ static void draw_now(const Draw& d) {
             if (target.wide) fit.scale_x = 1.0f, fit.move_x = 0.0f;  // (in the middle there, if not stretched)
             int side = 0, end = 0;
             if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) g_hud.side(place, side, end);
-            if (side != 0) {
+            if (side != 0 && !shaded) {
                 const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
                 const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
                 shift_x = static_cast<float>(side) * (out - inset_x * width);

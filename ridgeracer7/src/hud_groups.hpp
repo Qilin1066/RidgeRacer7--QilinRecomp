@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <vector>
@@ -41,6 +42,32 @@ inline EdgeFit whole_picture_fit(const HudRect& place, uint32_t vertices, uint32
     };
     along(place.x0, place.x1, fit.scale_x, fit.move_x), along(place.y0, place.y1, fit.scale_y, fit.move_y);
     return fit;
+}
+// Whether a quad reaches from side to side of the game's picture, to within a pixel: a shade over the race, a band above and below it.
+inline bool side_to_side(const HudRect& place, uint32_t vertices, uint32_t width) {
+    const float pixel = width ? 2.0f / static_cast<float>(width) : 0.0f;
+    return vertices == 4 && width && place.x0 <= pixel - 1 && place.x1 >= 1 - pixel;
+}
+// Whether what a quad shows of its texture (RGBA8, from u0 to u1 and v0 to v1 of it) has no shape to lose by being made wider: one
+// colour all along each row, or one that passes smoothly into another. Such a shade or band is stretched to a wider picture's edges,
+// where a picture of the game's keeps its shape.
+inline bool smooth_along_rows(const uint8_t* rgba, uint32_t width, uint32_t height, float u0, float u1, float v0, float v1) {
+    constexpr int near = 10;  // (of 255, from a texel to the next: a compressed texture's smooth passage goes in steps of up to 8)
+    const auto inside = [](float at) { return at >= -0.01f && at <= 1.01f; };
+    if (!width || !height || !inside(u0) || !inside(u1) || !inside(v0) || !inside(v1)) return false;
+    const auto texels = [](float a, float b, uint32_t size) {
+        const float last = static_cast<float>(size - 1);
+        const float from = std::clamp(std::min(a, b) * static_cast<float>(size), 0.0f, last), to = std::clamp(std::max(a, b) * static_cast<float>(size) - 0.5f, 0.0f, last);
+        return std::array{static_cast<uint32_t>(from), static_cast<uint32_t>(std::max(from, to))};
+    };
+    const auto across = texels(u0, u1, width), down = texels(v0, v1, height);
+    for (uint32_t y = down[0]; y <= down[1]; ++y) {
+        const uint8_t* const row = rgba + size_t{y} * width * 4;
+        for (size_t x = across[0] + size_t{1}; x <= across[1]; ++x)
+            for (size_t c = 0; c < 4; ++c)
+                if (std::abs(int{row[x * 4 + c]} - int{row[(x - 1) * 4 + c]}) > near) return false;
+    }
+    return true;
 }
 // Whether a draw covers all of one player's half of a split screen: a viewport over the upper or lower half of the surface, from
 // side to side, and in it a quad, or the one large triangle (-1,-1) (3,-1) (-1,3) the game's passes over a scene are. `box` is

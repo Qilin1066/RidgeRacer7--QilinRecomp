@@ -274,11 +274,11 @@ int main() {
     check(refused("[display]\nhud = corners\n", "line 2:"), "a HUD place there isn't");
     check(refused("[display]\nhud_inset_x = 26\n", "line 2:"), "an inset over 25%");
     {
-        // The picture's shape: 21:9 is 64:27 (2560 by 1080), 4/3 of 16:9; auto, the screen's, never narrower than 16:9.
+        // The picture's shape: 21:9 is exactly that, 2520 of the game's 1080 lines wide; auto, the screen's, never narrower than 16:9.
         Settings w;
         std::string why;
         check(parse_settings("[display]\naspect_ratio = 64:27\n", w, why) && w.aspect_ratio == "21:9", "64:27 read as 21:9");
-        check(std::fabs(widescreen_factor(w, 0.0f) - 4.0f / 3.0f) < 1e-6f, "21:9: 4/3 of 16:9");
+        check(widescreen_factor(w, 0.0f) * 1920.0f == 2520.0f && widescreen_factor(w, 3440.0f / 1440.0f) == 1.3125f, "21:9 is exactly 21:9, on a wider screen too");
         w.aspect_ratio = "32:9";
         check(widescreen_factor(w, 1.0f) == 2.0f, "32:9: twice 16:9");
         w.aspect_ratio = "16:9";

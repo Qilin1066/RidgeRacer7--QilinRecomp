@@ -583,8 +583,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.smooth)) return false;
             } else if (name == "aspect_ratio") {
                 if (v != "auto" && v != "16:9" && v != "21:9" && v != "64:27" && v != "32:9")
-                    return fail("aspect_ratio is auto, 16:9, 21:9 (64:27) or 32:9");
-                s.aspect_ratio = v == "64:27" ? "21:9" : v;
+                    return fail("aspect_ratio is auto, 16:9, 21:9 or 32:9");
+                s.aspect_ratio = v == "64:27" ? "21:9" : v;  // (what 21:9 was until 0.20)
             } else if (name == "wide_offered") {
                 if (!boolean(s.wide_offered)) return false;
             } else if (name == "hud") {
@@ -903,8 +903,8 @@ std::string settings_text(const Settings& s) {
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"  // (under its comment: it was four settings and two comments on)
         "# draw_distance: 1 (original), 2, 4, 8 or 16. The camera updates on resume and scene depth when a race loads.\n"
         "draw_distance = " + std::to_string(s.draw_distance) + "\n"
-        "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
-        "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched.\n"
+        "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide) or 32:9 (super ultrawide) for a wider monitor, or\n"
+        "# auto (the screen's own shape, at least 16:9; fills a 2560 by 1080 or 3440 by 1440 one): the race seen wider, not stretched.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"
         "# wide_offered: on an ultrawide screen the game has asked whether to use all of it; false: it asks once more.\n"
         "wide_offered = " + b(s.wide_offered) + "\n"
@@ -1148,7 +1148,7 @@ float fsr3_ratio(const Settings& s) {
 }
 
 float widescreen_factor(const Settings& s, float screen_aspect) {
-    if (s.aspect_ratio == "21:9") return (64.0f / 27.0f) / (16.0f / 9.0f);  // 2560 by 1080: 4/3 of 16:9
+    if (s.aspect_ratio == "21:9") return (21.0f / 9.0f) / (16.0f / 9.0f);  // (exactly: the screens sold as 21:9 are a little wider, which is auto's)
     if (s.aspect_ratio == "32:9") return 2.0f;
     if (s.aspect_ratio == "auto" && screen_aspect > 0.0f) return std::clamp(screen_aspect / (16.0f / 9.0f), 1.0f, 4.0f);
     return 1.0f;

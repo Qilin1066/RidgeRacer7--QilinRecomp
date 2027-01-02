@@ -2458,7 +2458,7 @@ void Menu::display_page() {
         // The picture's shape (settings.hpp): the game's cameras widened to it, not stretched. Narrower screens than
         // 16:9 (4:3, 16:10) show the game's own 16:9 letterboxed: it has no narrower picture to give.
         static const char* const kAspectNames[] = {"auto", "16:9", "21:9", "32:9"};
-        static const char* const kAspects[] = {"Auto (the screen's shape)", "16:9 (the game's)", "21:9 ultrawide (64:27)", "32:9 super ultrawide"};
+        static const char* const kAspects[] = {"Auto (the screen's shape)", "16:9 (the game's)", "21:9 ultrawide", "32:9 super ultrawide"};
         int aspect = 1;
         for (int i = 0; i < 4; ++i)
             if (s_.aspect_ratio == kAspectNames[i]) aspect = i;

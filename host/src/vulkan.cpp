@@ -117,34 +117,47 @@ std::atomic<const char* (*)()> g_memory_out{nullptr};
 void set_memory_out_handler(const char* (*handler)()) { g_memory_out.store(handler, std::memory_order_release); }
 
 namespace {
-std::atomic<bool> g_recover{false}, g_lost{false}, g_lose{false};
-// Whether this submission is to find the device lost (a test: lose_device, QILIN_TEST_DEVICE_LOST).
-bool lose_now() {
-    static std::mutex lock;
-    static std::vector<double> at;
-    static const auto start = std::chrono::steady_clock::now();
-    static const bool timed = [] {
-        const char* v = std::getenv("QILIN_TEST_DEVICE_LOST");
+std::atomic<bool> g_recover{false}, g_lost{false}, g_lose{false}, g_short{false};
+// The moments, in seconds after the program can go on, that an environment variable lists for a test.
+struct TestMoments {
+    std::mutex lock;
+    std::vector<double> at;
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    bool any = false;
+    explicit TestMoments(const char* name) {
+        const char* v = std::getenv(name);
         for (char* end = nullptr; v && *v; v = *end == ',' ? end + 1 : end) {
             const double s = std::strtod(v, &end);
             if (end == v || !(s >= 0)) {
-                note("QILIN_TEST_DEVICE_LOST is seconds, with commas between them");
+                note("%s is seconds, with commas between them", name);
                 break;
             }
             at.push_back(s);
         }
-        return !at.empty();
-    }();
+        any = !at.empty();
+    }
+    bool due() {
+        if (!any) return false;
+        const std::lock_guard l(lock);
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return std::erase_if(at, [now](double s) { return now >= s; }) > 0;
+    }
+};
+// Whether this submission is to find the device lost (a test: lose_device, QILIN_TEST_DEVICE_LOST), or its memory used up (QILIN_TEST_MEMORY_OUT).
+bool lose_now() {
+    static TestMoments moments("QILIN_TEST_DEVICE_LOST");
     if (g_lose.load(std::memory_order_relaxed) && g_lose.exchange(false)) return true;
-    if (!timed) return false;
-    const std::lock_guard l(lock);
-    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    return std::erase_if(at, [now](double s) { return now >= s; }) > 0;
+    return moments.due();
+}
+bool short_now() {
+    static TestMoments moments("QILIN_TEST_MEMORY_OUT");
+    return moments.due();
 }
 }  // namespace
 void recover_lost_devices(bool on) { g_recover = on; }
 bool device_lost() { return g_lost.load(); }
-void device_made_again() { g_lost = false; }
+bool lost_to_memory() { return g_short.load(); }
+void device_made_again() { g_lost = g_short = false; }
 void lose_device() { g_lose = true; }
 
 void check(VkResult r, const char* what) {
@@ -153,6 +166,15 @@ void check(VkResult r, const char* what) {
         if (!g_lost.exchange(true))
             note("Vulkan: %s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (a driver crash, timeout or update, the GPU removed, "
                  "or the PC woken from sleep)", what);
+        throw DeviceLost{};
+    }
+    // No memory left, after all that asks again or does without has: the program lets go of everything on the device, which is
+    // most of what it holds, and begins again with a smaller picture, as after a loss. It ended here.
+    if (out_of_memory(r) && g_recover.load()) {
+        if (!g_lost.exchange(true)) {
+            g_short = true;
+            note("Vulkan: %s: %s: no memory left, so everything drawn with is let go of and made again", what, result_name(r));
+        }
         throw DeviceLost{};
     }
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
@@ -187,6 +209,7 @@ template <typename Submit>
 void submit_or_wait(const Gpu& gpu, const std::function<void()>& give_back, const char* what, Submit&& submit) {
     constexpr int kTries = 60;
     if (g_recover.load(std::memory_order_relaxed) && lose_now()) check(VK_ERROR_DEVICE_LOST, "a submission (a test)");
+    if (g_recover.load(std::memory_order_relaxed) && short_now()) check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "a submission (a test)");
     VkResult r = submit();
     for (int tried = 0; tried < kTries && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
         if (tried == 0) {

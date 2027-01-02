@@ -30,6 +30,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- "21:9 ultrawide" is exactly 21:9 now; it was a little wider (64:27). "Auto" fills an ultrawide monitor to its edges, as before.
 - The first start and each update no longer wait for the whole game folder to be read, which took two and a half minutes from a USB drive: with four processor cores the first build takes 2 minutes where it took 4 and a half.
 - An update that leaves the game's translated code as it was is ready in about 20 seconds: the files compiled before are kept, also when the new version is unpacked with another program or into another folder.
 - In races the graphics card has much less to do: on an NVIDIA GeForce GTX 1080 Ti a frame took it 58 to 65% less time at the original resolution and about 73% less at 4x.
@@ -146,6 +147,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Play in the launcher says when the game folder's drive isn't connected and offers to look again, instead of starting a game that stops at once.
 - The launcher's window fits small screens with a large scale, such as handhelds.
 - Ctrl+V of a path that isn't there says so in the launcher.
+- In a wide picture the pause darkens the whole race, and the bands over a course's introduction reach from edge to edge: both ended short of the sides.
+- Steering wheels: pedals you set yourself no longer count as half pressed until they are first touched.
+- Touch controls: a second thumb on a button that is already held presses it again, and a thumb resting at a button's edge no longer makes it flutter.
+- If the window is replaced while the graphics card is being chosen, as some systems do at the start, the game goes on starting.
+- Android: a backup of the saves that was packed on a Mac leaves none of the Mac's own small files among them.
 
 ## [0.20.0] - 2027-01-01
 

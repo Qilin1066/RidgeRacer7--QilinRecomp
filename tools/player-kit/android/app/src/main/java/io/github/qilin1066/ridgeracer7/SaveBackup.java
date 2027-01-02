@@ -67,6 +67,13 @@ final class SaveBackup {
         }
     }
 
+    // What a computer's file manager puts beside the files it packs: a Mac's __MACOSX folder, with a "._GAME" for every GAME,
+    // .DS_Store, Windows' Thumbs.db. They went into the saves, and into every backup made after. (save_zip.cpp: the same on a PC.)
+    private static boolean fileManagers(String name) {
+        String path = name.replace('\\', '/'), file = path.substring(path.lastIndexOf('/') + 1);
+        return path.startsWith("__MACOSX/") || file.startsWith(".") || file.equals("Thumbs.db") || file.equals("desktop.ini");
+    }
+
     // An entry's path under savedata, wherever that is in the zip ("" for none): a PC's whole data folder zipped has
     // more in it than the saves.
     static String underSaves(String name) {
@@ -186,6 +193,7 @@ final class SaveBackup {
             byte[] buffer = new byte[1 << 16];
             try (WholeZip zip = new WholeZip(new BufferedInputStream(in))) {
                 for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                    if (fileManagers(entry.getName())) continue;
                     String name = underSaves(entry.getName());
                     if (name.isEmpty() && !entry.isDirectory() && !(name = saveAlone(entry.getName())).isEmpty()) alone = true;
                     if (name.isEmpty() || entry.isDirectory() || name.endsWith("/")) continue;

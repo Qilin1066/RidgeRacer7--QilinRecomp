@@ -90,6 +90,12 @@ final class SaveBackupTest {
         SaveBackup.restore(home, new ByteArrayInputStream(zip("BLJS10001GAME/GAME", "w mine", "BLJS10001GAME/PARAM.SFO", "sfo")));
         check(Files.readString(saves.resolve("BLJS10001GAME/GAME")).equals("w mine") && Files.readString(data).equals("pc"), "a save's folder alone: that save, and the others stay");
         check(!Files.exists(history.resolve("RACE/restore")), "an older copy asked for before doesn't take the restored save's place");
+        // A zip a Mac made, and one a file manager of Windows' left its own in: the saves alone.
+        SaveBackup.restore(home, new ByteArrayInputStream(zip("BLJS10001GAME/GAME", "w mac", "BLJS10001GAME/.DS_Store", "x", "__MACOSX/BLJS10001GAME/._GAME", "x", "BLJS10001GAME/Thumbs.db", "x")));
+        try (java.util.stream.Stream<Path> files = Files.list(saves.resolve("BLJS10001GAME"))) {
+            check(files.map(file -> file.getFileName().toString()).collect(java.util.stream.Collectors.toList()).equals(java.util.List.of("GAME")), "a file manager's own files aren't the save's");
+        }
+        check(refused(home, zip("__MACOSX/savedata/RACE/._DATA", "x")) && Files.readString(saves.resolve("BLJS10001GAME/GAME")).equals("w mac"), "nor are they saves by themselves");
         // The same backup again and again: kept once, and not at all where it is what stands there.
         DiscImport.remove(history);
         for (String text : new String[] {"a", "b", "a", "b", "b"}) SaveBackup.restore(home, new ByteArrayInputStream(zip("savedata/RACE/DATA", text)));

@@ -261,6 +261,14 @@ void hud_groups() {
     check(stayed, "the course map stays at its side while \"WRONG WAY\" touches it, and the banner is in the middle");
     for (int i = 0; i < 100; ++i) frame(false);
     check(across(map_low) == -1, "and after it");
+    // The pause's menu over it, as the renderer asks: its title, drawn in the map's place after the shade, stays in the middle.
+    hud.drew(), hud.shade();
+    check(hud.over(), "what comes after a shade over the race is a menu's");
+    hud.now = {map_low, map_high, rank}, hud.turn();
+    check(!hud.over() && across(map_low) == -1, "until the next frame, whose HUD is at its sides");
+    hud.shade(), hud.drew();
+    check(!hud.over(), "a shade with nothing under it is a menu's own backdrop, or a fade");
+    hud.begin();
     for (int i = 0; i < 3; ++i) frame(false, 0.6f);
     check(across({-0.3f, 0.0f, -0.8f, -0.5f}) == 0, "what goes to the middle is the middle's again");
     // A split screen's passes, as the game draws them: one large triangle, or a quad, over one player's half.
@@ -277,6 +285,7 @@ void hud_groups() {
     // The pause's shade and the introduction's bands, from side to side; and what only looks like one.
     check(rr7::side_to_side({-1.015f, 1.015f, -1, 1}, 4, 1920) && rr7::side_to_side({-1.0f, 0.9995f, 0.6f, 1}, 4, 1920), "a shade and a band reach from side to side");
     check(!rr7::side_to_side({-1, 0.99f, -1, 1}, 4, 1920) && !rr7::side_to_side({-0.9f, 1, -1, 1}, 4, 1920) && !rr7::side_to_side({-1, 1, -1, 1}, 3, 1920), "a panel, and a triangle, don't");
+    check(rr7::top_to_bottom({-1, 1, -1, 1}, 1080) && !rr7::top_to_bottom({-1, 1, 0.5f, 1}, 1080), "the shade is as high as the picture, a band isn't");
     std::vector<uint8_t> band(16 * 8 * 4);
     for (size_t i = 0; i < band.size(); ++i) band[i] = static_cast<uint8_t>(i / 64 * 20 + (i / 4 % 16 == 15 ? 90 : 0) + i / 4 % 16 * 4);
     check(rr7::smooth_along_rows(band.data(), 16, 8, 0, 0.9f, 0, 1), "a band that passes from one colour to another can be made wider, whatever lies beside what it shows");

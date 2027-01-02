@@ -48,6 +48,10 @@ inline bool side_to_side(const HudRect& place, uint32_t vertices, uint32_t width
     const float pixel = width ? 2.0f / static_cast<float>(width) : 0.0f;
     return vertices == 4 && width && place.x0 <= pixel - 1 && place.x1 >= 1 - pixel;
 }
+inline bool top_to_bottom(const HudRect& place, uint32_t height) {
+    const float pixel = height ? 2.0f / static_cast<float>(height) : 0.0f;
+    return height && place.y0 <= pixel - 1 && place.y1 >= 1 - pixel;
+}
 // Whether what a quad shows of its texture (RGBA8, from u0 to u1 and v0 to v1 of it) has no shape to lose by being made wider: one
 // colour all along each row, or one that passes smoothly into another. Such a shade or band is stretched to a wider picture's edges,
 // where a picture of the game's keeps its shape.
@@ -173,8 +177,17 @@ class HudGroups {
 public:
     std::vector<HudRect> now;  // this frame's 2D so far
 
+    // A frame's drawing begins, and a picture's between two; then each 2D draw as it comes; then a shade over the whole picture.
+    // What comes after a shade with 2D under it is a menu over the race (the pause): it stays together in the middle, and is none of
+    // the HUD's groups. (The pause's title, where the course map had long stood, went to the side with it, "MENU" left behind.)
+    void begin() { drawn_ = over_ = false; }
+    void drew() { drawn_ = true; }
+    void shade() { over_ = drawn_; }
+    bool over() const { return over_; }
+
     // At a flip: this frame's draws grouped, each given its group's side, for the next frame's to be placed by.
     void turn() {
+        begin();
         const size_t n = now.size();
         if (n == 0) {
             last_.clear(), settled_.clear();
@@ -257,6 +270,7 @@ private:
         unsigned frames;
         bool seen;
     };
+    bool drawn_ = false, over_ = false;
     static constexpr unsigned kSettled = 60;       // frames a group is at a side before it keeps it
     static constexpr float kHudSame = 0.05f;       // how far a group's edges move with it still the same
     static constexpr size_t kMostSettled = 32, kNone = SIZE_MAX;

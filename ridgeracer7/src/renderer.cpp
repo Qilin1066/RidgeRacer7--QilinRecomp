@@ -5230,6 +5230,7 @@ void replay_frame(Renderer& r, float phase, bool others_follow) {
     FrameRecord& now = g_records[g_record_now];
     const auto& match = r.replay_matches;
     r.replaying = true;
+    g_hud.begin();
     ++r.replays;
     Renderer::Replay& noted = r.replay;
     // (A development aid for comparing pictures and times: RR7_REPLAY_AGAIN=0 records each picture in between.)
@@ -7103,9 +7104,12 @@ static void draw_now(const Draw& d) {
         // (A shade or a band of the game's from side to side, of one colour or a smooth passage: to the wider picture's edges. The race's pause
         // darkened the middle alone, and the bands over a course's introduction ended short of both sides.)
         HudRect shade;
-        const bool shaded = target.wide && !half && flat && from_files && hud != 2 && uploads.size() == 1 && is_display_size(target.desc) &&
-                            hud_rect(d, window.push, shade) && side_to_side(shade, d.indexed ? 0 : d.count, d.color.width) &&
-                            plain_across(d, (*textures)[uploads[0].unit], r.flushes);
+        const bool placed = target.wide || inset_x > 0.0f || inset_y > 0.0f;
+        const bool is_shade = placed && !half && flat && from_files && uploads.size() == 1 && is_display_size(target.desc) &&
+                              hud_rect(d, window.push, shade) && side_to_side(shade, d.indexed ? 0 : d.count, d.color.width) &&
+                              plain_across(d, (*textures)[uploads[0].unit], r.flushes);
+        const bool shaded = is_shade && target.wide && hud != 2;
+        if (is_shade && top_to_bottom(shade, d.color.height)) g_hud.shade();
         if ((half || shaded) && target.wide) {
             vertex_push[6] = vertex_push[7] = 0.0f;  // (and a pass over one player's half of a split screen: from edge to edge)
         } else if (target.wide) {
@@ -7126,12 +7130,15 @@ static void draw_now(const Draw& d) {
             // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
             // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
             // menu on it together in the middle.)
-            if (!r.replaying && g_hud.now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud.now.push_back(place);
+            if (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f) {
+                g_hud.drew();
+                if (!r.replaying && !g_hud.over() && g_hud.now.size() < 4096) g_hud.now.push_back(place);
+            }
             if (!d.indexed) fit = whole_picture_fit(place, d.count, d.color.width, d.color.height);
             if (target.wide) fit.scale_x = 1.0f, fit.move_x = 0.0f;  // (in the middle there, if not stretched)
             int side = 0, end = 0;
-            if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) g_hud.side(place, side, end);
-            if (side != 0 && !shaded) {
+            if (!g_hud.over() && (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0))) g_hud.side(place, side, end);
+            if (side != 0 && !is_shade) {
                 const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
                 const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
                 shift_x = static_cast<float>(side) * (out - inset_x * width);

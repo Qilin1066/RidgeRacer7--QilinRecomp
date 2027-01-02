@@ -155,6 +155,7 @@ public:
     };
     static constexpr uint64_t kSettingsShownMs = 4000;
     static constexpr uint64_t kTapMs = 80;  // a tap presses at least this long: a game that reads 30 times a second sees it
+    static constexpr uint64_t kAgainMs = 50;  // a button pressed by a second finger while one holds it is let go of for this long first
 
     void place(const TouchLayout& layout) { layout_ = layout; }
     const TouchLayout& layout() const { return layout_; }
@@ -165,6 +166,7 @@ public:
         mode_ = mode, touch_device_ = touch_device, controller_ = controller;
         if (mode != TouchMode::automatic || controller || !touch_device) touched_ = false;
         std::erase_if(taps_, [&](const Tap& t) { return now >= t.until; });
+        std::erase_if(gaps_, [&](const Tap& t) { return now >= t.until; });
         const Show was = show_;
         if (mode == TouchMode::always || touched_) show_ = Show::All;
         else show_ = touch_device && now < settings_until_ ? Show::SettingsOnly : Show::None;
@@ -186,13 +188,14 @@ public:
             else settings_until_ = now + kSettingsShownMs, show_ = Show::SettingsOnly;
             if (!on_settings) return;
         }
-        Finger f{id, Use::None, TouchKey::Count, TouchKey::Count, 0, x, y, x, y, now};
+        Finger f{id, Use::None, TouchKey::Count, TouchKey::Count, 0, x, y, x, y, now, 0};
         for (const TouchKey k : {TouchKey::Settings, TouchKey::Start, TouchKey::Select, TouchKey::GearDown, TouchKey::GearUp})
             if (within(k, x, y, 8)) f.use = Use::Alone, f.key = k;
         if (f.use == Use::None && show_ == Show::All) {
             const TouchSpot& cross = layout_.at(TouchKey::Pad);
             if (trigger_under(x, y) != TouchKey::Count || buttons_under(x, y)) {
                 f.use = Use::Buttons;
+                f.on = buttons_under(x, y);
                 pull(f);
             } else if (std::fabs(x - cross.x) <= cross.w && std::fabs(y - cross.y) <= cross.h) {
                 f.use = Use::Pad;
@@ -201,6 +204,10 @@ public:
                 f.use = Use::Stick;  // (one finger: a second on that side is nobody's)
             }
         }
+        // A second thumb on a button the first still holds is a press of its own: the game saw the button held on, and nothing new.
+        uint32_t keys = 0, pad = 0;
+        press(f, keys, pad);
+        if (keys &= held().keys & ~held_on()) gaps_.push_back({now + kAgainMs, keys, 0});
         fingers_.push_back(f);
     }
     void move(uint64_t id, float x, float y) {
@@ -210,6 +217,7 @@ public:
             // (A thumb that came down a little beside the gas takes it as it slides there. It did nothing until it was lifted.
             // The pedals alone: a hand that rests there or brushes past presses no button.)
             if (f.use == Use::None && f.key == TouchKey::Count && trigger_under(x, y) != TouchKey::Count) f.use = Use::Pedal;
+            if (f.use == Use::Buttons) f.on = buttons_under(x, y, f.on);
             if (f.use == Use::Buttons || f.use == Use::Pedal) pull(f);
             if (f.use != Use::Stick) continue;
             // Past the stick's edge its middle comes along, so turning back
@@ -226,8 +234,12 @@ public:
         for (const Finger& f : fingers_) {
             if (f.id != id || !lifted) continue;
             if (f.key == TouchKey::Settings && within(f.key, f.x, f.y, 14)) settings_ = true;
-            if (now < f.since + kTapMs) {
-                Tap tap{f.since + kTapMs, 0, 0};
+            // (One that began by letting go of its button, kAgainMs, is there as long after that.)
+            uint64_t from = f.since;
+            for (const Tap& gap : gaps_)
+                if (gap.until == f.since + kAgainMs) from = gap.until;
+            if (now < from + kTapMs) {
+                Tap tap{from + kTapMs, 0, 0};
                 press(f, tap.keys, tap.pad);
                 tap.keys &= ~(bit(TouchKey::Brake) | bit(TouchKey::Gas) | bit(TouchKey::Settings));
                 if (tap.keys) taps_.push_back(tap);
@@ -237,7 +249,7 @@ public:
     }
     // Everything let go: the app left, the menu open. A finger still down is
     // nobody's until it comes down again.
-    void release() { fingers_.clear(), taps_.clear(); }
+    void release() { fingers_.clear(), taps_.clear(), gaps_.clear(); }
     // The settings button was pressed since the last call.
     bool take_settings() {
         const bool was = settings_;
@@ -298,6 +310,7 @@ private:
         float pressure;
         float x, y, from_x, from_y;
         uint64_t since;  // when it landed
+        uint32_t on;     // Buttons': those it presses
     };
     struct Tap {  // a short one, pressed for a little after its finger has gone
         uint64_t until;
@@ -310,6 +323,8 @@ private:
     };
 
     static constexpr uint32_t bit(TouchKey k) { return 1u << unsigned(k); }
+    // (What is no press of a button: the pedals, how far they are down; the D-pad, which has ways of its own.)
+    static constexpr uint32_t held_on() { return bit(TouchKey::Gas) | bit(TouchKey::Brake) | bit(TouchKey::Pad) | bit(TouchKey::Settings); }
     bool within(TouchKey k, float x, float y, float slack) const {
         const TouchSpot& s = layout_.at(k);
         return std::fabs(x - s.x) <= s.w + slack * layout_.unit && std::fabs(y - s.y) <= s.h + slack * layout_.unit;
@@ -329,15 +344,16 @@ private:
         f.pressure = std::clamp(0.25f + up * 1.125f, 0.25f, 1.0f);
     }
     // The buttons a finger that slides over them presses there. Each reaches
-    // a little past its edge, so a thumb between two presses both.
-    uint32_t buttons_under(float x, float y) const {
+    // a little past its edge, so a thumb between two presses both, and those it presses already (`on`) a little further: a
+    // thumb trembles, and at the very edge each tremble let go and pressed again.
+    uint32_t buttons_under(float x, float y, uint32_t on = 0) const {
         uint32_t bits = 0;
         TouchKey nearest = TouchKey::Cross;
         float least = 1e9f;
         for (const TouchKey k : {TouchKey::Cross, TouchKey::Circle, TouchKey::Square, TouchKey::Triangle, TouchKey::Nitrous, TouchKey::Nitrous2}) {
             const TouchSpot& s = layout_.at(k);
             const float past = std::hypot(x - s.x, y - s.y) - s.w;
-            if (past <= 12 * layout_.unit) bits |= bit(k);
+            if (past <= (on & bit(k) ? 18 : 12) * layout_.unit) bits |= bit(k);
             if (past < least) least = past, nearest = k;
         }
         if (trigger_under(x, y) != TouchKey::Count) return 0;  // (the triggers come first where the two are close)
@@ -346,7 +362,7 @@ private:
     }
     void press(const Finger& f, uint32_t& keys, uint32_t& ways) const {
         if (f.use == Use::Buttons) {
-            keys |= buttons_under(f.x, f.y);
+            keys |= f.on;
             if (f.trigger != TouchKey::Count) keys |= bit(f.trigger);
         } else if (f.use == Use::Pedal) {
             keys |= bit(f.trigger);
@@ -366,12 +382,13 @@ private:
         Held h;
         for (const Finger& f : fingers_) press(f, h.keys, h.pad);
         for (const Tap& t : taps_) h.keys |= t.keys, h.pad = h.pad | t.pad;
+        for (const Tap& gap : gaps_) h.keys &= ~gap.keys;
         return h;
     }
 
     TouchLayout layout_;
     std::vector<Finger> fingers_;
-    std::vector<Tap> taps_;
+    std::vector<Tap> taps_, gaps_;  // gaps_: keys let go of until then, though a finger is on them
     TouchMode mode_ = TouchMode::automatic;
     Show show_ = Show::None;
     bool touch_device_ = false, controller_ = false, touched_ = false, settings_ = false;

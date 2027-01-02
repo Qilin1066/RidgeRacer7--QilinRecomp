@@ -113,6 +113,45 @@ void fingers() {
         t.release();  // the menu opened
         CHECK(t.state() == TouchState{});
     }
+    {  // A second thumb on a button the first holds: let go of for a moment and pressed again, also as a short tap.
+        TouchControls t;
+        ready(t);
+        constexpr uint32_t cross = 1u << unsigned(kCtlCross);
+        on(t, 1, TouchKey::Cross, 1000);
+        on(t, 4, TouchKey::Gas, 1000);
+        t.update(TouchMode::always, true, false, 2000);
+        CHECK(t.state().controls == cross);
+        on(t, 2, TouchKey::Cross, 2000);
+        t.down(5, l.at(TouchKey::Gas).x, l.at(TouchKey::Gas).y, 2000);
+        CHECK(t.state().controls == 0 && t.state().gas > 0.7f);  // (the gas isn't let go of)
+        t.update(TouchMode::always, true, false, 2000 + TouchControls::kAgainMs);
+        CHECK(t.state().controls == cross);
+        t.up(2, true, 2500);
+        CHECK(t.state().controls == cross);
+        t.update(TouchMode::always, true, false, 3000);
+        on(t, 3, TouchKey::Cross, 3000);
+        t.up(3, true, 3010), t.up(1, true, 3010);
+        CHECK(t.state().controls == 0);
+        t.update(TouchMode::always, true, false, 3000 + TouchControls::kAgainMs);
+        CHECK(t.state().controls == cross);
+        t.update(TouchMode::always, true, false, 3000 + TouchControls::kAgainMs + TouchControls::kTapMs);
+        CHECK(t.state().controls == 0);
+    }
+    {  // A thumb that trembles at a button's edge holds it; one that only comes that near doesn't press it.
+        TouchControls t;
+        ready(t);
+        const TouchSpot& a = l.at(TouchKey::Nitrous);
+        t.down(1, a.x, a.y - a.w - 11 * l.unit, 0);
+        CHECK(t.state().nitrous);
+        for (const float past : {14.0f, 11.0f, 17.0f}) {
+            t.move(1, a.x, a.y - a.w - past * l.unit);
+            CHECK(t.state().nitrous);
+        }
+        t.move(1, a.x, a.y - a.w - 20 * l.unit);
+        CHECK(!t.state().nitrous);
+        t.move(1, a.x, a.y - a.w - 14 * l.unit);
+        CHECK(!t.state().nitrous);
+    }
     {  // The triggers: further the higher the thumb is; held as it slides onto a button, past the edge, or to the other.
         TouchControls t;
         ready(t);

@@ -1380,6 +1380,7 @@ int main(int argc, char** argv) {
     // looked for once a second, the window answering meanwhile. True once it is done. The controllers, the sound and an open
     // menu stay as they are.
     bool graphics_gone = false;
+    uint32_t scale_in_memory = UINT32_MAX;  // (the most this run draws at, once the graphics memory has run out)
     std::vector<std::chrono::steady_clock::time_point> losses;  // of the last two minutes
     std::chrono::steady_clock::time_point next_look{}, gone_since{};
     unsigned looks = 0;
@@ -1412,11 +1413,20 @@ int main(int argc, char** argv) {
         const auto now = std::chrono::steady_clock::now();
         if (!graphics_gone) {
             std::erase_if(losses, [&](const auto& t) { return now - t > std::chrono::minutes(2); });
-            losses.push_back(now), calm_from = flips;
-            rr7::renderer_note_loss();
+            losses.push_back(now);
+            const bool no_memory = host::lost_to_memory();
+            if (no_memory) {
+                const uint32_t drawn = std::min(settings.render_resolution, scale_in_memory);
+                scale_in_memory = rr7::scale_after_shortage(drawn);
+                rr7::renderer_set_render_scale(scale_in_memory);
+                if (scale_in_memory < drawn) menu.notify(no_memory_for_it(scale_in_memory));
+                else menu.notify("The graphics card's memory ran out. The game goes on; closing other programs helps.");
+            }
+            // (Memory used up is no fault of the card's or its driver's: nothing is done more carefully for it.)
+            if (!no_memory) calm_from = flips, rr7::renderer_note_loss();
             // Made again more carefully each time, and from the second in two minutes at every start, until the driver is
             // another (graphics_care.hpp).
-            {
+            if (!no_memory) {
                 const host::Gpu& gpu = display.gpu();
                 const rr7::GraphicsCare care{gpu.properties.vendorID, gpu.properties.deviceID, gpu.properties.driverVersion, rr7::next_care(gpu.care, losses.size())};
                 host::Gpu::careful_with(0, 0, 0, care.level);
@@ -1426,6 +1436,11 @@ int main(int argc, char** argv) {
                                    rr7::kGraphicsCareFile);
                     care_kept = care, menu.drawn_carefully(draw_as_usual);
                 }
+            }
+            if (losses.size() >= rr7::kLossesTooMany && no_memory) {
+                const std::string next = rr7::lower_render_resolution(qilin::host::user_folder());
+                qilin::rt::fatal("The graphics card's memory ran out again and again, and the game can't go on drawing. Your saves are safe: close other "
+                                 "programs and start the game again.%s%s", next.empty() ? "" : " ", next.c_str());
             }
             if (losses.size() >= rr7::kLossesTooMany)
                 qilin::rt::fatal("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the game again. If it keeps "
@@ -1443,7 +1458,7 @@ int main(int argc, char** argv) {
         std::string why;
         try {
             if (display.graphics_back(why)) {
-                rr7::renderer_start(display.gpu(), queue, data_folder, /*recovering=*/true);
+                rr7::renderer_start(display.gpu(), queue, data_folder, /*recovering=*/!host::lost_to_memory());
                 configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
                 display.set_pipeline_cache(rr7::renderer_pipeline_cache());
                 menu.graphics_back();
@@ -1630,7 +1645,8 @@ int main(int argc, char** argv) {
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         if (change_settings_when_asked(settings, flips)) display.set_picture(rr7::picture_of(settings));  // (as the menu does)
-        rr7::renderer_set_render_scale(settings.render_resolution);
+        if (static uint32_t chosen = settings.render_resolution; chosen != settings.render_resolution) chosen = settings.render_resolution, scale_in_memory = UINT32_MAX;  // (the player's new choice: tried)
+        rr7::renderer_set_render_scale(std::min(settings.render_resolution, scale_in_memory));
         // The graphics memory didn't hold the render resolution asked for, or wouldn't by what the graphics card says it has. The
         // setting stays the player's: another program may have taken the memory, and is gone at the next start.
         if (const uint32_t lowered = rr7::renderer_take_lowered_scale(); lowered && lowered < settings.render_resolution) menu.notify(no_memory_for_it(lowered));

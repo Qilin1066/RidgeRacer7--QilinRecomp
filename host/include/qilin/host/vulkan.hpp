@@ -41,9 +41,11 @@ VkResult when_memory_is_short(const std::function<VkResult()>& allocate, int tri
 struct DeviceLost {};
 void recover_lost_devices(bool on);
 bool device_lost();
+// Whether it is the memory that ran out, not the device that went: what is made again is to need less.
+bool lost_to_memory();
 void device_made_again();
 // Tests: the next submission finds the device lost. So does the first one so many seconds after the program can go on that
-// QILIN_TEST_DEVICE_LOST says (several: with commas between them).
+// QILIN_TEST_DEVICE_LOST says (several: with commas between them); QILIN_TEST_MEMORY_OUT: finds no memory left.
 void lose_device();
 // While one of these is there, what would end the program on this thread (die) throws NoDevice instead: for trying whether
 // there is a device again.

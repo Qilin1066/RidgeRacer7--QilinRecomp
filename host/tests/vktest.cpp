@@ -306,6 +306,19 @@ int window_test() {
     };
     host::lose_device();
     if (!lose_and_make_again("a lost device")) return 1;
+    // No graphics memory left, however often a submission is tried again: told and got over in the same way, and told apart.
+    if (host::lost_to_memory()) return std::puts("vktest: a lost device is told as memory used up"), 1;
+    try {
+        host::check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "a test's allocation");
+        return std::puts("vktest: memory used up isn't told"), 1;
+    } catch (const host::DeviceLost&) {
+        if (!host::lost_to_memory() || !host::device_lost()) return std::puts("vktest: memory used up is told as a lost device"), 1;
+        display->graphics_gone();
+        std::string why;
+        if (!display->graphics_back(why)) return std::printf("vktest: no device after the memory ran out: %s\n", why.c_str()), 1;
+        host::device_made_again();
+        if (host::lost_to_memory() || !reach(6)) return std::puts("vktest: no picture reaches the window after the memory ran out"), 1;
+    }
     // The window on a screen this device can't draw to, as its surface is made again.
     static PFN_vkGetPhysicalDeviceSurfaceSupportKHR support;
     static PFN_vkAcquireNextImageKHR acquire;

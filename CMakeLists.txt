@@ -605,6 +605,14 @@ if(QILIN_HOST)
     target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+    # A window's surface lost before a graphics card is chosen: made again. The window stays hidden.
+    add_executable(qilin_first_surfaces_test host/tests/first_surfaces_test.cpp)
+    target_link_libraries(qilin_first_surfaces_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    if(NOT QILIN_REAL_MSVC)
+        set_source_files_properties(host/tests/first_surfaces_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME qilin_first_surfaces_test COMMAND qilin_first_surfaces_test)
+    set_tests_properties(qilin_first_surfaces_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "QILIN_LOSE_FIRST_SURFACES=3")
     # A computer without a graphics driver (the loader is pointed at none): the player is told what to install.
     add_test(NAME qilin_vktest_no_driver COMMAND qilin_vktest --no-driver)
     set_tests_properties(qilin_vktest_no_driver PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60

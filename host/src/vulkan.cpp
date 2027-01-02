@@ -417,6 +417,31 @@ std::string no_driver(const std::string& why) {
 
 void Gpu::forget_refusals() { g_not_starting.clear(); }
 
+namespace {
+// The window's surface, and another while it is lost already: the screen can change its mode as the game starts, and
+// then no card can show the window, which ended the start. Asked for again for ten seconds at most.
+// QILIN_LOSE_FIRST_SURFACES=N (the tests): the first N are lost.
+VkSurfaceKHR kept_surface(VkInstance instance, VkSurfaceKHR (*make_surface)(VkInstance, void*), void* arg) {
+    std::vector<VkPhysicalDevice> cards;
+    check(detail::vulkan_list(cards, [&](uint32_t* n, VkPhysicalDevice* out) { return vkEnumeratePhysicalDevices(instance, n, out); }),
+          "vkEnumeratePhysicalDevices");
+    const char* const e = std::getenv("QILIN_LOSE_FIRST_SURFACES");
+    int lose = e ? std::atoi(e) : 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (bool told = false;;) {
+        VkSurfaceKHR surface = make_surface(instance, arg);
+        const bool lost = lose > 0 ? lose-- > 0 : std::any_of(cards.begin(), cards.end(), [&](VkPhysicalDevice card) {
+            VkBool32 presents = VK_FALSE;
+            return surface && vkGetPhysicalDeviceSurfaceSupportKHR(card, 0, surface, &presents) == VK_ERROR_SURFACE_LOST_KHR;
+        });
+        if (!lost || std::chrono::steady_clock::now() > until) return surface;
+        if (!std::exchange(told, true)) note("the window's surface was lost before a graphics card was chosen: made again");
+        vkDestroySurfaceKHR(instance, surface, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+}  // namespace
+
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
 #if defined(QILIN_IOS)
@@ -496,7 +521,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     volkLoadInstance(g.instance);
 
     if (make_surface) {
-        surface = make_surface(g.instance, surface_arg);
+        surface = kept_surface(g.instance, make_surface, surface_arg);
         if (surface_out) *surface_out = surface;
     }
 

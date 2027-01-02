@@ -7115,7 +7115,10 @@ static void draw_now(const Draw& d) {
         } else if (target.wide) {
             vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
             vertex_push[7] = (from_files ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
-            if (flat && from_files && hud != 2) {
+            if (flat && from_files && hud != 2 && is_display_size(target.desc) && hud_rect(d, window.push, shade) && side_to_side(shade, d.indexed ? 0 : d.count, d.color.width) &&
+                top_to_bottom(shade, d.color.height))
+                g_hud.backdrop(target.desc.address);
+            if (hud != 2 && (flat ? from_files : g_hud.on_backdrop(target.desc.address))) {
                 // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
                 const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
                 const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);

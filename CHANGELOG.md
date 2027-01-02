@@ -149,6 +149,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Ctrl+V of a path that isn't there says so in the launcher.
 - In a wide picture the pause darkens the whole race, and the bands over a course's introduction reach from edge to edge: both ended short of the sides. So does the blue of the loading page.
 - The pause menu's title stays in one piece in a wide picture: "PAUSE" stood at the left, away from "MENU".
+- In a wide picture the car on the page before a race ends at the menu's edge, as on the console, instead of standing out into the black beside it.
 - Steering wheels: pedals you set yourself no longer count as half pressed until they are first touched.
 - Touch controls: a second thumb on a button that is already held presses it again, and a thumb resting at a button's edge no longer makes it flutter.
 - If the window is replaced while the graphics card is being chosen, as some systems do at the start, the game goes on starting.

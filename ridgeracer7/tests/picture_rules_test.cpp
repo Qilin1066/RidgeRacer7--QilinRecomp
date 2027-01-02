@@ -269,7 +269,11 @@ void hud_groups() {
     hud.shade(), hud.drew();
     check(!hud.over(), "a shade with nothing under it is a menu's own backdrop, or a fade");
     hud.begin();
+    check(!hud.on_backdrop(0), "no backdrop yet");
+    hud.backdrop(0xc0000000);
+    check(hud.on_backdrop(0xc0000000) && !hud.on_backdrop(0xc0880000), "a menu's car ends where the backdrop under it does; another surface's 3D doesn't");
     for (int i = 0; i < 3; ++i) frame(false, 0.6f);
+    check(!hud.on_backdrop(0xc0000000), "nor a later frame's");
     check(across({-0.3f, 0.0f, -0.8f, -0.5f}) == 0, "what goes to the middle is the middle's again");
     // A split screen's passes, as the game draws them: one large triangle, or a quad, over one player's half.
     const rr7::HudRect triangle{-1.0f, 3.0f, -1.0f, 3.0f}, quad{-1.0f, 1.0f, -1.0f, 1.0f};

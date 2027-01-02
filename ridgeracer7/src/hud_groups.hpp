@@ -180,10 +180,14 @@ public:
     // A frame's drawing begins, and a picture's between two; then each 2D draw as it comes; then a shade over the whole picture.
     // What comes after a shade with 2D under it is a menu over the race (the pause): it stays together in the middle, and is none of
     // the HUD's groups. (The pause's title, where the course map had long stood, went to the side with it, "MENU" left behind.)
-    void begin() { drawn_ = over_ = false; }
+    void begin() { drawn_ = over_ = false, backdrop_ = 0; }
     void drew() { drawn_ = true; }
     void shade() { over_ = drawn_; }
     bool over() const { return over_; }
+    // A picture of the game's files over the whole surface at `address`, kept in the middle: a menu's backdrop. What the menu has of
+    // 3D on it ends where the backdrop does, as at the game's own edges. (The car of the last page before a race stood out past it.)
+    void backdrop(uint32_t address) { backdrop_ = uint64_t{address} + 1; }
+    bool on_backdrop(uint32_t address) const { return backdrop_ == uint64_t{address} + 1; }
 
     // At a flip: this frame's draws grouped, each given its group's side, for the next frame's to be placed by.
     void turn() {
@@ -271,6 +275,7 @@ private:
         bool seen;
     };
     bool drawn_ = false, over_ = false;
+    uint64_t backdrop_ = 0;  // (its address and 1: 0 is none)
     static constexpr unsigned kSettled = 60;       // frames a group is at a side before it keeps it
     static constexpr float kHudSame = 0.05f;       // how far a group's edges move with it still the same
     static constexpr size_t kMostSettled = 32, kNone = SIZE_MAX;

@@ -1984,6 +1984,44 @@ void Menu::second_player_settings() {
     ImGui::PopTextWrapPos();
 }
 
+// Every axis of a wheel as the computer gives it, so that a player sees at once whether anything comes from the pedals.
+void Menu::wheel_axes() {
+    using qilin::host::WheelNote;
+    using Is = qilin::host::AxesShown::Is;
+    for (const qilin::host::AxesShown& one : display_.axes_shown()) {
+        ::ImGui::TextUnformatted(one.name.empty() ? "?" : one.name.c_str());
+        const float em = ImGui::GetFontSize();
+        for (const qilin::host::AxesShown::One& axis : one.axes) {
+            ::ImGui::ProgressBar(axis.at, ImVec2(em * 10.0f, em * 0.7f), "");
+            ImGui::SameLine();
+            switch (axis.is) {
+                case Is::wheel: ImGui::TextUnformatted("Steering wheel"); break;
+                case Is::gas: ImGui::TextUnformatted("Gas"); break;
+                case Is::brake: ImGui::TextUnformatted("Brake"); break;
+                case Is::both: ImGui::TextUnformatted("Gas and brake, one each way"); break;
+                case Is::unused: ImGui::TextDisabled("Not used"); break;
+            }
+        }
+        switch (one.note) {
+            case WheelNote::none: break;
+            case WheelNote::compatibility:
+                ImGui::TextColored(kAmber, "This wheel is in its compatibility mode, unless it is an old Driving Force. For all of its turn and pedals, start Logitech's software (Logitech Gaming Software) and plug the wheel in again.");
+                break;
+            case WheelNote::starting:
+                ImGui::TextColored(kAmber, "This wheel is still in the mode it starts in: install or start its maker's software, then plug the wheel in again.");
+                break;
+            case WheelNote::no_pedals:
+                ImGui::TextColored(kAmber, "The computer gets no pedals from this wheel: check their plug, and start the software of the wheel's maker.");
+                break;
+        }
+        if (one.note == WheelNote::no_pedals) continue;
+        if (!one.pedal_moved)
+            ImGui::TextDisabled("Press each pedal: a bar has to move. If none does, the computer gets nothing from them: check their plug, and start the software of the wheel's maker.");
+        else
+            ImGui::TextDisabled("If a pedal moves the wrong bar, or one that isn't used, choose \"Set the pedals\".");
+    }
+}
+
 // Which pedal is which, shown by pressing them: some wheels' drivers give them in an order of their own.
 void Menu::pedals() {
     using Step = qilin::host::PedalStep;
@@ -2074,6 +2112,7 @@ void Menu::controls_page() {
         }
         SDL_free(sticks);
     }
+    wheel_axes();
     if (display_.has_joystick() || !s_.wheel_pedals.empty() || display_.pedal_step() != qilin::host::PedalStep::off) pedals();
     for (const std::string& each : display_.unusable_pads()) ImGui::BulletText("%s", each.c_str());
     for (const std::string& name : display_.refused_pads())

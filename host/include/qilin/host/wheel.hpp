@@ -22,6 +22,8 @@
 //
 // Where its pedals are is seen better than a line of SDL's can say: wheel_pedals.hpp.
 //
+// Which wheels are known by their number, and what is to be said of one: pedal_order and wheel_note, below.
+//
 // No SDL here: wheel_test.cpp checks the layouts made.
 #pragma once
 
@@ -59,6 +61,34 @@ inline std::string wheel_mapping(const std::string& guid, const std::string& nam
         line += std::string(kButtons[b]) + ":b" + std::to_string(b) + ",";
     if (hats > 0) line += "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,";
     return line;
+}
+
+// The pedals' axes of a wheel that has them in an order of its own; 0 where it is the usual one (wheel_pedals.hpp).
+struct PedalOrder {
+    int gas = 0, brake = 0;
+};
+// Logitech's G25, G27 and G29 as they describe themselves, which is how Linux and macOS give them: the clutch is the second
+// axis, the accelerator the third, the brake the fourth. (The order of their reports, which SDL's own driver for them,
+// SDL_hidapi_lg4ff.c, and the G25 the game is shown both follow.) `as_described` is false on Windows: there Logitech's software, which is
+// what puts a G25 or G27 into this mode, makes the axes anew, with the accelerator first.
+inline PedalOrder pedal_order(uint16_t vendor, uint16_t product, int axes, bool as_described) {
+    const bool clutch_first = vendor == 0x046d && (product == 0xc299 || product == 0xc29b || product == 0xc24f) && axes == 4;
+    return as_described && clutch_first ? PedalOrder{2, 3} : PedalOrder{};
+}
+
+// What a player with such a wheel should know. The numbers are SDL's list of wheels (SDL_joystick.c).
+enum class WheelNote : uint8_t {
+    none,
+    compatibility,  // Logitech's "generic wheel": an old Driving Force, or a newer wheel that plays one until its software wakes it
+    starting,       // in the mode it starts in, which its maker's software changes
+    no_pedals,      // nothing but the wheel itself
+};
+inline WheelNote wheel_note(uint16_t vendor, uint16_t product, int axes) {
+    if (vendor == 0x046d && product == 0xc294) return WheelNote::compatibility;
+    static constexpr uint32_t kStarting[] = {0x046dc261, 0x044fb664, 0x044fb691, 0x11ff0511};
+    for (const uint32_t one : kStarting)
+        if (one == (uint32_t{vendor} << 16 | product)) return WheelNote::starting;
+    return axes < 2 ? WheelNote::no_pedals : WheelNote::none;
 }
 
 }  // namespace qilin::host

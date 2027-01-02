@@ -151,6 +151,7 @@ private:
     bool controller_in_use() const;
     void menu_controllers();
     std::unique_ptr<MenuPads> menu_pads_;
+    void wheel_axes();
     void pedals();
     const char* pedal_note_ = nullptr;
     void place_touch();         // the layout for the window as it is now

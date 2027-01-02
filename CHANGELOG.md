@@ -153,6 +153,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The pause menu's title stays in one piece in a wide picture: "PAUSE" stood at the left, away from "MENU".
 - In a wide picture the car on the page before a race ends at the menu's edge, as on the console, instead of standing out into the black beside it.
 - Steering wheels: pedals you set yourself no longer count as half pressed until they are first touched.
+- Steering wheels (#59): the pedals also work where the driver joins them on one axis and still lists the others ("combined pedals"), where Windows says nothing of them until the wheel is first touched, and on Linux and macOS with a G25, G27 or G29, whose clutch comes first. The Controls page shows every axis of the wheel moving, and says so if the wheel is in its compatibility mode or gives no pedals.
 - Touch controls: a second thumb on a button that is already held presses it again, and a thumb resting at a button's edge no longer makes it flutter.
 - If the window is replaced while the graphics card is being chosen, as some systems do at the start, the game goes on starting.
 - Android: a backup of the saves that was packed on a Mac leaves none of the Mac's own small files among them.

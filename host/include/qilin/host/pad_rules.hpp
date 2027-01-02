@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "qilin/host/wheel.hpp"
+
 namespace qilin::host {
 
 // Controllers and wheels that couldn't be opened (another program has one, a driver still starts): tried five times, a second
@@ -66,6 +68,21 @@ inline PadShown shown_controller(uint32_t id, const float (&x)[2], const float (
 }
 inline PadShown shown_wheel(uint32_t id, float turn, float gas, float brake) { return {id, true, 1, {turn, 0}, {}, {brake, gas}, 0}; }
 inline PadShown shown_pedals(float gas, float brake) { return {0, true, 0, {}, {}, {brake, gas}, 0}; }
+
+// The axes of a wheel, or of what may be its pedals, as the computer gives them, for a page that shows every one of them: so a
+// player sees at once whether anything comes from a pedal at all.
+struct AxesShown {
+    enum class Is : uint8_t { unused, wheel, gas, brake, both };
+    struct One {
+        float at = 0;  // 0 to 1, from one end to the other
+        Is is = Is::unused;
+    };
+    std::string name;
+    bool wheel = false;
+    bool pedal_moved = false;  // any but the wheel's own, since it was connected
+    WheelNote note = WheelNote::none;
+    std::vector<One> axes;
+};
 
 // Whether a controller's battery is to be spoken of now: once when it is down to a tenth, and again only after it has been
 // charged.

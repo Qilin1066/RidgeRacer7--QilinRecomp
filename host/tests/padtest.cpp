@@ -20,6 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <cmath>
+#include <string>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -336,6 +338,71 @@ int main() {
         SDL_CloseJoystick(w);
         SDL_DetachVirtualJoystick(id);
         d.poll();
+        d.set_wheel("", 100);
+
+        // The forms a Logitech G27 comes in, by its makers' numbers (SDL's list), its values as its driver gives them.
+        using Is = h::AxesShown::Is;
+        struct Form {
+            const char* name;
+            Uint16 product;
+            int axes;
+            std::vector<Sint16> rest;       // in the first report (128: the middle; a virtual axis isn't heard of at 0)
+            int gas, gas_down, brake, brake_down;
+            h::WheelNote note;
+            const char* layout = nullptr;   // somebody else's, known before the wheel is connected
+        };
+#ifdef _WIN32
+        constexpr int kGas = 1, kBrake = 2;
+#else
+        constexpr int kGas = 2, kBrake = 3;
+#endif
+        const Form forms[] = {
+            {"G27, pedals apart", 0xc29b, 4, {0, 32767, 32767, 32767}, kGas, -32768, kBrake, -32768, h::WheelNote::none},
+            {"G27, combined pedals", 0xc29b, 5, {0, 128, 32767, 32767, 32767}, 1, -32768, 1, 32767, h::WheelNote::none},
+            {"G27 in its compatibility mode", 0xc294, 2, {0, 0}, 1, -32768, 1, 32767, h::WheelNote::compatibility},
+            {"Driving Force GT", 0xc29a, 3, {0, 32767, 32767}, 1, -32768, 2, -32768, h::WheelNote::none},
+            {"G25, a layout without pedals", 0xc299, 3, {0, 32767, 32767}, 1, -32768, 2, -32768, h::WheelNote::none, "leftx:a0,a:b0,righttrigger:b7,"},
+        };
+        for (const Form& form : forms) {
+            SDL_VirtualJoystickDesc one;
+            SDL_INIT_INTERFACE(&one);
+            one.type = SDL_JOYSTICK_TYPE_WHEEL, one.naxes = static_cast<Uint16>(form.axes), one.nbuttons = 12, one.nhats = 1, one.name = form.name;
+            one.vendor_id = 0x046d, one.product_id = form.product;
+            SDL_JoystickID at = SDL_AttachVirtualJoystick(&one);
+            if (form.layout) {
+                char guid[33]{};
+                SDL_GUIDToString(SDL_GetJoystickGUIDForID(at), guid, sizeof guid);
+                SDL_DetachVirtualJoystick(at), d.poll();
+                SDL_AddGamepadMapping((std::string(guid) + "," + form.name + "," + form.layout).c_str());
+                at = SDL_AttachVirtualJoystick(&one);
+            }
+            SDL_Joystick* const driven = SDL_OpenJoystick(at);
+            settle();
+            SDL_Delay(1100);  // (opened, and not touched for a while)
+            settle();
+            for (int axis = 1; axis < form.axes; ++axis) SDL_SetJoystickVirtualAxis(driven, axis, form.rest[static_cast<size_t>(axis)]);
+            settle();
+            const auto said = [&](const char* what) { return std::string(form.name) + ": " + what; };
+            check(gas == 0 && brake == 0, said("at rest").c_str());
+            const auto press = [&](int axis, int down) {
+                const int rest = form.rest[static_cast<size_t>(axis)];
+                for (int i = 1; i <= 4; ++i) SDL_SetJoystickVirtualAxis(driven, axis, static_cast<Sint16>(rest + (down - rest) * i / 4)), settle();
+            };
+            press(form.gas, form.gas_down);
+            check(gas > 0.99f && brake == 0, said("the gas").c_str());
+            press(form.gas, form.rest[static_cast<size_t>(form.gas)]);
+            SDL_SetJoystickVirtualAxis(driven, form.gas, form.rest[static_cast<size_t>(form.gas)]), settle();
+            press(form.brake, form.brake_down);
+            check(gas == 0 && brake > 0.99f, said("the brake").c_str());
+            const auto shown = d.axes_shown();
+            check(shown.size() == 1 && shown[0].axes.size() == static_cast<size_t>(form.axes) && shown[0].pedal_moved && shown[0].note == form.note &&
+                      shown[0].axes[0].is == Is::wheel && shown[0].axes[static_cast<size_t>(form.brake)].is == (form.gas == form.brake ? Is::both : Is::brake) &&
+                      std::fabs(shown[0].axes[static_cast<size_t>(form.brake)].at - static_cast<float>(form.brake_down + 32768) / 65535.0f) < 0.01f,
+                  said("every axis on the page, and what it is").c_str());
+            SDL_CloseJoystick(driven);
+            SDL_DetachVirtualJoystick(at);
+            d.poll();
+        }
     }
 
     {

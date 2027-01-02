@@ -134,6 +134,16 @@ inline bool split_pass(const HudWindow& w, uint32_t width, uint32_t height, cons
     const float far_edge = vertices == 3 ? 3.0f * edge : edge;
     return (vertices == 3 || vertices == 4) && box.x0 <= -edge && box.y0 <= -edge && box.x1 >= far_edge && box.y1 >= far_edge;
 }
+// Whether what a mesh of any number of vertices spans reaches every edge of the picture.
+inline bool whole_mesh(const HudRect& box) {
+    constexpr float edge = 0.999f;
+    return box.x0 <= -edge && box.y0 <= -edge && box.x1 >= edge && box.y1 >= edge;
+}
+// Whether a 2D draw is the scene's own, and isn't narrowed into the middle of a wider picture: the screen's own wider surface
+// (`screen`) drawn again over all of it (`box`) by more than its corners. The nitrous' streaks are that, a disc of 585 vertices with
+// a file's texture of noise: they pressed the race into the middle 16:9 for as long as they were drawn, an old picture at both sides
+// (issue 57).
+inline bool screen_again(bool screen, const HudRect& box) { return screen && whole_mesh(box); }
 // The pictures the game copied off the screen into textures, rows from side to side (the NV3089's: renderer_screen_copied). In guest
 // memory such a picture is the game's size, whatever the screen's is: all the wider picture's width pressed into it, so that it
 // is right only where it is stretched again. On the split screen each frame draws one player's half anew and puts the other's
